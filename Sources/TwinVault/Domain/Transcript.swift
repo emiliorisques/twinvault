@@ -678,3 +678,27 @@ protocol SpeakerIdentificationProvider: Sendable {
     var identifier: String { get }
     func identifySpeakers(in turns: [DiarizationTurn]) async throws -> [SpeakerIdentityMatch]
 }
+
+/// Result of loading already-downloaded local model assets ahead of use.
+enum ModelPreparationResult: Equatable, Sendable {
+    case ready
+    /// Assets are not on this Mac yet. Warm-up never downloads; the first real
+    /// use downloads them exactly as before.
+    case notDownloaded
+    case failed(String)
+}
+
+/// Optional capability: load local models before they are needed (Step A).
+/// Implementations must never start a network download.
+protocol ModelPreparing: Sendable {
+    func prepareLocalModels() async -> ModelPreparationResult
+}
+
+extension Array where Element == ModelPreparationResult {
+    /// Combines child results: any failure wins, then not-downloaded, else ready.
+    var combined: ModelPreparationResult {
+        if let failure = first(where: { if case .failed = $0 { true } else { false } }) { return failure }
+        if contains(.notDownloaded) { return .notDownloaded }
+        return .ready
+    }
+}

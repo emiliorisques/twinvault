@@ -389,6 +389,19 @@ struct RecordingView: View {
                     .padding(12)
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
                 }
+                switch model.modelPreparation {
+                case .none:
+                    Label("Preparing local models…", systemImage: "cpu").font(.caption).foregroundStyle(.secondary)
+                case .ready:
+                    Label("Local models ready — processing starts as soon as you stop", systemImage: "checkmark.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .notDownloaded:
+                    Label("Local models will be downloaded after you stop (never during the call)", systemImage: "arrow.down.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                case let .failed(message):
+                    Label("Models could not be preloaded; they will load after you stop. \(message)", systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 TextEditor(text: $noteText)
                     .font(.body).frame(minHeight: 180).border(.quaternary)
                     .onChange(of: noteText) { _, value in model.updateNote(value) }

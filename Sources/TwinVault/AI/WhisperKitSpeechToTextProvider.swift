@@ -80,11 +80,34 @@ protocol WhisperLanguageIdentifyingEngine: Sendable {
 
 /// Owns the third-party runtime behind an actor so its non-Sendable model
 /// objects never cross a concurrency boundary.
-actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyingEngine {
+actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyingEngine, ModelPreparing {
     static let modelName = "large-v3-v20240930_626MB"
 
     private let modelsDirectory: URL
     private var pipeline: WhisperKit?
+    private var isLoading = false
+
+    /// Folder WhisperKit's downloader uses for this model inside the vault.
+    var localModelFolder: URL {
+        modelsDirectory
+            .appending(path: "models/argmaxinc/whisperkit-coreml", directoryHint: .isDirectory)
+            .appending(path: "openai_whisper-\(Self.modelName)", directoryHint: .isDirectory)
+    }
+
+    func prepareLocalModels() async -> ModelPreparationResult {
+        if pipeline != nil { return .ready }
+        let required = ["AudioEncoder.mlmodelc", "TextDecoder.mlmodelc", "MelSpectrogram.mlmodelc"]
+        let present = required.allSatisfy {
+            FileManager.default.fileExists(atPath: localModelFolder.appending(path: $0).path)
+        }
+        guard present else { return .notDownloaded }
+        do {
+            _ = try await loadPipeline(localOnly: true)
+            return .ready
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
 
     init(modelsDirectory: URL) {
         self.modelsDirectory = modelsDirectory.standardizedFileURL
@@ -280,16 +303,23 @@ actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyi
         }
     }
 
-    private func loadPipeline() async throws -> WhisperKit {
+    private func loadPipeline(localOnly: Bool = false) async throws -> WhisperKit {
+        // A warm-up load may be in flight; wait for it instead of loading twice.
+        while isLoading {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         if let pipeline { return pipeline }
+        isLoading = true
+        defer { isLoading = false }
 
         let config = WhisperKitConfig(
             model: Self.modelName,
             downloadBase: modelsDirectory,
+            modelFolder: localOnly ? localModelFolder.path : nil,
             verbose: false,
             prewarm: true,
             load: true,
-            download: true
+            download: !localOnly
         )
         let loaded = try await WhisperKit(config)
         pipeline = loaded
@@ -391,7 +421,11 @@ enum WhisperTranscriptSanitizer {
 
 /// Local multilingual transcription adapter. The first use may download the
 /// pinned Core ML model; recordings are always read from the local vault.
-actor WhisperKitSpeechToTextProvider: RegionalSpeechToTextProvider {
+actor WhisperKitSpeechToTextProvider: RegionalSpeechToTextProvider, ModelPreparing {
+    func prepareLocalModels() async -> ModelPreparationResult {
+        await (engine as? any ModelPreparing)?.prepareLocalModels() ?? .ready
+    }
+
     nonisolated let identifier = "whisperkit.large-v3-turbo-626mb"
     nonisolated let displayName = "WhisperKit (multilingual)"
 

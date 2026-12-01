@@ -299,7 +299,19 @@ actor WhisperKitAcousticLanguageIdentifier: AcousticLanguageIdentifying {
     }
 }
 
-actor RoutingSpeechToTextProvider: SpeechToTextProvider {
+actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
+    /// Warms the multilingual engine first (it also identifies language),
+    /// then the fast engine. Never downloads.
+    func prepareLocalModels() async -> ModelPreparationResult {
+        var results: [ModelPreparationResult] = []
+        for provider in [multilingualProvider, fastProvider] {
+            if let preparing = provider as? any ModelPreparing {
+                results.append(await preparing.prepareLocalModels())
+            }
+        }
+        return results.combined
+    }
+
     nonisolated let identifier = "local.automatic.es-ca-en"
     nonisolated let displayName = "Automatic ES · CA · EN"
 

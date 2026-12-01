@@ -64,6 +64,9 @@ final class AppModel {
     /// Step A: read-only local calendar context for vocabulary and attendees.
     var calendarContextProvider: any CalendarContextProviding = NoCalendarContextProvider()
     private(set) var processingMeetingID: UUID?
+    /// Step A: outcome of loading local models while recording (nil = not attempted).
+    private(set) var modelPreparation: ModelPreparationResult?
+    private var modelWarmUpTask: Task<Void, Never>?
     private var processingWarnings: [MeetingProcessingWarning]?
     private var processingStage: MeetingProcessingStage?
     var canDiarizeLocally: Bool { diarizationProvider != nil }
@@ -474,6 +477,7 @@ final class AppModel {
             try await repository.save(session.meeting)
             activeSession = session
             await load()
+            startModelWarmUp()
         } catch {
             audio.stop()
             try? await systemAudio.stopSystemAudioCapture()
@@ -1332,6 +1336,22 @@ final class AppModel {
         }
     }
 
+    /// Loads already-downloaded transcription models while the meeting is
+    /// being recorded, so Stop does not pay the cold Core ML preparation.
+    func startModelWarmUp() {
+        guard modelWarmUpTask == nil,
+              let profile = transcriptionPolicy.profile(id: nil),
+              let preparing = speechToTextProviders[profile.providerIdentifier] as? any ModelPreparing else {
+            return
+        }
+        modelPreparation = nil
+        modelWarmUpTask = Task(priority: .utility) { @MainActor [weak self] in
+            let result = await preparing.prepareLocalModels()
+            self?.modelPreparation = result
+            self?.modelWarmUpTask = nil
+        }
+    }
+
     func cancelAutomaticProcessing() {
         transcriptionTask?.cancel()
     }
@@ -1372,6 +1392,11 @@ final class AppModel {
               Self.isEligibleForAutomaticProcessing(meeting) else { return }
         processingMeetingID = meetingID
         processingWarnings = []
+        if let diarizer = diarizationProvider as? any ModelPreparing,
+           meeting.audioRecordings.contains(where: { $0.channel == .systemAudio }) {
+            // Loaded while the microphone is transcribed; used a minute later.
+            Task(priority: .utility) { _ = await diarizer.prepareLocalModels() }
+        }
         defer {
             processingMeetingID = nil
             processingWarnings = nil

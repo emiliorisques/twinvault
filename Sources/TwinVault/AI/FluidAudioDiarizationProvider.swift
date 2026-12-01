@@ -57,7 +57,24 @@ protocol LocalDiarizationEngine: Sendable {
 /// Owns FluidAudio's non-Sendable Core ML graph behind one actor. Model files
 /// are downloaded only after the user explicitly requests diarization; audio
 /// remains a local file and is never uploaded.
-actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine {
+actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing {
+    private var isLoading = false
+
+    func prepareLocalModels() async -> ModelPreparationResult {
+        if runtime != nil { return .ready }
+        let folder = modelsDirectory.appending(path: "speaker-diarization", directoryHint: .isDirectory)
+        let required = ["Segmentation.mlmodelc", "Embedding.mlmodelc", "PldaRho.mlmodelc", "FBank.mlmodelc"]
+        guard required.allSatisfy({
+            FileManager.default.fileExists(atPath: folder.appending(path: $0).path)
+        }) else { return .notDownloaded }
+        do {
+            _ = try await loadRuntime(progressHandler: nil)
+            return .ready
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
     private struct Runtime: Sendable {
         let primary: OfflineDiarizerManager
         let stability: OfflineDiarizerManager
@@ -118,7 +135,12 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine {
     private func loadRuntime(
         progressHandler: (@Sendable (DiarizationProgress) -> Void)?
     ) async throws -> Runtime {
+        while isLoading {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         if let runtime { return runtime }
+        isLoading = true
+        defer { isLoading = false }
         let loadedModels = try await OfflineDiarizerModels.load(
             from: modelsDirectory,
             progressHandler: { progress in
@@ -258,7 +280,11 @@ struct DiarizationStabilityReconciler: Sendable {
     }
 }
 
-actor FluidAudioDiarizationProvider: DiarizationProvider {
+actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
+    func prepareLocalModels() async -> ModelPreparationResult {
+        await (engine as? any ModelPreparing)?.prepareLocalModels() ?? .ready
+    }
+
     nonisolated let identifier = "fluid-audio.offline-vbx"
 
     private let audioDirectory: URL
