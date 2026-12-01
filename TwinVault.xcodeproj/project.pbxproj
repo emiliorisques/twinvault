@@ -27,6 +27,7 @@
 		A1000000000000000000003D /* AutomaticProcessingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000046 /* AutomaticProcessingTests.swift */; };
 		A1000000000000000000003E /* ModelWarmUpTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000047 /* ModelWarmUpTests.swift */; };
 		A10000000000000000000042 /* LiveLanguageIdentificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000004B /* LiveLanguageIdentificationTests.swift */; };
+		A10000000000000000000043 /* TimeToReadyBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000004C /* TimeToReadyBenchmarkTests.swift */; };
 		A10000000000000000000015 /* AppModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* AppModelTests.swift */; };
 		A10000000000000000000016 /* AudioPlaybackService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* AudioPlaybackService.swift */; };
 		A10000000000000000000017 /* AppleSpeechTranscriptionProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000020 /* AppleSpeechTranscriptionProvider.swift */; };
@@ -93,6 +94,7 @@
 		B10000000000000000000046 /* AutomaticProcessingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomaticProcessingTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000047 /* ModelWarmUpTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelWarmUpTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000004B /* LiveLanguageIdentificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveLanguageIdentificationTests.swift; sourceTree = "<group>"; };
+		B1000000000000000000004C /* TimeToReadyBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimeToReadyBenchmarkTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000018 /* AppModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000019 /* AudioPlaybackService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlaybackService.swift; sourceTree = "<group>"; };
 		B10000000000000000000020 /* AppleSpeechTranscriptionProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleSpeechTranscriptionProvider.swift; sourceTree = "<group>"; };
@@ -251,6 +253,7 @@
 				B10000000000000000000011 /* JSONMeetingRepositoryTests.swift */,
 				B10000000000000000000017 /* TranscriptTests.swift */,
 				B10000000000000000000018 /* AppModelTests.swift */,
+				B1000000000000000000004C /* TimeToReadyBenchmarkTests.swift */,
 				B1000000000000000000004B /* LiveLanguageIdentificationTests.swift */,
 				B10000000000000000000047 /* ModelWarmUpTests.swift */,
 				B10000000000000000000046 /* AutomaticProcessingTests.swift */,
@@ -425,6 +428,7 @@
 				A10000000000000000000011 /* JSONMeetingRepositoryTests.swift in Sources */,
 				A10000000000000000000014 /* TranscriptTests.swift in Sources */,
 				A10000000000000000000015 /* AppModelTests.swift in Sources */,
+				A10000000000000000000043 /* TimeToReadyBenchmarkTests.swift in Sources */,
 				A10000000000000000000042 /* LiveLanguageIdentificationTests.swift in Sources */,
 				A1000000000000000000003E /* ModelWarmUpTests.swift in Sources */,
 				A1000000000000000000003D /* AutomaticProcessingTests.swift in Sources */,

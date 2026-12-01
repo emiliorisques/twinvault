@@ -376,3 +376,26 @@ acoustics recover duplicates even when two ASR outputs use different words, but 
 energy envelopes alone must fail closed rather than hide every overlapping microphone
 segment. The conversation view therefore suppresses only strong findings and keeps all
 other evidence visible and unassigned.
+
+## Step A time-to-ready (2 Dec 2026)
+
+`TimeToReadyBenchmarkTests` (opt-in) measured Stop → ready for review on the two most recent
+private two-channel meetings in the local vault (approved by the owner; audio and transcripts
+stay on this Mac, only aggregate timings are recorded). "Before" is today's sequence on cold
+engines (transcribe both channels with automatic routing, align, diarize system audio, excluding
+human click time). "After" uses fresh engines warmed during the recording and live language
+evidence produced by streaming each file through the live session; warm-up and live analysis are
+timed separately because they run while recording. Debug build, same Mac, each meeting in its own process.
+
+| Meeting | Audio (both channels) | Before | After | Warm-up (during recording) | Live LID (during recording) | Language evidence | Same providers / text / speakers |
+|---|---|---|---|---|---|---|---|
+| A (first run, cold Core ML) | 60.4 s | 74.7 s | 2.2 s | 1.9 s | 8.2 s (0.14× real time) | live / live | yes / yes / yes |
+| B (Core ML cache already warm) | 50.7 s | 9.0 s | 2.9 s | 1.6 s | 1.2 s (0.02× real time) | mixed / mixed | yes / yes / yes |
+
+Peak resident memory was 685–754 MB with Whisper, Parakeet and the diarizer loaded.
+Reading: the cold-start case (first meeting after launch or after macOS evicted compiled models)
+drops from ~75 s to ~2 s; with an already warm system cache the post-Stop time still falls about
+3× (9.0 → 2.9 s), meeting the "< 50 %" condition. Live identification stayed far faster than real
+time. Limits: both meetings are short (25–30 s per channel), so absolute numbers understate long
+meetings; "mixed" means the unclosed tail at Stop was identified post-hoc, as designed. A longer
+real meeting and the three-meeting system-audio check (A1) are still required.

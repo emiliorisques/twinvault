@@ -1,6 +1,6 @@
 # Step A — One button, automatic processing (design proposal)
 
-*Status: design only, awaiting approval. Nothing below is implemented. Source: §5A of
+*Status: approved 1 Dec 2026 (D1–D4) and implemented on a local branch; see Delivery plan. Source: §5A of
 `/Users/Shared/CompanyOS-private/analisis/twinvault-mejora-calidad-velocidad.md` (1 Dec 2026).*
 
 ## Resumen (ES)
@@ -118,8 +118,8 @@ Inputs: the meeting's **planned attendees** (A5) and the diarized system-audio c
   suggestion "¿Es Laura?" with **Confirm** / **No**;
 - otherwise each cluster shows the candidate list as one-click choices (ordered by nothing but name —
   no acoustic or biometric ranking);
-- the user (microphone channel) is never proposed for a system cluster, and no proposal exists for
-  the microphone channel (not diarized).
+- TwinVault has no "me" identity, so candidates are exactly the attendees the user selected; no
+  proposal exists for the microphone channel (not diarized).
 
 Proposals are recomputed at presentation time and never stored. Only the click writes
 evidence, via the existing confirmed-assignment path.
@@ -244,6 +244,9 @@ private audio and outputs stay outside the repo, aggregate numbers go to `BENCHM
   (see D3); (b) the existing public 8-case suite (single channel) for the LID share.
 
 ## Delivery plan (after approval)
+
+*Implemented 2 Dec 2026 on local branch `step-a-automatic-flow` (worktree `~/dev/wt-twinvault-step-a`).
+A1, A5 and A2 landed together in one commit; the order below is otherwise as delivered.*
 
 Branch `step-a-automatic-flow` from `main`, local only, no push. Commits in this order, each with tests:
 1. A1 default + A5 vocabulary/planned attendees (smallest, independently useful);
