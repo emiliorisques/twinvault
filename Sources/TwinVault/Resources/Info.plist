@@ -7,6 +7,8 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>TwinVault reads the title and attendee names of your current calendar event on this Mac to improve local transcription of names. Nothing is uploaded or changed.</string>
+    <key>NSCalendarsUsageDescription</key><string>TwinVault reads the title and attendee names of your current calendar event on this Mac to improve local transcription of names. Nothing is uploaded or changed.</string>
     <key>NSMicrophoneUsageDescription</key><string>TwinVault records meeting audio locally when you start a meeting.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

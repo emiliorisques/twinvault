@@ -58,6 +58,14 @@ final class AppModel {
     private(set) var evidenceAuditMeetingID: UUID?
     private(set) var evidenceRepairMeetingID: UUID?
     private(set) var evidenceHealthReports: [UUID: EvidenceHealthReport] = [:]
+    /// Step A: run the post-meeting chain automatically after Stop. The app
+    /// composition enables it; tests opt in explicitly.
+    var automaticProcessingEnabled = false
+    /// Step A: read-only local calendar context for vocabulary and attendees.
+    var calendarContextProvider: any CalendarContextProviding = NoCalendarContextProvider()
+    private(set) var processingMeetingID: UUID?
+    private var processingWarnings: [MeetingProcessingWarning]?
+    private var processingStage: MeetingProcessingStage?
     var canDiarizeLocally: Bool { diarizationProvider != nil }
     var transcribingRecordingID: UUID? { transcriptionActivity?.recordingID }
     var recordingCaptureStatus: RecordingCaptureStatus? {
@@ -414,13 +422,29 @@ final class AppModel {
         return true
     }
 
-    func startMeeting(title: String, captureSystemAudio: Bool = false) async {
+    func calendarContext(at date: Date = .now) async -> CalendarMeetingContext? {
+        await calendarContextProvider.currentMeetingContext(at: date)
+    }
+
+    func startMeeting(
+        title: String,
+        captureSystemAudio: Bool = true,
+        plannedAttendeePersonIDs: [UUID] = [],
+        contextTerms: [String] = []
+    ) async {
         stopPlayback()
         guard await audio.requestPermission() == .granted else {
             errorMessage = AudioRecordingError.permissionDenied.localizedDescription
             return
         }
-        var session = RecordingSession(title: title, captureSystemAudio: captureSystemAudio)
+        var session = RecordingSession(
+            title: title,
+            captureSystemAudio: captureSystemAudio,
+            plannedAttendeePersonIDs: plannedAttendeePersonIDs.filter { id in
+                persons.contains { $0.id == id }
+            },
+            contextTerms: contextTerms
+        )
         do {
             let reference = try audio.start(
                 meetingID: session.meeting.id,
@@ -481,6 +505,7 @@ final class AppModel {
             errorMessage = error.localizedDescription
         }
         session.stop()
+        if automaticProcessingEnabled { session.queueAutomaticProcessing() }
         for recording in session.meeting.audioRecordings {
             do {
                 let metadata = try await audioAssetInspector.metadata(
@@ -503,7 +528,13 @@ final class AppModel {
             try await repository.save(session.meeting)
             activeSession = nil
             await load()
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        if automaticProcessingEnabled {
+            startAutomaticProcessing(meetingID: session.meeting.id)
+        }
     }
 
     /// Completes recoverability metadata for historical local evidence without
@@ -760,6 +791,7 @@ final class AppModel {
         }
 
         meeting.preserveLegacyTranscriptIfNeeded(for: recordingID)
+        let vocabulary = contextualVocabulary(for: meeting)
         let previousVersion = meeting.latestTranscriptionVersion(for: recordingID)
         let run = TranscriptionVersion(
             transcriptionID: previousVersion?.transcriptionID ?? UUID(),
@@ -792,7 +824,7 @@ final class AppModel {
                 meetingID: meetingID,
                 recordings: [recording],
                 localeIdentifiers: profile.localeIdentifiers,
-                contextualTerms: [meeting.title],
+                contextualTerms: vocabulary.terms,
                 progressHandler: { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard self?.transcriptionActivity?.id == activityID else { return }
@@ -813,7 +845,12 @@ final class AppModel {
                 }
             if let runIndex = meeting.transcriptionVersions.firstIndex(where: { $0.id == run.id }) {
                 meeting.transcriptionVersions[runIndex].status = .completed
-                meeting.transcriptionVersions[runIndex].engines = output.engines
+                meeting.transcriptionVersions[runIndex].engines = output.engines.map {
+                    $0.adding(parameters: [
+                        "contextualTermCount": String(vocabulary.terms.count),
+                        "contextualTermsTruncated": String(vocabulary.isTruncated)
+                    ])
+                }
                 meeting.transcriptionVersions[runIndex].segments = assignedSegments
                 meeting.transcriptionVersions[runIndex].completedAt = .now
             }
@@ -840,15 +877,21 @@ final class AppModel {
             }
             if !output.unavailableLocaleIdentifiers.isEmpty {
                 let labels = output.unavailableLocaleIdentifiers.map(Self.languageLabel).joined(separator: ", ")
-                errorMessage = "Transcription completed, but these language models were unavailable: \(labels). You can try again later."
+                report("Transcription completed, but these language models were unavailable: \(labels). You can try again later.")
             } else if output.reviewIntervals.contains(where: {
                 $0.reason == .regionalLanguageVerificationFailed
             }) {
-                errorMessage = "Transcription completed. Catalan was detected, but its verification pass returned no replacement; the fast transcript was retained and marked for review."
+                report(
+                    "Transcription completed. Catalan was detected, but its verification pass returned no replacement; the fast transcript was retained and marked for review.",
+                    kind: .reviewIntervalsPresent
+                )
             } else if !output.reviewIntervals.isEmpty {
-                errorMessage = "Transcription completed, but some long audio intervals contain no transcript. They are marked for review and must not be treated as complete evidence."
+                report(
+                    "Transcription completed, but some long audio intervals contain no transcript. They are marked for review and must not be treated as complete evidence.",
+                    kind: .reviewIntervalsPresent
+                )
             } else if let crossChannelAnalysisError {
-                errorMessage = crossChannelAnalysisError
+                report(crossChannelAnalysisError)
             }
         } catch is CancellationError {
             await finishTranscriptionVersion(
@@ -873,7 +916,7 @@ final class AppModel {
                 status: .failed,
                 failureDescription: error.localizedDescription
             )
-            errorMessage = error.localizedDescription
+            report(error.localizedDescription, kind: .stageFailed)
         }
     }
 
@@ -999,12 +1042,12 @@ final class AppModel {
               let provider = diarizationProvider,
               var meeting = meetings.first(where: { $0.id == meetingID }) else {
             if diarizationProvider == nil {
-                errorMessage = "Local speaker diarization is unavailable."
+                report("Local speaker diarization is unavailable.", kind: .diarizationUnavailable)
             }
             return
         }
         guard let recording = meeting.audioRecordings.first(where: { $0.channel == .systemAudio }) else {
-            errorMessage = "System audio is required for this first speaker-diarization phase."
+            report("System audio is required for this first speaker-diarization phase.")
             return
         }
 
@@ -1054,7 +1097,7 @@ final class AppModel {
             // Existing turns remain untouched until a complete run is persisted.
         } catch {
             if Task.isCancelled { return }
-            errorMessage = error.localizedDescription
+            report(error.localizedDescription, kind: .stageFailed)
         }
     }
 
@@ -1071,6 +1114,7 @@ final class AppModel {
 
     func cancelDiarization() {
         diarizationTask?.cancel()
+        if processingMeetingID != nil { transcriptionTask?.cancel() }
     }
 
     func mergeTemporarySpeaker(
@@ -1269,6 +1313,172 @@ final class AppModel {
             await load()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Step A automatic post-meeting processing
+
+    /// Starts the automatic chain for a meeting queued at Stop or explicitly resumed.
+    func startAutomaticProcessing(meetingID: UUID) {
+        guard transcriptionTask == nil, transcriptionActivity == nil,
+              transcribingMeetingID == nil, processingMeetingID == nil,
+              diarizationTask == nil, diarizationActivity == nil else {
+            Task { await self.setProcessingState(.interrupted(stage: nil), meetingID: meetingID) }
+            return
+        }
+        transcriptionTask = Task { @MainActor [weak self] in
+            defer { self?.transcriptionTask = nil }
+            await self?.runAutomaticProcessing(meetingID: meetingID)
+        }
+    }
+
+    func cancelAutomaticProcessing() {
+        transcriptionTask?.cancel()
+    }
+
+    /// Marks chains left active by a previous process (quit or crash) as
+    /// interrupted. Called once at launch; never resumes work automatically.
+    func recoverInterruptedProcessing() async {
+        await load()
+        for meeting in meetings where meeting.processingState?.isActive == true
+            && meeting.id != processingMeetingID {
+            var stage: MeetingProcessingStage?
+            if case let .running(current) = meeting.processingState { stage = current }
+            await setProcessingState(.interrupted(stage: stage), meetingID: meeting.id)
+        }
+    }
+
+    /// True when no human review work exists that a model run could replace.
+    static func isEligibleForAutomaticProcessing(_ meeting: Meeting) -> Bool {
+        guard meeting.status == .completed,
+              meeting.transcriptCorrections.isEmpty,
+              meeting.transcriptReviewAttestations.isEmpty,
+              meeting.speakerClusterCorrections.isEmpty,
+              meeting.speakerLabels.isEmpty,
+              meeting.speakerPersonAssignments.isEmpty,
+              !meeting.transcriptionVersions.contains(where: { $0.status == .reviewed }) else {
+            return false
+        }
+        switch meeting.processingState {
+        case .queued, .interrupted, .cancelled: return true
+        default: return false
+        }
+    }
+
+    func runAutomaticProcessing(meetingID: UUID) async {
+        guard processingMeetingID == nil, transcriptionActivity == nil,
+              diarizationActivity == nil,
+              let meeting = meetings.first(where: { $0.id == meetingID }),
+              Self.isEligibleForAutomaticProcessing(meeting) else { return }
+        processingMeetingID = meetingID
+        processingWarnings = []
+        defer {
+            processingMeetingID = nil
+            processingWarnings = nil
+            processingStage = nil
+            transcribingMeetingID = nil
+        }
+
+        var silentRecordingIDs = Set<UUID>()
+        let recordings = meeting.audioRecordings.sorted {
+            if $0.channel == $1.channel { return $0.createdAt < $1.createdAt }
+            return $0.channel == .microphone
+        }
+        for recording in recordings {
+            let stage: MeetingProcessingStage = recording.channel == .microphone
+                ? .transcribingMicrophone : .transcribingSystemAudio
+            // Resume: a channel whose latest attempt completed is not redone.
+            if let current = meetings.first(where: { $0.id == meetingID }),
+               current.latestTranscriptionVersion(for: recording.id)?.status == .completed {
+                continue
+            }
+            processingStage = stage
+            await setProcessingState(.running(stage: stage), meetingID: meetingID)
+            do {
+                try Task.checkCancellation()
+                guard try await containsSpeech(recording) else {
+                    silentRecordingIDs.insert(recording.id)
+                    report(
+                        "No speech was detected in \(recording.channel.displayName); that channel was safely skipped.",
+                        kind: .channelSkippedSilent
+                    )
+                    continue
+                }
+            } catch is CancellationError {
+                await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
+                return
+            } catch {
+                report(error.localizedDescription, kind: .stageFailed)
+                continue
+            }
+            transcribingMeetingID = meetingID
+            await transcribe(meetingID: meetingID, recordingID: recording.id)
+            transcribingMeetingID = nil
+            if Task.isCancelled {
+                await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
+                return
+            }
+        }
+
+        if let system = recordings.first(where: { $0.channel == .systemAudio }),
+           !silentRecordingIDs.contains(system.id),
+           meetings.first(where: { $0.id == meetingID })?.diarizationTurns
+            .contains(where: { $0.sourceRecordingID == system.id }) != true {
+            processingStage = .diarizingSystemAudio
+            await setProcessingState(.running(stage: .diarizingSystemAudio), meetingID: meetingID)
+            await diarizeSystemAudio(meetingID: meetingID)
+            if Task.isCancelled {
+                await setProcessingState(.cancelled(stage: .diarizingSystemAudio), meetingID: meetingID)
+                return
+            }
+        }
+
+        await setProcessingState(
+            .readyForReview(warnings: processingWarnings ?? []),
+            meetingID: meetingID
+        )
+    }
+
+    /// Display-only suggestions; confirming one uses `linkSpeakerToPerson`.
+    func speakerNameProposals(meetingID: UUID) -> [SpeakerNameProposal] {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return [] }
+        return SpeakerNameProposer.proposals(for: meeting, persons: persons)
+    }
+
+    func contextualVocabulary(for meeting: Meeting) -> ContextualVocabularyBuilder.Result {
+        let names = meeting.plannedAttendeePersonIDs.compactMap { id in
+            persons.first(where: { $0.id == id })?.displayName
+        }
+        return ContextualVocabularyBuilder.build(
+            title: meeting.title,
+            attendeeNames: names,
+            contextTerms: meeting.contextTerms
+        )
+    }
+
+    private func setProcessingState(_ state: MeetingProcessingState, meetingID: UUID) async {
+        do {
+            guard var meeting = try await repository.meeting(id: meetingID) else { return }
+            meeting.processingState = state
+            meeting.updatedAt = .now
+            try await repository.save(meeting)
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Inside the automatic chain, outcomes are collected with the meeting;
+    /// outside it they keep the existing alert behaviour.
+    private func report(_ message: String, kind: MeetingProcessingWarning.Kind = .other) {
+        if processingWarnings != nil {
+            processingWarnings?.append(MeetingProcessingWarning(
+                kind: kind,
+                stage: processingStage,
+                message: message
+            ))
+        } else {
+            errorMessage = message
         }
     }
 

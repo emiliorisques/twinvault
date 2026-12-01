@@ -1,0 +1,74 @@
+import Foundation
+
+/// Read-only context from the Mac's local calendar for the meeting about to
+/// start. Only the event title and attendee display names are used; e-mail
+/// addresses and any other attendee data are never read into TwinVault.
+struct CalendarMeetingContext: Equatable, Sendable {
+    let eventTitle: String?
+    let attendeeNames: [String]
+}
+
+protocol CalendarContextProviding: Sendable {
+    /// Returns the best local event overlapping `date` (or starting soon), or
+    /// nil when there is none or access is not granted. Never throws to the UI.
+    func currentMeetingContext(at date: Date) async -> CalendarMeetingContext?
+}
+
+struct NoCalendarContextProvider: CalendarContextProviding {
+    func currentMeetingContext(at date: Date) async -> CalendarMeetingContext? { nil }
+}
+
+/// Pure selection rules, kept separate from EventKit so they are testable.
+enum CalendarEventSelector {
+    struct Candidate: Equatable, Sendable {
+        let title: String?
+        let startDate: Date
+        let endDate: Date
+        let isAllDay: Bool
+        let attendeeNames: [String]
+    }
+
+    static let upcomingTolerance: TimeInterval = 10 * 60
+
+    static func select(_ candidates: [Candidate], at date: Date) -> Candidate? {
+        let eligible = candidates.filter { candidate in
+            !candidate.isAllDay
+                && candidate.endDate > date
+                && candidate.startDate <= date.addingTimeInterval(upcomingTolerance)
+        }
+        // Prefer an event already in progress, then the one starting soonest;
+        // among overlapping events prefer the one that started most recently.
+        return eligible.min { lhs, rhs in
+            let lhsOngoing = lhs.startDate <= date
+            let rhsOngoing = rhs.startDate <= date
+            if lhsOngoing != rhsOngoing { return lhsOngoing }
+            if lhsOngoing { return lhs.startDate > rhs.startDate }
+            return lhs.startDate < rhs.startDate
+        }
+    }
+
+    /// Splits attendee names into those exactly matching a local Person and the rest.
+    static func match(
+        attendeeNames: [String],
+        persons: [Person]
+    ) -> (personIDs: [UUID], unmatchedNames: [String]) {
+        func key(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines)
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        }
+        var byName: [String: [UUID]] = [:]
+        for person in persons { byName[key(person.displayName), default: []].append(person.id) }
+        var matched: [UUID] = []
+        var unmatched: [String] = []
+        for name in attendeeNames {
+            // Ambiguous names (two local people with the same name) are never
+            // resolved automatically; they stay vocabulary only.
+            if let ids = byName[key(name)], ids.count == 1 {
+                if !matched.contains(ids[0]) { matched.append(ids[0]) }
+            } else {
+                unmatched.append(name)
+            }
+        }
+        return (matched, unmatched)
+    }
+}

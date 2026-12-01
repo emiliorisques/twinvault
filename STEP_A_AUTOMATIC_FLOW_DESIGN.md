@@ -189,10 +189,18 @@ Whisper decoding remains.
 
 Today `transcribe` passes `contextualTerms: [meeting.title]`.
 
+- **Local calendar (EventKit, read-only, approved D1):** when the New Meeting sheet opens,
+  `CalendarContextProvider` looks for the local calendar event overlapping now (or starting within
+  10 minutes). Its title pre-fills an empty meeting title and its attendee display names (never
+  e-mail addresses) become vocabulary candidates. Calendar access is requested only on first use;
+  denial or no event leaves the fields empty. Attendee names that exactly match a local `Person`
+  display name are pre-selected as planned attendees (user can untick); others are used only as
+  vocabulary, never auto-created as people.
 - `NewMeetingView` gets two optional fields: **Asistentes** (multi-select from local `Person`s,
-  with "create new" using the existing `createPerson`) and **Empresas / términos** (free text,
-  comma-separated).
+  pre-filled from the calendar) and **Términos** (free text, comma-separated, for companies or
+  anything else).
 - Stored in the meeting payload as `plannedAttendeePersonIDs: [UUID]` and `contextTerms: [String]`
+  (calendar names that match no Person are stored in `contextTerms` before the manual terms)
   (`decodeIfPresent`, default empty). These are *planned attendance*, not `MeetingParticipant`
   (which stays reserved for confirmed links and is pruned by unlink logic).
 - `ContextualVocabularyBuilder` (pure): `[title] + attendee display names + context terms`, passed
@@ -246,7 +254,7 @@ Branch `step-a-automatic-flow` from `main`, local only, no push. Commits in this
 
 ## Decisions needed from Emilio
 
-*1 Dec 2026: D2, D3 and D4 approved as proposed («D2-D4 ok»). D1 open.*
+*1 Dec 2026: D2, D3 and D4 approved as proposed («D2-D4 ok»). D1 approved: vocabulary filled automatically from the local Calendar (event title + attendee names) plus an optional free-text field; Company OS Fichas only once a direct connection exists, not in A («ok»).*
 
 - **D1 — Vocabulary source.** Updated option, since reading the Mac's local Calendar (EventKit)
   was approved for TwinVault on 1 Dec: when recording starts, take the title and attendee display

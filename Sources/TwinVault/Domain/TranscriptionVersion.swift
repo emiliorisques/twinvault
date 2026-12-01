@@ -464,3 +464,15 @@ extension TranscriptionEngineMetadata {
             .map { TranscriptionEngineMetadata(providerIdentifier: $0) }
     }
 }
+
+extension TranscriptionEngineMetadata {
+    /// Returns a copy with additional run parameters; existing keys win.
+    func adding(parameters extra: [String: String]) -> TranscriptionEngineMetadata {
+        TranscriptionEngineMetadata(
+            providerIdentifier: providerIdentifier,
+            modelIdentifier: modelIdentifier,
+            modelVersion: modelVersion,
+            parameters: parameters.merging(extra) { existing, _ in existing }
+        )
+    }
+}
