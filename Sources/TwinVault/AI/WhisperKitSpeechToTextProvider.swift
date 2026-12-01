@@ -70,6 +70,17 @@ extension WhisperTranscribingEngine {
     }
 }
 
+/// Step A: identifies the language of an in-memory 16 kHz mono window. It
+/// uses only an already-loaded local model and never downloads one.
+protocol SampleLanguageIdentifying: Sendable {
+    func identifyLanguage(samples16kHz: [Float]) async throws -> (languageCode: String, confidence: Double)
+}
+
+enum LiveLanguageIdentificationError: LocalizedError {
+    case modelNotReady
+    var errorDescription: String? { "The local language model is not loaded." }
+}
+
 protocol WhisperLanguageIdentifyingEngine: Sendable {
     func identifyLanguages(
         audioPath: String,
@@ -80,7 +91,7 @@ protocol WhisperLanguageIdentifyingEngine: Sendable {
 
 /// Owns the third-party runtime behind an actor so its non-Sendable model
 /// objects never cross a concurrency boundary.
-actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyingEngine, ModelPreparing {
+actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyingEngine, ModelPreparing, SampleLanguageIdentifying {
     static let modelName = "large-v3-v20240930_626MB"
 
     private let modelsDirectory: URL
@@ -301,6 +312,16 @@ actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyi
                 )
             }
         }
+    }
+
+    func identifyLanguage(samples16kHz: [Float]) async throws -> (languageCode: String, confidence: Double) {
+        if pipeline == nil, await prepareLocalModels() != .ready {
+            throw LiveLanguageIdentificationError.modelNotReady
+        }
+        let pipeline = try await loadPipeline(localOnly: true)
+        let result = try await pipeline.detectLangauge(audioArray: samples16kHz)
+        let logProbability = result.langProbs[result.language] ?? -.infinity
+        return (result.language, logProbability.isFinite ? Double(exp(logProbability)) : 0)
     }
 
     private func loadPipeline(localOnly: Bool = false) async throws -> WhisperKit {

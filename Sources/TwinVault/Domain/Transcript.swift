@@ -40,6 +40,28 @@ protocol AcousticLanguageIdentifying: Sendable {
         in recording: AudioRecordingReference,
         progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
     ) async throws -> [AcousticLanguageObservation]
+    /// Step A: identifies only windows not reliably covered by live evidence.
+    func identifyLanguages(
+        in recording: AudioRecordingReference,
+        reusing evidence: PrecomputedLanguageEvidence?,
+        progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> LanguageIdentificationResult
+}
+
+extension AcousticLanguageIdentifying {
+    func identifyLanguages(
+        in recording: AudioRecordingReference,
+        reusing evidence: PrecomputedLanguageEvidence?,
+        progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> LanguageIdentificationResult {
+        let observations = try await identifyLanguages(in: recording, progressHandler: progressHandler)
+        return LanguageIdentificationResult(
+            observations: observations,
+            source: .postHoc,
+            reusedWindowCount: 0,
+            totalWindowCount: observations.count
+        )
+    }
 }
 
 protocol SpeechTurnDetecting: Sendable {
@@ -190,6 +212,9 @@ struct TranscriptionRequest: Sendable {
     /// Explicit local vocabulary supplied by the user or workspace context.
     /// Providers may ignore it; they must never silently rewrite evidence.
     let contextualTerms: [String]
+    /// Step A: language observations gathered while recording. Only routing
+    /// providers use it, and only where it reliably covers the file.
+    let precomputedLanguageEvidence: PrecomputedLanguageEvidence?
     let progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
 
     init(
@@ -197,12 +222,14 @@ struct TranscriptionRequest: Sendable {
         recordings: [AudioRecordingReference],
         localeIdentifiers: [String] = Meeting.defaultTranscriptionLocaleIdentifiers,
         contextualTerms: [String] = [],
+        precomputedLanguageEvidence: PrecomputedLanguageEvidence? = nil,
         progressHandler: (@Sendable (TranscriptionProgress) -> Void)? = nil
     ) {
         self.meetingID = meetingID
         self.recordings = recordings
         self.localeIdentifiers = localeIdentifiers
         self.contextualTerms = ContextualVocabulary.sanitize(contextualTerms)
+        self.precomputedLanguageEvidence = precomputedLanguageEvidence
         self.progressHandler = progressHandler
     }
 }

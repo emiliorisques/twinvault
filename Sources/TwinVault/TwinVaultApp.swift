@@ -77,6 +77,10 @@ struct TwinVaultApplication: App {
             )
             appModel.automaticProcessingEnabled = true
             appModel.calendarContextProvider = EventKitCalendarContextProvider()
+            appModel.liveLanguageAnalysis = LocalLiveLanguageAnalysisService(
+                engine: whisperEngine,
+                systemAudio: systemAudio
+            )
             _model = State(initialValue: appModel)
         } catch {
             fatalError("Unable to initialize local vault: \(error)")

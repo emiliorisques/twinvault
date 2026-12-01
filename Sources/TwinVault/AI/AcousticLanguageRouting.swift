@@ -283,6 +283,39 @@ actor WhisperKitAcousticLanguageIdentifier: AcousticLanguageIdentifying {
         )
     }
 
+    func identifyLanguages(
+        in recording: AudioRecordingReference,
+        reusing evidence: PrecomputedLanguageEvidence?,
+        progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> LanguageIdentificationResult {
+        let fileURL = try validatedURL(for: recording)
+        let turns = try turnDetector.detectTurns(in: fileURL)
+        let windows = LanguageAnalysisWindowPlanner.windows(for: turns)
+        let plan = LanguageEvidenceReusePlanner.plan(windows: windows, evidence: evidence)
+        var observations = plan.reusedObservations
+        if !plan.remainingWindows.isEmpty {
+            observations += try await engine.identifyLanguages(
+                audioPath: fileURL.path,
+                windows: plan.remainingWindows,
+                progressHandler: progressHandler
+            )
+        }
+        let source: LanguageEvidenceSource
+        if plan.reusedWindowCount == 0 {
+            source = .postHoc
+        } else if plan.remainingWindows.isEmpty {
+            source = .live
+        } else {
+            source = .mixed
+        }
+        return LanguageIdentificationResult(
+            observations: observations.sorted { $0.startTime < $1.startTime },
+            source: source,
+            reusedWindowCount: plan.reusedWindowCount,
+            totalWindowCount: windows.count
+        )
+    }
+
     private func validatedURL(for recording: AudioRecordingReference) throws -> URL {
         let component = recording.relativePath
         guard !component.isEmpty, (component as NSString).lastPathComponent == component else {
@@ -336,20 +369,55 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
         guard let recording = request.recordings.first else {
             throw LocalTranscriptionError.noRecording
         }
-        let observations: [AcousticLanguageObservation]
+        let identification: LanguageIdentificationResult
         do {
-            observations = try await languageIdentifier.identifyLanguages(
+            identification = try await languageIdentifier.identifyLanguages(
                 in: recording,
+                reusing: request.precomputedLanguageEvidence,
                 progressHandler: request.progressHandler
             )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            return try await multilingualProvider.transcribe(request)
+            return Self.annotated(
+                try await multilingualProvider.transcribe(request),
+                parameters: ["languageEvidence": "unavailable"]
+            )
         }
 
         try Task.checkCancellation()
+        var parameters = [
+            "languageEvidence": identification.source.rawValue,
+            "languageWindowsReused": "\(identification.reusedWindowCount)/\(identification.totalWindowCount)"
+        ]
+        if let evidence = request.precomputedLanguageEvidence {
+            parameters["liveLanguageDroppedSampleRatio"] = String(format: "%.4f", evidence.droppedSampleRatio)
+            parameters["liveLanguageEvidenceReliable"] = String(evidence.isReliable)
+        }
+        return Self.annotated(
+            try await route(request, recording: recording, observations: identification.observations),
+            parameters: parameters
+        )
+    }
+
+    private static func annotated(
+        _ output: TranscriptionOutput,
+        parameters: [String: String]
+    ) -> TranscriptionOutput {
+        TranscriptionOutput(
+            segments: output.segments,
+            reviewIntervals: output.reviewIntervals,
+            unavailableLocaleIdentifiers: output.unavailableLocaleIdentifiers,
+            engines: output.engines.map { $0.adding(parameters: parameters) }
+        )
+    }
+
+    private func route(
+        _ request: TranscriptionRequest,
+        recording: AudioRecordingReference,
+        observations: [AcousticLanguageObservation]
+    ) async throws -> TranscriptionOutput {
         switch router.decision(for: observations).target {
         case .multilingual:
             return try await multilingualProvider.transcribe(request)

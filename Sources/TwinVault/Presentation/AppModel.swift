@@ -67,6 +67,11 @@ final class AppModel {
     /// Step A: outcome of loading local models while recording (nil = not attempted).
     private(set) var modelPreparation: ModelPreparationResult?
     private var modelWarmUpTask: Task<Void, Never>?
+    /// Step A: live language identification while recording (optional).
+    var liveLanguageAnalysis: (any LiveLanguageAnalysisService)?
+    /// In-memory only: evidence is a routing cache; after a restart the
+    /// post-hoc identification simply runs in full, as before.
+    private var pendingLanguageEvidence: [UUID: PrecomputedLanguageEvidence] = [:]
     private var processingWarnings: [MeetingProcessingWarning]?
     private var processingStage: MeetingProcessingStage?
     var canDiarizeLocally: Bool { diarizationProvider != nil }
@@ -478,6 +483,10 @@ final class AppModel {
             activeSession = session
             await load()
             startModelWarmUp()
+            liveLanguageAnalysis?.start(
+                microphone: session.meeting.audioRecordings.first { $0.channel == .microphone },
+                systemAudio: session.meeting.audioRecordings.first { $0.channel == .systemAudio }
+            )
         } catch {
             audio.stop()
             try? await systemAudio.stopSystemAudioCapture()
@@ -507,6 +516,9 @@ final class AppModel {
                 message: error.localizedDescription
             )
             errorMessage = error.localizedDescription
+        }
+        if let liveLanguageAnalysis {
+            pendingLanguageEvidence.merge(await liveLanguageAnalysis.finish()) { _, new in new }
         }
         session.stop()
         if automaticProcessingEnabled { session.queueAutomaticProcessing() }
@@ -829,6 +841,7 @@ final class AppModel {
                 recordings: [recording],
                 localeIdentifiers: profile.localeIdentifiers,
                 contextualTerms: vocabulary.terms,
+                precomputedLanguageEvidence: pendingLanguageEvidence[recordingID],
                 progressHandler: { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard self?.transcriptionActivity?.id == activityID else { return }

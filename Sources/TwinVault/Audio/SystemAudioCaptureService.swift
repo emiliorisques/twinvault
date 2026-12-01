@@ -72,6 +72,13 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
 
     var isCapturing: Bool { stream != nil && !isStopping }
 
+    /// Step A: optional analysis tee. The sink receives each sample buffer
+    /// after it was handed to the writer, with its time relative to the file's
+    /// first sample. It runs on the writer queue and must not block.
+    func setAnalysisSink(_ sink: (@Sendable (CMSampleBuffer, TimeInterval) -> Void)?) {
+        sampleWriter?.setAnalysisSink(sink)
+    }
+
     func authorizationStatus() -> CaptureAuthorizationStatus {
         CGPreflightScreenCaptureAccess() ? .authorized : .notDetermined
     }
@@ -219,6 +226,12 @@ private final class SystemAudioSampleWriter: NSObject, SCStreamOutput, @unchecke
     private let outputURL: URL
     private var didStartSession = false
     private var didFinish = false
+    private var firstPresentationTime: CMTime?
+    private var analysisSink: (@Sendable (CMSampleBuffer, TimeInterval) -> Void)?
+
+    func setAnalysisSink(_ sink: (@Sendable (CMSampleBuffer, TimeInterval) -> Void)?) {
+        sampleQueue.async { [self] in analysisSink = sink }
+    }
 
     init(outputURL: URL) throws {
         self.outputURL = outputURL
@@ -250,10 +263,15 @@ private final class SystemAudioSampleWriter: NSObject, SCStreamOutput, @unchecke
         if !didStartSession {
             guard assetWriter.startWriting() else { return }
             assetWriter.startSession(atSourceTime: sampleBuffer.presentationTimeStamp)
+            firstPresentationTime = sampleBuffer.presentationTimeStamp
             didStartSession = true
         }
         if input.isReadyForMoreMediaData {
             input.append(sampleBuffer)
+        }
+        if let analysisSink, let firstPresentationTime {
+            let relative = CMTimeSubtract(sampleBuffer.presentationTimeStamp, firstPresentationTime)
+            analysisSink(sampleBuffer, max(0, relative.seconds))
         }
     }
 
