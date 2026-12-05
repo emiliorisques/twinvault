@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000099 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000099 /* HomeView.swift */; };
 		A10000000000000000000098 /* CompanyOSCalendarFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000098 /* CompanyOSCalendarFeed.swift */; };
 		A10000000000000000000001 /* Meeting.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* Meeting.swift */; };
 		A1000000000000000000003A /* MeetingProcessing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000043 /* MeetingProcessing.swift */; };
@@ -80,6 +81,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		B10000000000000000000099 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		B10000000000000000000098 /* CompanyOSCalendarFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyOSCalendarFeed.swift; sourceTree = "<group>"; };
 		B10000000000000000000001 /* Meeting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Meeting.swift; sourceTree = "<group>"; };
 		B10000000000000000000043 /* MeetingProcessing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingProcessing.swift; sourceTree = "<group>"; };
@@ -242,6 +244,7 @@
 				B10000000000000000000008 /* Views.swift */,
 				B10000000000000000000093 /* MeetingBrowser.swift */,
 				B10000000000000000000096 /* UpcomingMeetingView.swift */,
+				B10000000000000000000099 /* HomeView.swift */,
 			);
 			path = Presentation;
 			sourceTree = "<group>";
@@ -422,6 +425,7 @@
 				A10000000000000000000008 /* Views.swift in Sources */,
 				A10000000000000000000093 /* MeetingBrowser.swift in Sources */,
 				A10000000000000000000096 /* UpcomingMeetingView.swift in Sources */,
+				A10000000000000000000099 /* HomeView.swift in Sources */,
 				A10000000000000000000009 /* TwinVaultApp.swift in Sources */,
 				A10000000000000000000012 /* Transcript.swift in Sources */,
 				A10000000000000000000013 /* SystemAudioCaptureService.swift in Sources */,

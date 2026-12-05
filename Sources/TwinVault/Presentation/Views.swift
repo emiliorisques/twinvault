@@ -3,6 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum AppNavigationRoute: Hashable {
+    case home
+    case calendarSettings
     case meeting(UUID)
     case person(UUID)
     case upcoming(String)
@@ -17,6 +19,8 @@ struct MeetingsListView: View {
     @State private var testMeetingIDs = TestMeetingPreferences.load()
     @State private var showingTests = false
     @State private var showingCalendarChoice = false
+    @State private var selection: AppNavigationRoute? = .home
+    @State private var reviewedIDs = ReviewedMeetingPreferences.load()
 
     private var grouped: (groups: [MeetingListGrouping.Group], tests: [Meeting]) {
         MeetingListGrouping.groups(
@@ -43,25 +47,55 @@ struct MeetingsListView: View {
     }
 
 
-    private var upcomingSourceText: String {
-        switch model.upcomingSource {
-        case let .companyOS(updatedAt):
-            "Outlook vía Company OS · " + updatedAt.formatted(.dateTime.locale(MeetingListGrouping.spanish).weekday(.abbreviated).hour().minute())
-        case .macCalendars: "Calendarios del Mac"
-        case let .none(reason): reason ?? "Sin agenda de trabajo"
+    @ViewBuilder
+    private func destination(_ route: AppNavigationRoute) -> some View {
+        switch route {
+        case .home:
+            HomeView(testIDs: testMeetingIDs, reviewedIDs: $reviewedIDs) { selection = $0 }
+        case .calendarSettings:
+            CalendarSettingsView()
+        case let .meeting(id):
+            if let meeting = model.meetings.first(where: { $0.id == id }) {
+                if let source = meeting.importedSource {
+                    ImportedMeetingDetailView(meeting: meeting, source: source)
+                } else {
+                    MeetingDetailView(meeting: meeting)
+                }
+            } else {
+                ContentUnavailableView("Reunión no encontrada", systemImage: "questionmark.circle")
+            }
+        case let .upcoming(id):
+            if let event = model.upcomingEvents.first(where: { $0.id == id }) {
+                UpcomingMeetingView(
+                    event: event,
+                    meetings: model.meetings.filter { !testMeetingIDs.contains($0.id) }
+                )
+            } else {
+                ContentUnavailableView("Esta reunión ya no está en tu agenda", systemImage: "calendar.badge.exclamationmark")
+            }
+        case let .person(id):
+            if let person = model.persons.first(where: { $0.id == id }) {
+                PersonDetailView(person: person)
+            }
         }
     }
 
     var body: some View {
         NavigationSplitView {
-            List {
-                if searchText.isEmpty, !model.availableCalendars.isEmpty {
+            List(selection: $selection) {
+                if searchText.isEmpty {
                     Section {
-                        if model.workCalendarIDs.isEmpty {
-                            Button("Elegir calendarios de trabajo…") { showingCalendarChoice = true }
-                                .buttonStyle(.link)
-                        } else if model.upcomingEvents.isEmpty {
-                            Text("Nada en los próximos 7 días").font(.caption).foregroundStyle(.secondary)
+                        NavigationLink(value: AppNavigationRoute.home) {
+                            Label("Inicio", systemImage: "house")
+                        }
+                        NavigationLink(value: AppNavigationRoute.calendarSettings) {
+                            Label("Calendario de trabajo", systemImage: "calendar")
+                        }
+                    }
+                    Section {
+                        if model.upcomingEvents.isEmpty {
+                            Text(model.upcomingSource.isHealthy ? "Nada en los próximos 7 días" : model.upcomingSource.statusText)
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         ForEach(model.upcomingEvents) { event in
                             NavigationLink(value: AppNavigationRoute.upcoming(event.id)) {
@@ -69,23 +103,14 @@ struct MeetingsListView: View {
                             }
                         }
                     } header: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 0) {
-                                SidebarHeader(title: "Próximas · trabajo")
-                                Text(upcomingSourceText)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .textCase(nil)
-                            }
-                            Spacer()
-                            if !model.workCalendarIDs.isEmpty {
-                                Button("Calendarios", systemImage: "calendar.badge.checkmark") {
-                                    showingCalendarChoice = true
-                                }
-                                .labelStyle(.iconOnly)
-                                .buttonStyle(.borderless)
-                                .help("Elegir qué calendarios son de trabajo")
-                            }
+                        SidebarHeader(title: "Próximas · trabajo")
+                    }
+                    let pending = HomeOverview.pendingReview(model.meetings, testIDs: testMeetingIDs, reviewedIDs: reviewedIDs)
+                    if !pending.isEmpty {
+                        Section {
+                            ForEach(pending.prefix(5)) { meeting in meetingLink(meeting) }
+                        } header: {
+                            SidebarHeader(title: "Pendiente de revisar · \(pending.count)")
                         }
                     }
                 }
@@ -116,48 +141,41 @@ struct MeetingsListView: View {
                 }
             }
             .listStyle(.sidebar)
-            .frame(minWidth: 300)
-            .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 460)
-            .searchable(text: $searchText, placement: .sidebar, prompt: "Buscar en reuniones")
-            .navigationTitle("TwinVault")
-            .toolbar {
-                Button("Importar de Granola", systemImage: "square.and.arrow.down") {
-                    showingGranolaImporter = true
+            .frame(minWidth: 280)
+            .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 440)
+        } detail: {
+            NavigationStack {
+                destination(selection ?? .home)
+                    .navigationDestination(for: AppNavigationRoute.self) { destination($0) }
+            }
+            .id(selection)
+        }
+        .navigationTitle("TwinVault")
+        .searchable(text: $searchText, placement: .toolbar, prompt: "Buscar en reuniones, resúmenes y transcripciones")
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                AgendaStatusPill(source: model.upcomingSource) { selection = .calendarSettings }
+            }
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Button("Importar de Granola…", systemImage: "square.and.arrow.down") {
+                        showingGranolaImporter = true
+                    }
+                    Button("Nueva persona…", systemImage: "person.badge.plus") {
+                        showingNewPerson = true
+                    }
+                } label: {
+                    Label("Más", systemImage: "ellipsis.circle")
                 }
-                .help("Importa un export CSV de Granola. Nada sale de este Mac.")
-                Button("Nueva persona", systemImage: "person.badge.plus") {
-                    showingNewPerson = true
-                }
-                Button("Nueva reunión", systemImage: "plus") {
+                .help("Importar de Granola o crear una persona. Nada sale de este Mac.")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Grabar", systemImage: "mic") {
                     showingNewMeeting = true
                 }
                 .disabled(model.activeSession != nil)
+                .help("Nueva reunión y empezar a grabar")
             }
-            .navigationDestination(for: AppNavigationRoute.self) { route in
-                switch route {
-                case let .meeting(id):
-                    if let meeting = model.meetings.first(where: { $0.id == id }) {
-                        if let source = meeting.importedSource {
-                            ImportedMeetingDetailView(meeting: meeting, source: source)
-                        } else {
-                            MeetingDetailView(meeting: meeting)
-                        }
-                    }
-                case let .upcoming(id):
-                    if let event = model.upcomingEvents.first(where: { $0.id == id }) {
-                        UpcomingMeetingView(
-                            event: event,
-                            meetings: model.meetings.filter { !testMeetingIDs.contains($0.id) }
-                        )
-                    }
-                case let .person(id):
-                    if let person = model.persons.first(where: { $0.id == id }) {
-                        PersonDetailView(person: person)
-                    }
-                }
-            }
-        } detail: {
-            ContentUnavailableView("Elige una reunión", systemImage: "waveform")
         }
         .sheet(isPresented: $showingNewMeeting) { NewMeetingView() }
         .sheet(isPresented: $showingNewPerson) { NewPersonView() }
