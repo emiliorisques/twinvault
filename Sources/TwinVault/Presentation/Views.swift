@@ -12,27 +12,54 @@ struct MeetingsListView: View {
     @State private var showingNewMeeting = false
     @State private var showingNewPerson = false
     @State private var showingGranolaImporter = false
+    @State private var searchText = ""
+    @State private var testMeetingIDs = TestMeetingPreferences.load()
+    @State private var showingTests = false
+
+    private var grouped: (groups: [MeetingListGrouping.Group], tests: [Meeting]) {
+        MeetingListGrouping.groups(
+            model.meetings.filter { MeetingListGrouping.matches($0, query: searchText) },
+            testIDs: testMeetingIDs
+        )
+    }
+
+    private func toggleTest(_ id: UUID) {
+        if testMeetingIDs.contains(id) { testMeetingIDs.remove(id) } else { testMeetingIDs.insert(id) }
+        TestMeetingPreferences.save(testMeetingIDs)
+    }
+
+    @ViewBuilder
+    private func meetingLink(_ meeting: Meeting) -> some View {
+        NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
+            MeetingRow(meeting: meeting)
+        }
+        .contextMenu {
+            Button(testMeetingIDs.contains(meeting.id) ? "Quitar de pruebas" : "Marcar como prueba") {
+                toggleTest(meeting.id)
+            }
+        }
+    }
 
     var body: some View {
         NavigationSplitView {
             List {
-                Section("Meetings") {
-                    ForEach(model.meetings) { meeting in
-                        NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(meeting.title).font(.headline)
-                                HStack(spacing: 6) {
-                                    Text(meeting.startDate, format: .dateTime.day().month().year().hour().minute())
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    if let source = meeting.importedSource {
-                                        ImportedSourceBadge(provider: source.provider)
-                                    }
-                                }
-                            }
-                        }
+                let content = grouped
+                ForEach(content.groups) { group in
+                    Section(group.title) {
+                        ForEach(group.meetings) { meeting in meetingLink(meeting) }
                     }
                 }
-                Section("People") {
+                if content.groups.isEmpty, !searchText.isEmpty {
+                    Text("Ninguna reunión contiene «\(searchText)»").foregroundStyle(.secondary)
+                }
+                if !content.tests.isEmpty {
+                    Section(isExpanded: $showingTests) {
+                        ForEach(content.tests) { meeting in meetingLink(meeting) }
+                    } header: {
+                        Text("Pruebas · \(content.tests.count)")
+                    }
+                }
+                Section("Personas") {
                     ForEach(model.persons) { person in
                         NavigationLink(value: AppNavigationRoute.person(person.id)) {
                             Label(person.displayName, systemImage: "person.crop.circle")
@@ -40,16 +67,19 @@ struct MeetingsListView: View {
                     }
                 }
             }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 420)
+            .searchable(text: $searchText, placement: .sidebar, prompt: "Buscar en reuniones")
             .navigationTitle("TwinVault")
             .toolbar {
-                Button("Import from Granola", systemImage: "square.and.arrow.down") {
+                Button("Importar de Granola", systemImage: "square.and.arrow.down") {
                     showingGranolaImporter = true
                 }
-                .help("Import a Granola CSV export. Nothing leaves this Mac.")
-                Button("New Person", systemImage: "person.badge.plus") {
+                .help("Importa un export CSV de Granola. Nada sale de este Mac.")
+                Button("Nueva persona", systemImage: "person.badge.plus") {
                     showingNewPerson = true
                 }
-                Button("New Meeting", systemImage: "plus") {
+                Button("Nueva reunión", systemImage: "plus") {
                     showingNewMeeting = true
                 }
                 .disabled(model.activeSession != nil)
@@ -71,7 +101,7 @@ struct MeetingsListView: View {
                 }
             }
         } detail: {
-            ContentUnavailableView("Select a meeting", systemImage: "waveform")
+            ContentUnavailableView("Elige una reunión", systemImage: "waveform")
         }
         .sheet(isPresented: $showingNewMeeting) { NewMeetingView() }
         .sheet(isPresented: $showingNewPerson) { NewPersonView() }
@@ -84,7 +114,7 @@ struct MeetingsListView: View {
             case let .failure(error): model.errorMessage = error.localizedDescription
             }
         }
-        .alert("Granola import", isPresented: Binding(
+        .alert("Importar de Granola", isPresented: Binding(
             get: { model.granolaImportMessage != nil },
             set: { if !$0 { model.granolaImportMessage = nil } }
         )) { Button("OK") { model.granolaImportMessage = nil } } message: {
@@ -1435,56 +1465,76 @@ struct ImportedSourceBadge: View {
 /// Read-only view of a meeting imported from another tool. It has no audio,
 /// timing or speakers, so none of the evidence tools apply to it.
 struct ImportedMeetingDetailView: View {
+    private enum Tab: String, CaseIterable, Identifiable {
+        case summary = "Resumen", transcript = "Transcripción", notes = "Notas"
+        var id: Self { self }
+    }
+
     let meeting: Meeting
     let source: ImportedMeetingSource
-    @State private var showingTranscript = false
+    @State private var tab: Tab = .summary
+
+    private var availableTabs: [Tab] {
+        Tab.allCases.filter { tab in
+            switch tab {
+            case .summary: true
+            case .transcript: !source.transcriptText.isEmpty
+            case .notes: !source.ownNotes.isEmpty
+            }
+        }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text(meeting.title).font(.largeTitle.bold())
+            VStack(alignment: .leading, spacing: 14) {
+                Text(longDate).font(.subheadline).foregroundStyle(.secondary)
+                Text(meeting.title).font(.title.weight(.semibold))
+                    .textSelection(.enabled)
                 HStack(spacing: 8) {
                     ImportedSourceBadge(provider: source.provider)
-                    Text(meeting.startDate.formatted(date: .long, time: .shortened))
+                    Text("Sin audio, horas ni hablantes: el texto es tal cual lo dio \(source.provider.displayName).")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Label(
-                    "Imported from \(source.provider.displayName) on \(source.importedAt.formatted(date: .abbreviated, time: .omitted)). No audio, timings or speakers: the text is kept as \(source.provider.displayName) delivered it.",
-                    systemImage: "info.circle"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                if !source.summaryMarkdown.isEmpty {
-                    Text("Summary").font(.title2.bold())
-                    Text(markdown(source.summaryMarkdown))
-                        .textSelection(.enabled)
+                if availableTabs.count > 1 {
+                    Picker("Vista", selection: $tab) {
+                        ForEach(availableTabs) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 360)
+                    .padding(.top, 4)
                 }
-                if !source.ownNotes.isEmpty {
-                    Text("Your notes").font(.title2.bold())
+                Divider()
+                switch tab {
+                case .summary:
+                    if source.summaryMarkdown.isEmpty {
+                        Text("Esta reunión no tiene resumen.").foregroundStyle(.secondary)
+                    } else {
+                        MarkdownBlocksView(markdown: source.summaryMarkdown)
+                    }
+                case .transcript:
+                    Text(source.transcriptText)
+                        .textSelection(.enabled)
+                        .lineSpacing(3)
+                case .notes:
                     Text(source.ownNotes).textSelection(.enabled)
                 }
-                if !source.transcriptText.isEmpty {
-                    DisclosureGroup(isExpanded: $showingTranscript) {
-                        Text(source.transcriptText)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 8)
-                    } label: {
-                        Text("Transcript").font(.title2.bold())
-                    }
-                }
             }
-            .padding(24)
+            .padding(.horizontal, 32)
+            .padding(.vertical, 24)
+            .frame(maxWidth: 820, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .navigationTitle(meeting.title)
+        .onChange(of: meeting.id) { tab = .summary }
     }
 
-    private func markdown(_ value: String) -> AttributedString {
-        (try? AttributedString(
-            markdown: value,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(value)
+    private var longDate: String {
+        let formatter = DateFormatter()
+        formatter.locale = MeetingListGrouping.spanish
+        formatter.setLocalizedDateFormatFromTemplate("EEEE d MMMM yyyy HH:mm")
+        let text = formatter.string(from: meeting.startDate)
+        return text.prefix(1).uppercased() + text.dropFirst()
     }
 }

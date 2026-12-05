@@ -15,6 +15,7 @@
 		A10000000000000000000006 /* AudioRecordingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000006 /* AudioRecordingService.swift */; };
 		A10000000000000000000007 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007 /* AppModel.swift */; };
 		A10000000000000000000008 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* Views.swift */; };
+		A10000000000000000000093 /* MeetingBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000093 /* MeetingBrowser.swift */; };
 		A10000000000000000000009 /* TwinVaultApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000009 /* TwinVaultApp.swift */; };
 		A10000000000000000000010 /* RecordingSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* RecordingSessionTests.swift */; };
 		A10000000000000000000011 /* JSONMeetingRepositoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* JSONMeetingRepositoryTests.swift */; };
@@ -43,6 +44,7 @@
 		A10000000000000000000032 /* ExternalIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000035 /* ExternalIdentityTests.swift */; };
 		A10000000000000000000033 /* SQLiteMeetingRepositoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000036 /* SQLiteMeetingRepositoryTests.swift */; };
 		A10000000000000000000092 /* GranolaExportImporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000092 /* GranolaExportImporterTests.swift */; };
+		A10000000000000000000094 /* MeetingBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000094 /* MeetingBrowserTests.swift */; };
 		A10000000000000000000034 /* AudioAssetInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000037 /* AudioAssetInspector.swift */; };
 		A10000000000000000000035 /* TranscriptionVersion.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000038 /* TranscriptionVersion.swift */; };
 		A10000000000000000000036 /* TranscriptionVersionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* TranscriptionVersionTests.swift */; };
@@ -72,6 +74,7 @@
 		B10000000000000000000006 /* AudioRecordingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecordingService.swift; sourceTree = "<group>"; };
 		B10000000000000000000007 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		B10000000000000000000008 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
+		B10000000000000000000093 /* MeetingBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingBrowser.swift; sourceTree = "<group>"; };
 		B10000000000000000000009 /* TwinVaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TwinVaultApp.swift; sourceTree = "<group>"; };
 		B10000000000000000000010 /* RecordingSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingSessionTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000011 /* JSONMeetingRepositoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONMeetingRepositoryTests.swift; sourceTree = "<group>"; };
@@ -103,6 +106,7 @@
 		B10000000000000000000035 /* ExternalIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalIdentityTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000036 /* SQLiteMeetingRepositoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLiteMeetingRepositoryTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000092 /* GranolaExportImporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GranolaExportImporterTests.swift; sourceTree = "<group>"; };
+		B10000000000000000000094 /* MeetingBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingBrowserTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000037 /* AudioAssetInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioAssetInspector.swift; sourceTree = "<group>"; };
 		B10000000000000000000038 /* TranscriptionVersion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionVersion.swift; sourceTree = "<group>"; };
 		B10000000000000000000039 /* TranscriptionVersionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionVersionTests.swift; sourceTree = "<group>"; };
@@ -201,6 +205,7 @@
 			children = (
 				B10000000000000000000007 /* AppModel.swift */,
 				B10000000000000000000008 /* Views.swift */,
+				B10000000000000000000093 /* MeetingBrowser.swift */,
 			);
 			path = Presentation;
 			sourceTree = "<group>";
@@ -240,6 +245,7 @@
 				B10000000000000000000035 /* ExternalIdentityTests.swift */,
 				B10000000000000000000036 /* SQLiteMeetingRepositoryTests.swift */,
 				B10000000000000000000092 /* GranolaExportImporterTests.swift */,
+				B10000000000000000000094 /* MeetingBrowserTests.swift */,
 				B10000000000000000000039 /* TranscriptionVersionTests.swift */,
 				B10000000000000000000042 /* EvidenceHealthAuditorTests.swift */,
 			);
@@ -369,6 +375,7 @@
 				A10000000000000000000006 /* AudioRecordingService.swift in Sources */,
 				A10000000000000000000007 /* AppModel.swift in Sources */,
 				A10000000000000000000008 /* Views.swift in Sources */,
+				A10000000000000000000093 /* MeetingBrowser.swift in Sources */,
 				A10000000000000000000009 /* TwinVaultApp.swift in Sources */,
 				A10000000000000000000012 /* Transcript.swift in Sources */,
 				A10000000000000000000013 /* SystemAudioCaptureService.swift in Sources */,
@@ -408,6 +415,7 @@
 				A10000000000000000000032 /* ExternalIdentityTests.swift in Sources */,
 				A10000000000000000000033 /* SQLiteMeetingRepositoryTests.swift in Sources */,
 				A10000000000000000000092 /* GranolaExportImporterTests.swift in Sources */,
+				A10000000000000000000094 /* MeetingBrowserTests.swift in Sources */,
 				A10000000000000000000036 /* TranscriptionVersionTests.swift in Sources */,
 				A10000000000000000000039 /* EvidenceHealthAuditorTests.swift in Sources */,
 			);
