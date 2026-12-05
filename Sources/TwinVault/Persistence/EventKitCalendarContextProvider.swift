@@ -38,6 +38,36 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
         )
     }
 
+    func upcomingEvents(from date: Date, horizon: TimeInterval) async -> [UpcomingCalendarEvent] {
+        guard await hasAccess() else { return [] }
+        let predicate = store.predicateForEvents(
+            withStart: date.addingTimeInterval(-6 * 60 * 60),
+            end: date.addingTimeInterval(horizon),
+            calendars: nil
+        )
+        let candidates = store.events(matching: predicate).map { event in
+            (
+                id: "\(event.eventIdentifier ?? event.title ?? "event")@\(Int(event.startDate.timeIntervalSince1970))",
+                candidate: CalendarEventSelector.Candidate(
+                    title: event.title,
+                    startDate: event.startDate,
+                    endDate: event.endDate,
+                    isAllDay: event.isAllDay,
+                    attendeeNames: Self.readableNames(event.attendees)
+                )
+            )
+        }
+        return CalendarEventSelector.upcoming(candidates, now: date, horizon: horizon)
+    }
+
+    private static func readableNames(_ attendees: [EKParticipant]?) -> [String] {
+        (attendees ?? []).compactMap { attendee in
+            guard let name = attendee.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty, !name.contains("@") else { return nil }
+            return name
+        }
+    }
+
     private func hasAccess() async -> Bool {
         if accessResolved { return accessGranted }
         let status = EKEventStore.authorizationStatus(for: .event)

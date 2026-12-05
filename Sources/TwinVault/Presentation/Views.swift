@@ -2,9 +2,10 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum AppNavigationRoute: Hashable {
+enum AppNavigationRoute: Hashable {
     case meeting(UUID)
     case person(UUID)
+    case upcoming(String)
 }
 
 struct MeetingsListView: View {
@@ -43,6 +44,15 @@ struct MeetingsListView: View {
     var body: some View {
         NavigationSplitView {
             List {
+                if searchText.isEmpty, !model.upcomingEvents.isEmpty {
+                    Section("Próximas · calendario") {
+                        ForEach(model.upcomingEvents) { event in
+                            NavigationLink(value: AppNavigationRoute.upcoming(event.id)) {
+                                UpcomingEventRow(event: event)
+                            }
+                        }
+                    }
+                }
                 let content = grouped
                 ForEach(content.groups) { group in
                     Section(group.title) {
@@ -93,6 +103,13 @@ struct MeetingsListView: View {
                         } else {
                             MeetingDetailView(meeting: meeting)
                         }
+                    }
+                case let .upcoming(id):
+                    if let event = model.upcomingEvents.first(where: { $0.id == id }) {
+                        UpcomingMeetingView(
+                            event: event,
+                            meetings: model.meetings.filter { !testMeetingIDs.contains($0.id) }
+                        )
                     }
                 case let .person(id):
                     if let person = model.persons.first(where: { $0.id == id }) {

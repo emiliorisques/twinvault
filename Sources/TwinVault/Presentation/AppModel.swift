@@ -47,6 +47,7 @@ final class AppModel {
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
     var granolaImportMessage: String?
+    private(set) var upcomingEvents: [UpcomingCalendarEvent] = []
     private(set) var persons: [Person] = []
     private(set) var workspaces: [Workspace] = []
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
@@ -212,6 +213,12 @@ final class AppModel {
             )
         }
         catch { errorMessage = error.localizedDescription }
+        await refreshUpcomingEvents()
+    }
+
+    /// Next seven days from the local calendar. Read-only; nothing is stored.
+    func refreshUpcomingEvents(now: Date = .now) async {
+        upcomingEvents = await calendarContextProvider.upcomingEvents(from: now, horizon: 7 * 24 * 60 * 60)
     }
 
     /// Imports a Granola CSV export. Everything stays on this Mac; the report
