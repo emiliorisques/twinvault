@@ -48,6 +48,55 @@ final class GranolaExportImporterTests: XCTestCase {
         XCTAssertEqual(parsed.records.map(\.record.title), ["Granola meeting"])
     }
 
+    func testRejectsMalformedRowsInsteadOfImportingThemHalfRight() throws {
+        let ok = "2026-03-19T10:58:21Z"
+        let csv = header + "\n"
+            + "a1,u,Bad\"quote,WS,\(ok),s,n,t\n"
+            + "a2,u,\"Closed\"tail,WS,\(ok),s,n,t\n"
+            + "a3,u,Short row,WS,\(ok),s\n"
+            + "a4,u,Good,WS,\(ok),s,n,\n"
+            + "a5,u,Last,WS,\(ok),s,n,\"final\""
+        let parsed = try GranolaExportParser.parse(Data(csv.utf8))
+        XCTAssertEqual(parsed.rejected.map(\.row), [1, 2, 3])
+        XCTAssertEqual(parsed.rejected.map(\.reason), [
+            "quote inside an unquoted field", "text after a closing quote", "expected 8 fields, found 6"
+        ])
+        XCTAssertEqual(parsed.records.map(\.record.documentID), ["a4", "a5"])
+        XCTAssertEqual(parsed.records[0].record.transcript, "", "empty last field is valid")
+        XCTAssertEqual(parsed.records[1].record.transcript, "final", "file without final line break")
+    }
+
+    func testMalformedHeaderThrows() {
+        XCTAssertThrowsError(try GranolaExportParser.parse(Data("document_\"id,x\n".utf8))) { error in
+            XCTAssertEqual(error as? GranolaExportError, .malformedHeader)
+        }
+    }
+
+    func testGranolaUUIDThatCollidesWithLocalMeetingGetsNamespacedID() async throws {
+        let root = granolaTestRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try SQLiteMeetingRepository(paths: VaultPaths(root: root))
+        let shared = "33333333-3333-4333-8333-333333333333"
+        let local = Meeting(id: UUID(uuidString: shared)!, title: "Recorded here", startDate: Date(timeIntervalSince1970: 1_800_000_000))
+        try await repository.save(local)
+        let csv = header + "\n\(shared),u,From Granola,WS,2026-04-02T09:00:00Z,s,n,t\n"
+        let importer = GranolaMeetingImporter()
+
+        let first = try await importer.importExport(Data(csv.utf8), into: repository)
+        XCTAssertEqual(first.imported, 1)
+        XCTAssertEqual(first.alreadyPresent, 0)
+        let namespaced = GranolaMeetingImporter.namespacedMeetingID(forGranolaDocumentID: shared)
+        let imported = try await repository.meeting(id: namespaced)
+        XCTAssertEqual(imported?.importedSource?.externalID, shared)
+        let untouched = try await repository.meeting(id: local.id)
+        XCTAssertEqual(untouched?.title, "Recorded here")
+        XCTAssertNil(untouched?.importedSource)
+
+        let again = try await importer.importExport(Data(csv.utf8), into: repository)
+        XCTAssertEqual(again.imported, 0)
+        XCTAssertEqual(again.alreadyPresent, 1)
+    }
+
     func testMeetingIDIsStableAndUsesGranolaUUIDWhenPresent() {
         let uuid = "9E8DE010-BBB6-45A0-A545-BC461A3B36D4"
         XCTAssertEqual(GranolaMeetingImporter.meetingID(forGranolaDocumentID: uuid.lowercased()).uuidString, uuid)

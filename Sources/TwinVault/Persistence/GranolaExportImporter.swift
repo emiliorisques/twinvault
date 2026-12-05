@@ -15,6 +15,7 @@ enum GranolaExportError: Error, Equatable, LocalizedError {
     case notUTF8
     case missingColumns([String])
     case unterminatedQuotedField(row: Int)
+    case malformedHeader
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +23,7 @@ enum GranolaExportError: Error, Equatable, LocalizedError {
         case let .missingColumns(columns):
             "The file is not a Granola export. Missing columns: \(columns.joined(separator: ", "))."
         case let .unterminatedQuotedField(row): "The Granola export is cut off near row \(row)."
+        case .malformedHeader: "The first line of the Granola export is not valid CSV."
         }
     }
 }
@@ -50,8 +52,10 @@ enum GranolaExportParser {
     static func parse(_ data: Data) throws -> (records: [(row: Int, record: GranolaExportRecord)], rejected: [(row: Int, reason: String)]) {
         guard var text = String(data: data, encoding: .utf8) else { throw GranolaExportError.notUTF8 }
         if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
-        let rows = try csvRows(text)
-        guard let header = rows.first else { throw GranolaExportError.missingColumns(requiredColumns) }
+        let parsedRows = try csvRows(text)
+        guard let headerRow = parsedRows.first else { throw GranolaExportError.missingColumns(requiredColumns) }
+        guard headerRow.problem == nil else { throw GranolaExportError.malformedHeader }
+        let header = headerRow.fields
         let index = Dictionary(header.enumerated().map { ($1.trimmingCharacters(in: .whitespaces), $0) },
                                uniquingKeysWith: { first, _ in first })
         let missing = requiredColumns.filter { index[$0] == nil }
@@ -59,13 +63,19 @@ enum GranolaExportParser {
 
         var records: [(Int, GranolaExportRecord)] = []
         var rejected: [(Int, String)] = []
-        for (offset, fields) in rows.dropFirst().enumerated() {
+        for (offset, parsedRow) in parsedRows.dropFirst().enumerated() {
             let rowNumber = offset + 1
-            if fields.count == 1, fields[0].isEmpty { continue }
-            func field(_ name: String) -> String {
-                let position = index[name]!
-                return position < fields.count ? fields[position] : ""
+            let fields = parsedRow.fields
+            if fields.count == 1, fields[0].isEmpty, parsedRow.problem == nil { continue }
+            if let problem = parsedRow.problem {
+                rejected.append((rowNumber, problem))
+                continue
             }
+            guard fields.count == header.count else {
+                rejected.append((rowNumber, "expected \(header.count) fields, found \(fields.count)"))
+                continue
+            }
+            func field(_ name: String) -> String { fields[index[name]!] }
             let documentID = field("document_id").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !documentID.isEmpty else {
                 rejected.append((rowNumber, "missing document_id"))
@@ -98,14 +108,24 @@ enum GranolaExportParser {
         return plain.date(from: trimmed)
     }
 
+    /// One CSV record. `problem` says why it is not valid RFC 4180 (a quote
+    /// inside an unquoted field, or text after a closing quote); such a row
+    /// is rejected rather than imported half right.
+    struct CSVRow: Equatable {
+        var fields: [String]
+        var problem: String?
+    }
+
     /// RFC 4180: comma separated, double-quoted fields may contain commas,
-    /// line breaks and doubled quotes. Works on Unicode scalars so CRLF is
-    /// handled explicitly.
-    static func csvRows(_ text: String) throws -> [[String]] {
-        var rows: [[String]] = []
-        var row: [String] = []
+    /// line breaks and doubled quotes. Explicit states, on Unicode scalars so
+    /// CRLF is handled exactly. An unterminated quoted field throws, because
+    /// everything after it would be misread.
+    static func csvRows(_ text: String) throws -> [CSVRow] {
+        enum State { case start, unquoted, quoted, afterQuote }
+        var rows: [CSVRow] = []
+        var row = CSVRow(fields: [])
         var field = String.UnicodeScalarView()
-        var inQuotes = false
+        var state = State.start
         var scalars = text.unicodeScalars.makeIterator()
         var pending: Unicode.Scalar? = nil
 
@@ -113,36 +133,47 @@ enum GranolaExportParser {
             if let value = pending { pending = nil; return value }
             return scalars.next()
         }
-        func endField() { row.append(String(field)); field.removeAll() }
-        func endRow() { endField(); rows.append(row); row.removeAll() }
+        func endField() { row.fields.append(String(field)); field.removeAll(); state = .start }
+        func endRow() { endField(); rows.append(row); row = CSVRow(fields: []) }
+        func flag(_ problem: String) { if row.problem == nil { row.problem = problem } }
 
         var sawAny = false
         while let scalar = next() {
             sawAny = true
-            if inQuotes {
+            switch state {
+            case .quoted:
                 if scalar == "\"" {
                     if let following = next() {
-                        if following == "\"" { field.append("\"") } else { inQuotes = false; pending = following }
+                        if following == "\"" { field.append("\"") } else { state = .afterQuote; pending = following }
                     } else {
-                        inQuotes = false
+                        state = .afterQuote
                     }
                 } else {
                     field.append(scalar)
                 }
                 continue
+            case .start, .unquoted, .afterQuote:
+                break
             }
             switch scalar {
-            case "\"" where field.isEmpty: inQuotes = true
             case ",": endField()
             case "\r":
                 if let following = next(), following != "\n" { pending = following }
                 endRow()
             case "\n": endRow()
-            default: field.append(scalar)
+            case "\"" where state == .start:
+                state = .quoted
+            case "\"":
+                flag(state == .afterQuote ? "text after a closing quote" : "quote inside an unquoted field")
+                field.append(scalar)
+            default:
+                if state == .afterQuote { flag("text after a closing quote") }
+                field.append(scalar)
+                if state == .start { state = .unquoted }
             }
         }
-        if inQuotes { throw GranolaExportError.unterminatedQuotedField(row: rows.count) }
-        if sawAny, !(row.isEmpty && field.isEmpty) { endRow() }
+        if state == .quoted { throw GranolaExportError.unterminatedQuotedField(row: rows.count) }
+        if sawAny, !(row.fields.isEmpty && field.isEmpty && state == .start) { endRow() }
         return rows
     }
 }
@@ -159,6 +190,13 @@ struct GranolaMeetingImporter: Sendable {
     /// hashed into a name-based (version 5 style) UUID.
     static func meetingID(forGranolaDocumentID documentID: String) -> UUID {
         if let uuid = UUID(uuidString: documentID) { return uuid }
+        return namespacedMeetingID(forGranolaDocumentID: documentID)
+    }
+
+    /// Name-based id in Granola's own namespace. Used for non-UUID ids, and
+    /// when a Granola UUID is already taken by a meeting that is not that
+    /// same Granola note (for example one recorded in TwinVault).
+    static func namespacedMeetingID(forGranolaDocumentID documentID: String) -> UUID {
         var bytes = Array(Insecure.SHA1.hash(data: Data("granola:\(documentID)".utf8)).prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x50
         bytes[8] = (bytes[8] & 0x3F) | 0x80
@@ -166,8 +204,8 @@ struct GranolaMeetingImporter: Sendable {
                            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
-    func makeMeeting(from record: GranolaExportRecord, importedAt: Date) -> Meeting {
-        let id = Self.meetingID(forGranolaDocumentID: record.documentID)
+    func makeMeeting(from record: GranolaExportRecord, importedAt: Date, id: UUID? = nil) -> Meeting {
+        let id = id ?? Self.meetingID(forGranolaDocumentID: record.documentID)
         return Meeting(
             id: id,
             workspaceID: workspaceID,
@@ -200,14 +238,35 @@ struct GranolaMeetingImporter: Sendable {
         var report = GranolaImportReport()
         report.rejected = parsed.rejected
         var seen = Set<UUID>()
+        func isSameNote(_ existing: Meeting, _ record: GranolaExportRecord) -> Bool {
+            existing.importedSource?.provider == .granola && existing.importedSource?.externalID == record.documentID
+        }
+        var seenDocuments = Set<String>()
         for (row, record) in parsed.records {
-            let meeting = makeMeeting(from: record, importedAt: importedAt)
-            guard seen.insert(meeting.id).inserted else {
+            guard seenDocuments.insert(record.documentID).inserted else {
                 report.rejected.append((row, "duplicate document_id in file"))
                 continue
             }
-            if try await repository.meeting(id: meeting.id) != nil {
-                report.alreadyPresent += 1
+            var meeting = makeMeeting(from: record, importedAt: importedAt)
+            if let existing = try await repository.meeting(id: meeting.id) {
+                if isSameNote(existing, record) {
+                    report.alreadyPresent += 1
+                    continue
+                }
+                // The id belongs to another meeting: use Granola's namespace.
+                meeting = makeMeeting(
+                    from: record, importedAt: importedAt,
+                    id: Self.namespacedMeetingID(forGranolaDocumentID: record.documentID)
+                )
+                if let other = try await repository.meeting(id: meeting.id) {
+                    if isSameNote(other, record) { report.alreadyPresent += 1 } else {
+                        report.rejected.append((row, "id already used by another meeting"))
+                    }
+                    continue
+                }
+            }
+            guard seen.insert(meeting.id).inserted else {
+                report.rejected.append((row, "duplicate document_id in file"))
                 continue
             }
             try await repository.save(meeting)

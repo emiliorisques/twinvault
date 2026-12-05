@@ -102,7 +102,7 @@ enum GranolaCommandLineImport {
     static func runIfRequested(arguments: [String] = CommandLine.arguments) {
         guard let flag = arguments.firstIndex(of: "--import-granola") else { return }
         guard flag + 1 < arguments.count else {
-            FileHandle.standardError.write(Data("usage: TwinVault --import-granola <export.csv> [--dry-run]\n".utf8))
+            FileHandle.standardError.write(Data("usage: TwinVault --import-granola <export.csv> [--dry-run] [--verbose]\n".utf8))
             exit(2)
         }
         let url = URL(fileURLWithPath: arguments[flag + 1])
@@ -123,7 +123,17 @@ enum GranolaCommandLineImport {
                     for item in report.rejected { print("  row \(item.row): \(item.reason)") }
                 }
             } catch {
-                FileHandle.standardError.write(Data("Granola import failed: \(error.localizedDescription)\n".utf8))
+                // Only content-free messages by default: a file-system error
+                // can include the export's path and file name.
+                let detail: String
+                if let exportError = error as? GranolaExportError {
+                    detail = exportError.errorDescription ?? "unreadable export"
+                } else if arguments.contains("--verbose") {
+                    detail = error.localizedDescription
+                } else {
+                    detail = "could not read the export or open the vault (add --verbose for details)"
+                }
+                FileHandle.standardError.write(Data("Granola import failed: \(detail)\n".utf8))
                 status = 1
             }
             semaphore.signal()
