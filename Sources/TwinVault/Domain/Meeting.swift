@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct Meeting: Identifiable, Codable, Equatable, Sendable {
@@ -397,5 +398,36 @@ struct AudioAssetMetadata: Codable, Equatable, Sendable {
         self.byteSize = max(0, byteSize)
         self.duration = max(0, duration)
         self.finalizedAt = finalizedAt
+    }
+}
+
+extension Meeting {
+    /// Deterministic fingerprint of what the owner reviews: title, notes,
+    /// transcript text and speakers, corrections, speaker names and
+    /// processing warnings. Certification, version status, audio repairs and
+    /// `updatedAt` are deliberately left out, so technical changes do not send
+    /// a reviewed meeting back to «Pendiente de revisar».
+    var reviewableContentFingerprint: String {
+        struct Reviewable: Encodable {
+            let title: String
+            let notes: [MeetingNote]
+            let segments: [TranscriptSegment]
+            let corrections: [TranscriptSegmentCorrection]
+            let clusterCorrections: [SpeakerClusterCorrection]
+            let speakerLabels: [MeetingSpeakerLabel]
+            let speakerPersons: [MeetingSpeakerPersonAssignment]
+            let warnings: [MeetingProcessingWarning]
+        }
+        var warnings: [MeetingProcessingWarning] = []
+        if case let .readyForReview(list) = processingState { warnings = list }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let data = (try? encoder.encode(Reviewable(
+            title: title, notes: notes, segments: transcriptSegments, corrections: transcriptCorrections,
+            clusterCorrections: speakerClusterCorrections, speakerLabels: speakerLabels,
+            speakerPersons: speakerPersonAssignments, warnings: warnings
+        ))) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }

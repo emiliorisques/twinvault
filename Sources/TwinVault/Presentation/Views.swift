@@ -206,6 +206,11 @@ struct MeetingsListView: View {
             Text(model.errorMessage ?? "Unknown error")
         }
         .task { await model.recoverInterruptedProcessing() }
+        .onChange(of: model.meetings.count, initial: true) {
+            if let migrated = ReviewedMeetingPreferences.migrateLegacy(meetings: model.meetings) {
+                reviewedIDs = migrated
+            }
+        }
     }
 }
 

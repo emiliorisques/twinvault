@@ -27,30 +27,70 @@ final class HomeOverviewTests: XCTestCase {
         XCTAssertEqual(days[1].events.map(\.id), ["manana1", "manana2"])
     }
 
-    func testPendingReviewByStateAndReviewedVersion() {
-        let v1 = date(4, 12)
+    func testPendingReviewByStateAndReviewedContent() {
         let ready = Meeting(title: "Ready", startDate: date(4, 10), processingState: .readyForReview(warnings: []))
         let running = Meeting(title: "Running", startDate: date(4, 9), processingState: .running(stage: .transcribingMicrophone))
         let stopped = Meeting(title: "Stopped", startDate: date(1, 10), processingState: .interrupted(stage: nil))
-        let reviewed = Meeting(title: "Reviewed", startDate: date(3, 10), processingState: .readyForReview(warnings: []), updatedAt: v1)
-        var changed = Meeting(title: "Changed", startDate: date(3, 9), processingState: .readyForReview(warnings: []), updatedAt: v1)
-        changed.updatedAt = v1.addingTimeInterval(60)
+        var technical = Meeting(title: "Technical change", startDate: date(3, 10), processingState: .readyForReview(warnings: []))
+        var edited = Meeting(title: "Edited", startDate: date(3, 9), processingState: .readyForReview(warnings: []))
         let test = Meeting(title: "Test", startDate: date(2, 10), processingState: .readyForReview(warnings: []))
         let plain = Meeting(title: "Plain", startDate: date(2, 12))
+        let reviewed = [
+            technical.id: technical.reviewableContentFingerprint,
+            edited.id: edited.reviewableContentFingerprint
+        ]
+        // Certification or a repair only touches metadata: stays reviewed.
+        technical.updatedAt = technical.updatedAt.addingTimeInterval(3600)
+        technical.transcriptionLocaleIdentifiers = ["es-ES"]
+        // A text change sends it back.
+        edited.notes.append(MeetingNote(meetingID: edited.id, text: "corrección"))
+
         let result = HomeOverview.pendingReview(
-            [stopped, plain, ready, running, reviewed, changed, test],
-            testIDs: [test.id], reviewed: [reviewed.id: v1, changed.id: v1]
+            [stopped, plain, ready, running, technical, edited, test],
+            testIDs: [test.id], reviewed: reviewed
         )
-        XCTAssertEqual(result.map(\.meeting.title), ["Ready", "Running", "Changed", "Stopped"])
+        XCTAssertEqual(result.map(\.meeting.title), ["Ready", "Running", "Edited", "Stopped"])
         XCTAssertEqual(result.map(\.kind), [.ready, .processing, .ready, .stopped])
         XCTAssertEqual(result.map(\.canMarkReviewed), [true, false, true, false])
     }
 
+    func testFingerprintIgnoresCertificationMetadataButNotTranscriptText() {
+        let meeting = Meeting(title: "M", startDate: date(1, 10), processingState: .readyForReview(warnings: []))
+        var certified = meeting
+        certified.updatedAt = meeting.updatedAt.addingTimeInterval(60)
+        certified.transcriptReviewAttestations = []
+        certified.evidenceRepairRecords = []
+        XCTAssertEqual(certified.reviewableContentFingerprint, meeting.reviewableContentFingerprint)
+        var retitled = meeting
+        retitled.title = "M2"
+        XCTAssertNotEqual(retitled.reviewableContentFingerprint, meeting.reviewableContentFingerprint)
+    }
+
     func testReviewedPreferencesRoundTrip() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "TwinVaultTests-\(UUID().uuidString)"))
-        let reviewed = [UUID(): Date(timeIntervalSince1970: 1_800_000_000)]
+        let reviewed = [UUID(): "abc"]
         ReviewedMeetingPreferences.save(reviewed, defaults)
         XCTAssertEqual(ReviewedMeetingPreferences.load(defaults), reviewed)
+    }
+
+    func testMigratesMarksFromEarlierBuilds() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "TwinVaultTests-\(UUID().uuidString)"))
+        let a = Meeting(title: "A", startDate: date(1, 10), processingState: .readyForReview(warnings: []))
+        let b = Meeting(title: "B", startDate: date(2, 10), processingState: .readyForReview(warnings: []))
+        let gone = UUID()
+        defaults.set([a.id.uuidString, gone.uuidString], forKey: "reviewedMeetingIDs")
+        defaults.set([b.id.uuidString: 1_800_000_000.0], forKey: "reviewedMeetingVersions")
+
+        XCTAssertNil(ReviewedMeetingPreferences.migrateLegacy(meetings: [], defaults), "waits for meetings")
+        XCTAssertNotNil(defaults.object(forKey: "reviewedMeetingIDs"))
+
+        let migrated = try XCTUnwrap(ReviewedMeetingPreferences.migrateLegacy(meetings: [a, b], defaults))
+        XCTAssertEqual(migrated, [a.id: a.reviewableContentFingerprint, b.id: b.reviewableContentFingerprint])
+        XCTAssertEqual(ReviewedMeetingPreferences.load(defaults), migrated)
+        XCTAssertNil(defaults.object(forKey: "reviewedMeetingIDs"))
+        XCTAssertNil(defaults.object(forKey: "reviewedMeetingVersions"))
+        XCTAssertNil(ReviewedMeetingPreferences.migrateLegacy(meetings: [a, b], defaults), "runs once")
+        XCTAssertTrue(HomeOverview.pendingReview([a, b], testIDs: [], reviewed: migrated).isEmpty)
     }
 
     func testPreparationIndexGivesSameResultAsDirectBuild() {

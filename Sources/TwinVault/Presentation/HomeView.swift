@@ -63,10 +63,11 @@ enum HomeOverview {
     }
 
     /// Meetings recorded in TwinVault that need attention, newest first.
-    /// A finished meeting stays until it is marked as reviewed at its current
-    /// version (`updatedAt`): if it changes afterwards it comes back.
+    /// A finished meeting stays until it is marked as reviewed; the mark holds
+    /// the fingerprint of the reviewed content, so it comes back only if that
+    /// content changes (not on certification or technical repairs).
     /// Imported and test meetings are left out.
-    static func pendingReview(_ meetings: [Meeting], testIDs: Set<UUID>, reviewed: [UUID: Date]) -> [PendingItem] {
+    static func pendingReview(_ meetings: [Meeting], testIDs: Set<UUID>, reviewed: [UUID: String]) -> [PendingItem] {
         meetings
             .filter { $0.importedSource == nil && !testIDs.contains($0.id) }
             .compactMap { meeting -> PendingItem? in
@@ -75,7 +76,7 @@ enum HomeOverview {
                 case .queued, .running: return PendingItem(meeting: meeting, kind: .processing)
                 case .interrupted, .cancelled: return PendingItem(meeting: meeting, kind: .stopped)
                 case .readyForReview:
-                    if let at = reviewed[meeting.id], at >= meeting.updatedAt { return nil }
+                    if reviewed[meeting.id] == meeting.reviewableContentFingerprint { return nil }
                     return PendingItem(meeting: meeting, kind: .ready)
                 }
             }
@@ -102,20 +103,47 @@ enum HomeOverview {
     }
 }
 
-/// Meetings the owner already reviewed, with the version (`updatedAt`) they
-/// reviewed. Kept on this Mac only (preferences).
+/// Meetings the owner already reviewed, with the fingerprint of the content
+/// they reviewed (`Meeting.reviewableContentFingerprint`). Kept on this Mac
+/// only (preferences).
 enum ReviewedMeetingPreferences {
-    static let key = "reviewedMeetingVersions"
+    static let key = "reviewedMeetingRevisions"
+    /// Earlier builds: a plain list of ids, then ids with `updatedAt`.
+    static let legacyKeys = ["reviewedMeetingIDs", "reviewedMeetingVersions"]
 
-    static func load(_ defaults: UserDefaults = .standard) -> [UUID: Date] {
-        let raw = defaults.dictionary(forKey: key) as? [String: Double] ?? [:]
+    static func load(_ defaults: UserDefaults = .standard) -> [UUID: String] {
+        let raw = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
         return Dictionary(uniqueKeysWithValues: raw.compactMap { key, value in
-            UUID(uuidString: key).map { ($0, Date(timeIntervalSince1970: value)) }
+            UUID(uuidString: key).map { ($0, value) }
         })
     }
 
-    static func save(_ reviewed: [UUID: Date], _ defaults: UserDefaults = .standard) {
-        defaults.set(Dictionary(uniqueKeysWithValues: reviewed.map { ($0.uuidString, $1.timeIntervalSince1970) }), forKey: key)
+    static func save(_ reviewed: [UUID: String], _ defaults: UserDefaults = .standard) {
+        defaults.set(Dictionary(uniqueKeysWithValues: reviewed.map { ($0.uuidString, $1) }), forKey: key)
+    }
+
+    /// One-time move of marks saved by earlier builds: each old id gets the
+    /// current fingerprint of its meeting. Needs the meetings loaded, so it
+    /// does nothing (and keeps the old keys) while `meetings` is empty.
+    /// Returns the merged marks when something was migrated.
+    static func migrateLegacy(meetings: [Meeting], _ defaults: UserDefaults = .standard) -> [UUID: String]? {
+        guard !meetings.isEmpty else { return nil }
+        var oldIDs = Set<UUID>()
+        var found = false
+        for legacy in legacyKeys {
+            guard let value = defaults.object(forKey: legacy) else { continue }
+            found = true
+            if let list = value as? [String] { oldIDs.formUnion(list.compactMap(UUID.init(uuidString:))) }
+            if let dictionary = value as? [String: Any] { oldIDs.formUnion(dictionary.keys.compactMap(UUID.init(uuidString:))) }
+        }
+        guard found else { return nil }
+        var reviewed = load(defaults)
+        for meeting in meetings where oldIDs.contains(meeting.id) && reviewed[meeting.id] == nil {
+            reviewed[meeting.id] = meeting.reviewableContentFingerprint
+        }
+        save(reviewed, defaults)
+        legacyKeys.forEach { defaults.removeObject(forKey: $0) }
+        return reviewed
     }
 }
 
@@ -186,7 +214,7 @@ struct AgendaStatusPill: View {
 struct HomeView: View {
     @Environment(AppModel.self) private var model
     let testIDs: Set<UUID>
-    @Binding var reviewedIDs: [UUID: Date]
+    @Binding var reviewedIDs: [UUID: String]
     let open: (AppNavigationRoute) -> Void
 
     private var usableMeetings: [Meeting] { model.meetings.filter { !testIDs.contains($0.id) } }
@@ -295,7 +323,7 @@ struct HomeView: View {
                     switch item.kind {
                     case .ready:
                         Button("Revisada") {
-                            reviewedIDs[meeting.id] = meeting.updatedAt
+                            reviewedIDs[meeting.id] = meeting.reviewableContentFingerprint
                             ReviewedMeetingPreferences.save(reviewedIDs)
                         }
                         .controlSize(.small)
