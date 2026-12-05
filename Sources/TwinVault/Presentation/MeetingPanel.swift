@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import SwiftUI
 
 /// What the floating panel needs to remember while a meeting runs.
@@ -23,22 +24,24 @@ final class MeetingPanelState {
 final class MeetingPanelController {
     static let shared = MeetingPanelController()
 
-    static let fullSize = NSSize(width: 340, height: 520)
-    static let stripSize = NSSize(width: 118, height: 34)
+    nonisolated static let fullSize = NSSize(width: 340, height: 520)
+    nonisolated static let stripSize = NSSize(width: 118, height: 34)
 
     private var panel: NSPanel?
-    private var expandedFrame: NSRect?
+    private var frames = PanelFrames()
     private let state = MeetingPanelState()
     private var hotKey: GlobalHotKey?
 
     func show(model: AppModel) {
-        state.isStrip = false
+        restoreExpandedFrame()
         state.shareReminderDismissed = false
         state.editingNoteIndex = nil
         if panel == nil {
             let panel = FloatingPanel(
                 contentRect: NSRect(origin: .zero, size: Self.fullSize),
-                styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel, .fullSizeContentView],
+                // Not closable: the panel lives as long as the recording, and a
+                // closed panel would keep ⌥⌘T registered with nothing to show.
+                styleMask: [.titled, .resizable, .utilityWindow, .nonactivatingPanel, .fullSizeContentView],
                 backing: .buffered, defer: false
             )
             panel.title = "Reunión"
@@ -69,24 +72,54 @@ final class MeetingPanelController {
 
     func hide() {
         hotKey = nil
+        restoreExpandedFrame()
         panel?.orderOut(nil)
     }
 
     func toggleStrip() {
         guard let panel else { return }
         state.editingNoteIndex = nil
-        if state.isStrip {
-            state.isStrip = false
-            let frame = expandedFrame ?? NSRect(origin: panel.frame.origin, size: Self.fullSize)
-            // Keep the top edge where the strip is.
-            let origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - frame.height)
-            panel.setFrame(NSRect(origin: origin, size: frame.size), display: true, animate: false)
-        } else {
-            expandedFrame = panel.frame
-            state.isStrip = true
-            let origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - Self.stripSize.height)
-            panel.setFrame(NSRect(origin: origin, size: Self.stripSize), display: true, animate: false)
+        let frame = frames.isStrip ? frames.expand(from: panel.frame) : frames.collapse(from: panel.frame)
+        state.isStrip = frames.isStrip
+        panel.setFrame(frame, display: true, animate: false)
+    }
+
+    /// Leaves the panel at its full size, so the next meeting never opens
+    /// the full content inside a strip-sized window.
+    private func restoreExpandedFrame() {
+        if let panel, let frame = frames.reset(from: panel.frame) {
+            panel.setFrame(frame, display: false, animate: false)
         }
+        state.isStrip = false
+    }
+}
+
+/// Size bookkeeping for strip mode, apart from AppKit so it can be tested.
+/// Both directions keep the window's top edge where it is.
+struct PanelFrames: Equatable {
+    private(set) var isStrip = false
+    private(set) var expandedFrame: NSRect?
+
+    mutating func collapse(from frame: NSRect) -> NSRect {
+        guard !isStrip else { return frame }
+        expandedFrame = frame
+        isStrip = true
+        let size = MeetingPanelController.stripSize
+        return NSRect(origin: NSPoint(x: frame.minX, y: frame.maxY - size.height), size: size)
+    }
+
+    mutating func expand(from frame: NSRect) -> NSRect {
+        guard isStrip else { return frame }
+        let size = expandedFrame?.size ?? MeetingPanelController.fullSize
+        isStrip = false
+        expandedFrame = nil
+        return NSRect(origin: NSPoint(x: frame.minX, y: frame.maxY - size.height), size: size)
+    }
+
+    /// The full-size frame to restore before hiding or reusing the panel,
+    /// or nil when it is already full size.
+    mutating func reset(from frame: NSRect) -> NSRect? {
+        isStrip ? expand(from: frame) : nil
     }
 }
 
@@ -283,6 +316,8 @@ struct MeetingPanelView: View {
                 Spacer(minLength: 4)
                 if let minutes { Text("\(minutes)′").font(.caption).foregroundStyle(.tertiary) }
                 Button {
+                    // The open note is already in the model (saved while
+                    // typing); switching just opens the other one.
                     noteDraft = item.note
                     state.editingNoteIndex = index
                     noteFocused = true
@@ -294,7 +329,16 @@ struct MeetingPanelView: View {
                 .help("Nota de una línea")
             }
             if state.editingNoteIndex == index {
-                TextField("Nota de una línea", text: $noteDraft)
+                // The setter runs only when the owner types, with this row's
+                // index, so a note is kept without pressing Return and an
+                // opened note never overwrites another one.
+                TextField("Nota de una línea", text: Binding(
+                    get: { noteDraft },
+                    set: { value in
+                        noteDraft = value
+                        model.setScriptNote(value, at: index, typing: true)
+                    }
+                ))
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                     .focused($noteFocused)

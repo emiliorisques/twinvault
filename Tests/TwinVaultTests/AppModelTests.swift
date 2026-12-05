@@ -1401,3 +1401,52 @@ private func testAudioDirectory() -> URL {
     try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     return directory
 }
+
+@MainActor
+final class ScriptProgressPersistenceTests: XCTestCase {
+    private func makeModel(_ paths: VaultPaths) -> AppModel {
+        let model = AppModel(
+            repository: InMemoryMeetingRepository(),
+            audio: FakeMicrophoneService(),
+            systemAudio: InterruptibleSystemAudioService(),
+            playback: FakePlaybackService(),
+            speechToText: FakeSpeechToTextProvider(),
+            audioDirectory: FileManager.default.temporaryDirectory
+        )
+        model.vaultPaths = paths
+        return model
+    }
+
+    func testProgressIsOnDiskDuringTheMeetingAndNotesNeedNoReturn() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "tv-progress-\(UUID().uuidString)")
+        let paths = VaultPaths(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(paths)
+        model.reloadTemplates()
+        model.pendingTemplateID = MeetingTemplate.general.id
+        await model.startMeeting(title: "Prueba", captureSystemAudio: false)
+        let meetingID = try XCTUnwrap(model.activeSession?.meeting.id)
+        XCTAssertNotNil(model.savedScriptProgress(for: meetingID), "sidecar created at start")
+
+        model.toggleScriptItem(0)
+        XCTAssertEqual(model.savedScriptProgress(for: meetingID)?.items.first?.done, true, "box saved at once")
+
+        // Typing in one note, then opening another, without Return.
+        model.setScriptNote("Piloto en enero", at: 1, typing: true)
+        model.setScriptNote("Otra", at: 2, typing: true)
+        XCTAssertEqual(model.scriptProgress?.items[1].note, "Piloto en enero")
+        try await Task.sleep(for: .milliseconds(900))
+
+        // A crash now: a new AppModel finds everything up to the last change.
+        let reopened = makeModel(paths)
+        let saved = try XCTUnwrap(reopened.savedScriptProgress(for: meetingID))
+        XCTAssertEqual(saved.items.map(\.done).first, true)
+        XCTAssertEqual(saved.items[1].note, "Piloto en enero")
+        XCTAssertEqual(saved.items[2].note, "Otra")
+
+        // Typing and stopping straight away still keeps the last words.
+        model.setScriptNote("Otra cosa", at: 2, typing: true)
+        await model.stopMeeting()
+        XCTAssertEqual(reopened.savedScriptProgress(for: meetingID)?.items[2].note, "Otra cosa")
+    }
+}

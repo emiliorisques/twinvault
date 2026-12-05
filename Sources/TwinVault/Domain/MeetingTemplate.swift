@@ -224,21 +224,45 @@ enum MeetingScriptStore {
     static func templates(_ paths: VaultPaths?) -> [MeetingTemplate] {
         var byID = Dictionary(uniqueKeysWithValues: MeetingTemplate.builtIn.map { ($0.id, $0) })
         var order = MeetingTemplate.builtIn.map(\.id)
-        if let paths, let files = try? FileManager.default.contentsOfDirectory(
-            at: templatesDirectory(paths), includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]
-        ) {
-            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "json" {
-                guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                      values.isRegularFile == true, (values.fileSize ?? 0) <= maxFileSize,
-                      let data = try? Data(contentsOf: file),
-                      let template = try? JSONDecoder().decode(MeetingTemplate.self, from: data),
-                      template.isValid
-                else { continue }
+        if let paths {
+            for file in templateFiles(paths) {
+                guard let template = readTemplate(file), template.isValid else { continue }
                 if byID[template.id] == nil { order.append(template.id) }
                 byID[template.id] = template
             }
         }
         return order.compactMap { byID[$0] }
+    }
+
+    /// `.json` files in `templates/` that are regular files (not links,
+    /// folders or devices) of at most `maxFileSize`, sorted by name.
+    static func templateFiles(_ paths: VaultPaths) -> [URL] {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: templatesDirectory(paths), includingPropertiesForKeys: keys
+        ) else { return [] }
+        return files
+            .filter { file in
+                guard file.pathExtension == "json",
+                      let values = try? file.resourceValues(forKeys: Set(keys)) else { return false }
+                return values.isSymbolicLink != true && values.isRegularFile == true
+                    && (values.fileSize ?? 0) <= maxFileSize
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// Reads at most `maxFileSize + 1` bytes, so a file that grew after the
+    /// size check is still rejected without loading it whole.
+    static func readLimited(_ url: URL) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxFileSize + 1), data.count <= maxFileSize else { return nil }
+        return data
+    }
+
+    private static func readTemplate(_ url: URL) -> MeetingTemplate? {
+        guard let data = readLimited(url) else { return nil }
+        return try? JSONDecoder().decode(MeetingTemplate.self, from: data)
     }
 
     enum TemplateError: LocalizedError {
@@ -265,12 +289,7 @@ enum MeetingScriptStore {
     /// built-in one returns to its original steps.
     static func deleteTemplate(id: String, paths: VaultPaths) throws {
         guard MeetingTemplate.isValidID(id) else { return }
-        let directory = templatesDirectory(paths)
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let template = try? JSONDecoder().decode(MeetingTemplate.self, from: data),
-                  template.id == id else { continue }
+        for file in templateFiles(paths) where readTemplate(file)?.id == id {
             try FileManager.default.removeItem(at: file)
         }
     }
@@ -288,9 +307,9 @@ enum MeetingScriptStore {
 
     static func load(meetingID: UUID, paths: VaultPaths) -> MeetingScriptProgress? {
         let url = progressURL(paths, meetingID: meetingID)
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true, (values.fileSize ?? 0) <= maxFileSize,
-              let data = try? Data(contentsOf: url),
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isSymbolicLink != true, values.isRegularFile == true, (values.fileSize ?? 0) <= maxFileSize,
+              let data = readLimited(url),
               let progress = try? JSONDecoder().decode(MeetingScriptProgress.self, from: data),
               progress.schema == MeetingScriptProgress.schema, progress.meetingID == meetingID
         else { return nil }

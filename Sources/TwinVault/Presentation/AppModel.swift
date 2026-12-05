@@ -54,6 +54,8 @@ final class AppModel {
     var pendingTemplateID: String?
     /// Script of the meeting being recorded, shown in the floating panel.
     var scriptProgress: MeetingScriptProgress?
+    @ObservationIgnored private var scriptSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var scriptSaveFailed = false
     /// Built-in plus local templates (`<vault>/templates`), reloaded on load
     /// and after every change.
     private(set) var availableTemplates: [MeetingTemplate] = MeetingTemplate.builtIn
@@ -611,6 +613,7 @@ final class AppModel {
             if let templateID = pendingTemplateID,
                let template = availableTemplates.first(where: { $0.id == templateID }) {
                 scriptProgress = MeetingScriptProgress(meetingID: session.meeting.id, template: template)
+                persistScriptProgress()
             } else {
                 scriptProgress = nil
             }
@@ -638,10 +641,41 @@ final class AppModel {
     func toggleScriptItem(_ index: Int) {
         guard let start = activeSession?.meeting.startDate else { return }
         scriptProgress?.toggle(index, elapsed: Date.now.timeIntervalSince(start))
+        persistScriptProgress()
     }
 
-    func setScriptNote(_ note: String, at index: Int) {
+    /// `typing: true` while the owner writes (every keystroke): the change is
+    /// kept in memory at once and written to disk after a short pause.
+    func setScriptNote(_ note: String, at index: Int, typing: Bool = false) {
         scriptProgress?.setNote(note, at: index)
+        persistScriptProgress(debounce: typing)
+    }
+
+    /// Writes `<vault>/scripts/<meetingID>.json` atomically, so a crash in the
+    /// middle of a meeting keeps the boxes and notes up to the last change.
+    func persistScriptProgress(debounce: Bool = false) {
+        scriptSaveTask?.cancel()
+        scriptSaveTask = nil
+        guard let progress = scriptProgress, let paths = vaultPaths else { return }
+        guard debounce else {
+            writeScriptProgress(progress, paths: paths)
+            return
+        }
+        scriptSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            self?.writeScriptProgress(progress, paths: paths)
+        }
+    }
+
+    private func writeScriptProgress(_ progress: MeetingScriptProgress, paths: VaultPaths) {
+        do {
+            try MeetingScriptStore.save(progress, paths: paths)
+            scriptSaveFailed = false
+        } catch {
+            if !scriptSaveFailed { errorMessage = "The script checklist could not be saved. It is kept in memory until the meeting stops." }
+            scriptSaveFailed = true
+        }
     }
 
     /// Script progress saved with a past meeting, if any.
@@ -688,6 +722,8 @@ final class AppModel {
                 }
             }
         }
+        scriptSaveTask?.cancel()
+        scriptSaveTask = nil
         if let progress = scriptProgress, let paths = vaultPaths {
             do { try MeetingScriptStore.save(progress, paths: paths) } catch {
                 errorMessage = "The meeting was saved, but the script checklist could not be saved."

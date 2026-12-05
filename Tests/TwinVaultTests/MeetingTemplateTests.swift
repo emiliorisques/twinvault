@@ -141,3 +141,49 @@ final class MeetingTemplateTests: XCTestCase {
         XCTAssertTrue(template.isValid)
     }
 }
+
+final class MeetingTemplateFileSafetyTests: XCTestCase {
+    func testDeleteSkipsLinksAndOversizedFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "tv-templates-\(UUID().uuidString)")
+        let paths = VaultPaths(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mine = MeetingTemplate(id: "mia", title: "Mía", items: [.init(id: "a", text: "Uno", minutes: nil)])
+        try MeetingScriptStore.saveTemplate(mine, paths: paths)
+        let directory = MeetingScriptStore.templatesDirectory(paths)
+        // An oversized file that would decode to the same id, and a link to a
+        // file outside the folder that also has that id.
+        var big = try MeetingScriptStore.encoder.encode(mine)
+        big.append(Data(repeating: 0x20, count: MeetingScriptStore.maxFileSize))
+        try big.write(to: directory.appending(path: "grande.json"))
+        let outside = root.appending(path: "fuera.json")
+        try MeetingScriptStore.encoder.encode(mine).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: directory.appending(path: "enlace.json"), withDestinationURL: outside)
+
+        XCTAssertEqual(MeetingScriptStore.templateFiles(paths).map(\.lastPathComponent), ["mia.json"])
+        try MeetingScriptStore.deleteTemplate(id: "mia", paths: paths)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "mia.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appending(path: "grande.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertNil(MeetingScriptStore.templates(paths).first { $0.id == "mia" })
+    }
+
+    func testPanelStripCycleAlwaysReopensAtFullSize() {
+        var frames = PanelFrames()
+        let full = NSRect(x: 100, y: 200, width: 360, height: 540)
+        let strip = frames.collapse(from: full)
+        XCTAssertEqual(strip.size, MeetingPanelController.stripSize)
+        XCTAssertEqual(strip.maxY, full.maxY)
+        XCTAssertTrue(frames.isStrip)
+        // Meeting stops while in strip mode: hiding restores the full size.
+        let restored = frames.reset(from: strip)
+        XCTAssertEqual(restored, full)
+        XCTAssertFalse(frames.isStrip)
+        XCTAssertNil(frames.expandedFrame)
+        // Next meeting: already full size, nothing to restore, and a new
+        // strip remembers the full frame, not the strip one.
+        XCTAssertNil(frames.reset(from: full))
+        _ = frames.collapse(from: full)
+        XCTAssertEqual(frames.expandedFrame, full)
+        XCTAssertEqual(frames.expand(from: strip), full)
+    }
+}
