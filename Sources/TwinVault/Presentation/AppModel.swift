@@ -49,6 +49,10 @@ final class AppModel {
     var granolaImportMessage: String?
     private(set) var upcomingEvents: [UpcomingCalendarEvent] = []
     private(set) var availableCalendars: [CalendarSource] = []
+    private(set) var upcomingSource: UpcomingSource = .none(reason: nil)
+    /// Vault paths, so the Company OS calendar feed can be read. Nil in tests
+    /// that do not need it.
+    var vaultPaths: VaultPaths?
     /// Calendars the owner marked as work. Stored in local preferences only.
     private(set) var workCalendarIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "workCalendarIDs") ?? [])
     private(set) var persons: [Person] = []
@@ -220,11 +224,28 @@ final class AppModel {
     }
 
     /// Next seven days from the local calendar. Read-only; nothing is stored.
+    /// Company OS (Outlook) first; the Mac's work calendars only as fallback.
     func refreshUpcomingEvents(now: Date = .now) async {
         availableCalendars = await calendarContextProvider.availableCalendars()
+        var fallbackReason: String?
+        if let paths = vaultPaths {
+            switch CompanyOSCalendarFeed.read(paths: paths, now: now) {
+            case let .fresh(feed):
+                upcomingEvents = feed.events
+                upcomingSource = .companyOS(updatedAt: feed.generatedAt)
+                return
+            case .stale:
+                fallbackReason = "La agenda de Company OS tiene más de un día."
+            case let .invalid(message):
+                fallbackReason = message
+            case .missing:
+                break
+            }
+        }
         upcomingEvents = await calendarContextProvider.upcomingEvents(
             from: now, horizon: 7 * 24 * 60 * 60, calendarIDs: workCalendarIDs
         )
+        upcomingSource = workCalendarIDs.isEmpty ? .none(reason: fallbackReason) : .macCalendars
     }
 
     func setWorkCalendars(_ ids: Set<String>) async {

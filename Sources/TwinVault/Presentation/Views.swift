@@ -42,6 +42,16 @@ struct MeetingsListView: View {
         }
     }
 
+
+    private var upcomingSourceText: String {
+        switch model.upcomingSource {
+        case let .companyOS(updatedAt):
+            "Outlook vía Company OS · " + updatedAt.formatted(.dateTime.locale(MeetingListGrouping.spanish).weekday(.abbreviated).hour().minute())
+        case .macCalendars: "Calendarios del Mac"
+        case let .none(reason): reason ?? "Sin agenda de trabajo"
+        }
+    }
+
     var body: some View {
         NavigationSplitView {
             List {
@@ -60,7 +70,13 @@ struct MeetingsListView: View {
                         }
                     } header: {
                         HStack {
-                            SidebarHeader(title: "Próximas · trabajo")
+                            VStack(alignment: .leading, spacing: 0) {
+                                SidebarHeader(title: "Próximas · trabajo")
+                                Text(upcomingSourceText)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .textCase(nil)
+                            }
                             Spacer()
                             if !model.workCalendarIDs.isEmpty {
                                 Button("Calendarios", systemImage: "calendar.badge.checkmark") {

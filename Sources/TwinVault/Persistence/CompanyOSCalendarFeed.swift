@@ -1,0 +1,96 @@
+import Foundation
+
+/// Upcoming meetings from Outlook (Microsoft 365) delivered by Company OS.
+///
+/// Contract: Company OS writes `calendar-upcoming.json` into the vault's
+/// `inbox` folder. TwinVault only reads it; it never calls Company OS or
+/// Microsoft for this. Attendees are display names only, never e-mail
+/// addresses. A feed older than `maxAge` is ignored and TwinVault falls back
+/// to the Mac calendars the owner marked as work.
+///
+/// ```json
+/// {
+///   "schema": 1,
+///   "source": "outlook-m365",
+///   "generated_at": "2026-12-06T08:00:00Z",
+///   "events": [
+///     {"id": "AAMk…", "title": "Cliente A · arranque",
+///      "start": "2026-12-07T08:30:00Z", "end": "2026-12-07T09:30:00Z",
+///      "attendees": ["Gilles", "Dani"], "is_all_day": false}
+///   ]
+/// }
+/// ```
+struct CompanyOSCalendarFeed: Equatable, Sendable {
+    static let fileName = "calendar-upcoming.json"
+    static let supportedSchema = 1
+    static let maxAge: TimeInterval = 24 * 60 * 60
+
+    let generatedAt: Date
+    let events: [UpcomingCalendarEvent]
+
+    enum ReadResult: Equatable, Sendable {
+        case missing
+        case stale(generatedAt: Date)
+        case invalid(String)
+        case fresh(CompanyOSCalendarFeed)
+    }
+
+    private struct Payload: Decodable {
+        struct Event: Decodable {
+            let id: String
+            let title: String?
+            let start: String
+            let end: String
+            let attendees: [String]?
+            let is_all_day: Bool?
+        }
+        let schema: Int
+        let generated_at: String
+        let events: [Event]
+    }
+
+    static func url(in paths: VaultPaths) -> URL {
+        paths.root.appending(path: "inbox", directoryHint: .isDirectory).appending(path: fileName)
+    }
+
+    static func read(paths: VaultPaths, now: Date = .now, horizon: TimeInterval = 7 * 24 * 60 * 60) -> ReadResult {
+        let url = url(in: paths)
+        guard let data = try? Data(contentsOf: url) else { return .missing }
+        return parse(data, now: now, horizon: horizon)
+    }
+
+    static func parse(_ data: Data, now: Date, horizon: TimeInterval) -> ReadResult {
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
+            return .invalid("El archivo de calendario de Company OS no se puede leer.")
+        }
+        guard payload.schema == supportedSchema else {
+            return .invalid("Versión de calendario de Company OS no compatible (\(payload.schema)).")
+        }
+        guard let generatedAt = GranolaExportParser.parseDate(payload.generated_at) else {
+            return .invalid("El calendario de Company OS no indica cuándo se generó.")
+        }
+        if now.timeIntervalSince(generatedAt) > maxAge { return .stale(generatedAt: generatedAt) }
+        let candidates: [(id: String, candidate: CalendarEventSelector.Candidate)] = payload.events.compactMap { event in
+            guard let start = GranolaExportParser.parseDate(event.start),
+                  let end = GranolaExportParser.parseDate(event.end), end >= start else { return nil }
+            let names = (event.attendees ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.contains("@") }
+            return (id: "m365:\(event.id)", candidate: .init(
+                title: event.title, startDate: start, endDate: end,
+                isAllDay: event.is_all_day ?? false, attendeeNames: names
+            ))
+        }
+        return .fresh(CompanyOSCalendarFeed(
+            generatedAt: generatedAt,
+            events: CalendarEventSelector.upcoming(candidates, now: now, horizon: horizon)
+        ))
+    }
+}
+
+/// Where «Próximas» comes from right now, shown to the owner.
+enum UpcomingSource: Equatable, Sendable {
+    case companyOS(updatedAt: Date)
+    case macCalendars
+    case none(reason: String?)
+}

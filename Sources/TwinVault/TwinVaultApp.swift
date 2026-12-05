@@ -78,6 +78,7 @@ struct TwinVaultApplication: App {
             )
             appModel.automaticProcessingEnabled = true
             appModel.calendarContextProvider = EventKitCalendarContextProvider()
+            appModel.vaultPaths = paths
             appModel.liveLanguageAnalysis = LocalLiveLanguageAnalysisService(
                 engine: whisperEngine,
                 systemAudio: systemAudio

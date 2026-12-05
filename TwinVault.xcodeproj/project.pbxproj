@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000098 /* CompanyOSCalendarFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000098 /* CompanyOSCalendarFeed.swift */; };
 		A10000000000000000000001 /* Meeting.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* Meeting.swift */; };
 		A1000000000000000000003A /* MeetingProcessing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000043 /* MeetingProcessing.swift */; };
 		A1000000000000000000003B /* CalendarContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000044 /* CalendarContext.swift */; };
@@ -79,6 +80,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		B10000000000000000000098 /* CompanyOSCalendarFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyOSCalendarFeed.swift; sourceTree = "<group>"; };
 		B10000000000000000000001 /* Meeting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Meeting.swift; sourceTree = "<group>"; };
 		B10000000000000000000043 /* MeetingProcessing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingProcessing.swift; sourceTree = "<group>"; };
 		B10000000000000000000044 /* CalendarContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarContext.swift; sourceTree = "<group>"; };
@@ -214,6 +216,7 @@
 				B10000000000000000000034 /* SQLiteMeetingRepository.swift */,
 				B10000000000000000000091 /* GranolaExportImporter.swift */,
 				B10000000000000000000045 /* EventKitCalendarContextProvider.swift */,
+				B10000000000000000000098 /* CompanyOSCalendarFeed.swift */,
 			);
 			path = Persistence;
 			sourceTree = "<group>";
@@ -442,6 +445,7 @@
 				A10000000000000000000031 /* SQLiteMeetingRepository.swift in Sources */,
 				A10000000000000000000091 /* GranolaExportImporter.swift in Sources */,
 				A1000000000000000000003C /* EventKitCalendarContextProvider.swift in Sources */,
+				A10000000000000000000098 /* CompanyOSCalendarFeed.swift in Sources */,
 				A10000000000000000000034 /* AudioAssetInspector.swift in Sources */,
 				A10000000000000000000035 /* TranscriptionVersion.swift in Sources */,
 				A10000000000000000000037 /* EvidenceHealth.swift in Sources */,
