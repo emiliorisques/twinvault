@@ -48,6 +48,9 @@ final class AppModel {
     private(set) var meetings: [Meeting] = []
     var granolaImportMessage: String?
     private(set) var upcomingEvents: [UpcomingCalendarEvent] = []
+    private(set) var availableCalendars: [CalendarSource] = []
+    /// Calendars the owner marked as work. Stored in local preferences only.
+    private(set) var workCalendarIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "workCalendarIDs") ?? [])
     private(set) var persons: [Person] = []
     private(set) var workspaces: [Workspace] = []
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
@@ -218,7 +221,16 @@ final class AppModel {
 
     /// Next seven days from the local calendar. Read-only; nothing is stored.
     func refreshUpcomingEvents(now: Date = .now) async {
-        upcomingEvents = await calendarContextProvider.upcomingEvents(from: now, horizon: 7 * 24 * 60 * 60)
+        availableCalendars = await calendarContextProvider.availableCalendars()
+        upcomingEvents = await calendarContextProvider.upcomingEvents(
+            from: now, horizon: 7 * 24 * 60 * 60, calendarIDs: workCalendarIDs
+        )
+    }
+
+    func setWorkCalendars(_ ids: Set<String>) async {
+        workCalendarIDs = ids
+        UserDefaults.standard.set(ids.sorted(), forKey: "workCalendarIDs")
+        await refreshUpcomingEvents()
     }
 
     /// Imports a Granola CSV export. Everything stays on this Mac; the report

@@ -105,7 +105,7 @@ struct UpcomingMeetingView: View {
             .padding(.horizontal, 32)
             .padding(.vertical, 24)
             .frame(maxWidth: 820, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .navigationTitle(event.title)
     }
@@ -167,5 +167,61 @@ struct RelatedMeetingsColumn: View {
             }
         }
         .frame(width: 230, alignment: .leading)
+    }
+}
+
+/// Lets the owner pick which local calendars are work, so personal plans
+/// never show up as meetings to prepare. Stored in local preferences.
+struct CalendarChoiceView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: Set<String> = []
+
+    private var accounts: [(String, [CalendarSource])] {
+        Dictionary(grouping: model.availableCalendars, by: \.account)
+            .map { ($0.key.isEmpty ? "Este Mac" : $0.key, $0.value) }
+            .sorted { $0.0 < $1.0 }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Calendarios de trabajo").font(.title2.bold())
+            Text("Solo las citas de estos calendarios salen en «Próximas». Los personales quedan fuera.")
+                .font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(accounts, id: \.0) { account, calendars in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(account).font(.headline)
+                            ForEach(calendars) { calendar in
+                                Toggle(calendar.title, isOn: Binding(
+                                    get: { selection.contains(calendar.id) },
+                                    set: { on in
+                                        if on { selection.insert(calendar.id) } else { selection.remove(calendar.id) }
+                                    }
+                                ))
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 320)
+            Text("¿No ves el calendario de la empresa? Añade la cuenta de Microsoft en Ajustes del Sistema → Cuentas de Internet, con Calendarios activado.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancelar") { dismiss() }
+                Button("Guardar") {
+                    let chosen = selection
+                    dismiss()
+                    Task { await model.setWorkCalendars(chosen) }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(width: 440)
+        .onAppear { selection = model.workCalendarIDs }
     }
 }

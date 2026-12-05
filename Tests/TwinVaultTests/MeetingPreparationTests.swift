@@ -85,6 +85,7 @@ final class MeetingPreparationTests: XCTestCase {
             ("ended", C(title: "Done", startDate: now.addingTimeInterval(-7200), endDate: now.addingTimeInterval(-3600), isAllDay: false, attendeeNames: [])),
             ("later", C(title: "Later", startDate: now.addingTimeInterval(86_400), endDate: now.addingTimeInterval(90_000), isAllDay: false, attendeeNames: ["Ana"])),
             ("ongoing", C(title: "  ", startDate: now.addingTimeInterval(-600), endDate: now.addingTimeInterval(1200), isAllDay: false, attendeeNames: [])),
+            ("stay", C(title: "Montse casa", startDate: now.addingTimeInterval(-2 * 86_400), endDate: now.addingTimeInterval(86_400), isAllDay: false, attendeeNames: [])),
             ("far", C(title: "Far", startDate: now.addingTimeInterval(30 * 86_400), endDate: now.addingTimeInterval(30 * 86_400 + 3600), isAllDay: false, attendeeNames: []))
         ]
         let result = CalendarEventSelector.upcoming(candidates, now: now, horizon: 7 * 86_400)

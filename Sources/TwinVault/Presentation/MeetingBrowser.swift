@@ -136,7 +136,7 @@ struct MeetingRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(meeting.title)
                     .font(.body.weight(.medium))
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(Self.shortDate(meeting))
                     .font(.caption)

@@ -16,6 +16,7 @@ struct MeetingsListView: View {
     @State private var searchText = ""
     @State private var testMeetingIDs = TestMeetingPreferences.load()
     @State private var showingTests = false
+    @State private var showingCalendarChoice = false
 
     private var grouped: (groups: [MeetingListGrouping.Group], tests: [Meeting]) {
         MeetingListGrouping.groups(
@@ -44,11 +45,30 @@ struct MeetingsListView: View {
     var body: some View {
         NavigationSplitView {
             List {
-                if searchText.isEmpty, !model.upcomingEvents.isEmpty {
-                    Section("Próximas · calendario") {
+                if searchText.isEmpty, !model.availableCalendars.isEmpty {
+                    Section {
+                        if model.workCalendarIDs.isEmpty {
+                            Button("Elegir calendarios de trabajo…") { showingCalendarChoice = true }
+                                .buttonStyle(.link)
+                        } else if model.upcomingEvents.isEmpty {
+                            Text("Nada en los próximos 7 días").font(.caption).foregroundStyle(.secondary)
+                        }
                         ForEach(model.upcomingEvents) { event in
                             NavigationLink(value: AppNavigationRoute.upcoming(event.id)) {
                                 UpcomingEventRow(event: event)
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("Próximas · trabajo")
+                            Spacer()
+                            if !model.workCalendarIDs.isEmpty {
+                                Button("Calendarios", systemImage: "calendar.badge.checkmark") {
+                                    showingCalendarChoice = true
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .help("Elegir qué calendarios son de trabajo")
                             }
                         }
                     }
@@ -78,7 +98,7 @@ struct MeetingsListView: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 420)
+            .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 460)
             .searchable(text: $searchText, placement: .sidebar, prompt: "Buscar en reuniones")
             .navigationTitle("TwinVault")
             .toolbar {
@@ -122,6 +142,7 @@ struct MeetingsListView: View {
         }
         .sheet(isPresented: $showingNewMeeting) { NewMeetingView() }
         .sheet(isPresented: $showingNewPerson) { NewPersonView() }
+        .sheet(isPresented: $showingCalendarChoice) { CalendarChoiceView() }
         .fileImporter(
             isPresented: $showingGranolaImporter,
             allowedContentTypes: [.commaSeparatedText]
@@ -1748,7 +1769,7 @@ struct ImportedMeetingDetailView: View {
             .padding(.horizontal, 32)
             .padding(.vertical, 24)
             .frame(maxWidth: 1040, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .navigationTitle(meeting.title)
         .onChange(of: meeting.id) { tab = .summary }

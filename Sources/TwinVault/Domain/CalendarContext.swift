@@ -12,13 +12,23 @@ protocol CalendarContextProviding: Sendable {
     /// Returns the best local event overlapping `date` (or starting soon), or
     /// nil when there is none or access is not granted. Never throws to the UI.
     func currentMeetingContext(at date: Date) async -> CalendarMeetingContext?
-    /// Timed events from now until `horizon` seconds ahead, soonest first.
-    /// Empty when there is no access.
-    func upcomingEvents(from date: Date, horizon: TimeInterval) async -> [UpcomingCalendarEvent]
+    /// Timed events from now until `horizon` seconds ahead in the given
+    /// calendars, soonest first. Empty when there is no access.
+    func upcomingEvents(from date: Date, horizon: TimeInterval, calendarIDs: Set<String>) async -> [UpcomingCalendarEvent]
+    /// Calendars on this Mac (names and account only), so the owner can
+    /// choose which ones are work.
+    func availableCalendars() async -> [CalendarSource]
+}
+
+struct CalendarSource: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let account: String
 }
 
 extension CalendarContextProviding {
-    func upcomingEvents(from date: Date, horizon: TimeInterval) async -> [UpcomingCalendarEvent] { [] }
+    func upcomingEvents(from date: Date, horizon: TimeInterval, calendarIDs: Set<String>) async -> [UpcomingCalendarEvent] { [] }
+    func availableCalendars() async -> [CalendarSource] { [] }
 }
 
 struct NoCalendarContextProvider: CalendarContextProviding {

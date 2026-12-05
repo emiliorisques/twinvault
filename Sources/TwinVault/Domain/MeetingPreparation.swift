@@ -11,15 +11,22 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Sendable {
 }
 
 extension CalendarEventSelector {
+    /// Longer than this is a stay, a trip or a reminder block, not a meeting.
+    static let maxMeetingDuration: TimeInterval = 10 * 60 * 60
+
     /// Timed events that have not ended and start within the window,
-    /// soonest first.
+    /// soonest first. Multi-hour blocks (stays, trips) are left out.
     static func upcoming(
         _ candidates: [(id: String, candidate: Candidate)],
         now: Date,
         horizon: TimeInterval
     ) -> [UpcomingCalendarEvent] {
         candidates
-            .filter { !$0.candidate.isAllDay && $0.candidate.endDate > now && $0.candidate.startDate <= now.addingTimeInterval(horizon) }
+            .filter {
+                !$0.candidate.isAllDay && $0.candidate.endDate > now
+                    && $0.candidate.startDate <= now.addingTimeInterval(horizon)
+                    && $0.candidate.endDate.timeIntervalSince($0.candidate.startDate) <= maxMeetingDuration
+            }
             .sorted { $0.candidate.startDate < $1.candidate.startDate }
             .map { item in
                 let title = item.candidate.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

@@ -38,12 +38,21 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
         )
     }
 
-    func upcomingEvents(from date: Date, horizon: TimeInterval) async -> [UpcomingCalendarEvent] {
+    func availableCalendars() async -> [CalendarSource] {
         guard await hasAccess() else { return [] }
+        return store.calendars(for: .event)
+            .map { CalendarSource(id: $0.calendarIdentifier, title: $0.title, account: $0.source?.title ?? "") }
+            .sorted { ($0.account, $0.title) < ($1.account, $1.title) }
+    }
+
+    func upcomingEvents(from date: Date, horizon: TimeInterval, calendarIDs: Set<String>) async -> [UpcomingCalendarEvent] {
+        guard await hasAccess() else { return [] }
+        let calendars = store.calendars(for: .event).filter { calendarIDs.contains($0.calendarIdentifier) }
+        guard !calendars.isEmpty else { return [] }
         let predicate = store.predicateForEvents(
             withStart: date.addingTimeInterval(-6 * 60 * 60),
             end: date.addingTimeInterval(horizon),
-            calendars: nil
+            calendars: calendars
         )
         let candidates = store.events(matching: predicate).map { event in
             (
