@@ -60,7 +60,7 @@ struct MeetingsListView: View {
                         }
                     } header: {
                         HStack {
-                            Text("Próximas · trabajo")
+                            SidebarHeader(title: "Próximas · trabajo")
                             Spacer()
                             if !model.workCalendarIDs.isEmpty {
                                 Button("Calendarios", systemImage: "calendar.badge.checkmark") {
@@ -75,8 +75,10 @@ struct MeetingsListView: View {
                 }
                 let content = grouped
                 ForEach(content.groups) { group in
-                    Section(group.title) {
+                    Section {
                         ForEach(group.meetings) { meeting in meetingLink(meeting) }
+                    } header: {
+                        SidebarHeader(title: group.title)
                     }
                 }
                 if content.groups.isEmpty, !searchText.isEmpty {
@@ -86,10 +88,10 @@ struct MeetingsListView: View {
                     Section(isExpanded: $showingTests) {
                         ForEach(content.tests) { meeting in meetingLink(meeting) }
                     } header: {
-                        Text("Pruebas · \(content.tests.count)")
+                        SidebarHeader(title: "Pruebas · \(content.tests.count)")
                     }
                 }
-                Section("Personas") {
+                Section(header: SidebarHeader(title: "Personas")) {
                     ForEach(model.persons) { person in
                         NavigationLink(value: AppNavigationRoute.person(person.id)) {
                             Label(person.displayName, systemImage: "person.crop.circle")
@@ -98,6 +100,7 @@ struct MeetingsListView: View {
                 }
             }
             .listStyle(.sidebar)
+            .frame(minWidth: 300)
             .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 460)
             .searchable(text: $searchText, placement: .sidebar, prompt: "Buscar en reuniones")
             .navigationTitle("TwinVault")

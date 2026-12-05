@@ -4,20 +4,7 @@ struct UpcomingEventRow: View {
     let event: UpcomingCalendarEvent
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Rectangle().fill(Color.blue.opacity(0.8)).frame(width: 3).clipShape(Capsule())
-            VStack(alignment: .leading, spacing: 2) {
-                Text(event.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(UpcomingMeetingView.when(event))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, 3)
-        .help("Próxima, del calendario de este Mac")
+        SidebarRow(title: event.title, detail: UpcomingMeetingView.when(event), color: .blue)
     }
 }
 
@@ -171,44 +158,71 @@ struct RelatedMeetingsColumn: View {
 }
 
 /// Lets the owner pick which local calendars are work, so personal plans
-/// never show up as meetings to prepare. Stored in local preferences.
+/// never show up as meetings to prepare. The company calendar is Outlook
+/// (Microsoft 365); TwinVault sees it only once that account is added to the
+/// Mac. Stored in local preferences.
 struct CalendarChoiceView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var selection: Set<String> = []
+    @State private var showingOthers = false
 
-    private var accounts: [(String, [CalendarSource])] {
-        Dictionary(grouping: model.availableCalendars, by: \.account)
-            .map { ($0.key.isEmpty ? "Este Mac" : $0.key, $0.value) }
-            .sorted { $0.0 < $1.0 }
+    private var microsoft: [CalendarSource] { model.availableCalendars.filter(\.isMicrosoft) }
+    private var others: [CalendarSource] { model.availableCalendars.filter { !$0.isMicrosoft } }
+
+    private func toggle(_ calendar: CalendarSource) -> some View {
+        Toggle(isOn: Binding(
+            get: { selection.contains(calendar.id) },
+            set: { on in if on { selection.insert(calendar.id) } else { selection.remove(calendar.id) } }
+        )) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(calendar.title)
+                if !calendar.account.isEmpty {
+                    Text(calendar.account).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Calendarios de trabajo").font(.title2.bold())
-            Text("Solo las citas de estos calendarios salen en «Próximas». Los personales quedan fuera.")
+            Text("Solo las citas de los calendarios marcados salen en «Próximas».")
                 .font(.callout).foregroundStyle(.secondary)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(accounts, id: \.0) { account, calendars in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(account).font(.headline)
-                            ForEach(calendars) { calendar in
-                                Toggle(calendar.title, isOn: Binding(
-                                    get: { selection.contains(calendar.id) },
-                                    set: { on in
-                                        if on { selection.insert(calendar.id) } else { selection.remove(calendar.id) }
-                                    }
-                                ))
-                            }
+
+            if microsoft.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Tu calendario de Outlook no está en este Mac", systemImage: "exclamationmark.triangle.fill")
+                        .font(.headline).foregroundStyle(.orange)
+                    Text("TwinVault lee los calendarios a través de la app Calendario de macOS. Para ver el de la empresa, añade tu cuenta de Microsoft 365 en Ajustes del Sistema → Cuentas de Internet → Microsoft Exchange, con Calendarios activado. Tú pones la contraseña; TwinVault no la ve.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Button("Abrir Cuentas de Internet") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension") {
+                            openURL(url)
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                Text("Outlook · Microsoft 365").font(.headline)
+                ForEach(microsoft) { toggle($0) }
             }
-            .frame(maxHeight: 320)
-            Text("¿No ves el calendario de la empresa? Añade la cuenta de Microsoft en Ajustes del Sistema → Cuentas de Internet, con Calendarios activado.")
-                .font(.caption).foregroundStyle(.secondary)
+
+            if !others.isEmpty {
+                DisclosureGroup("Otros calendarios (iCloud, suscritos…) · \(others.count)", isExpanded: $showingOthers) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(others) { toggle($0) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                    }
+                    .frame(maxHeight: 220)
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("Cancelar") { dismiss() }
@@ -221,7 +235,10 @@ struct CalendarChoiceView: View {
             }
         }
         .padding(24)
-        .frame(width: 440)
-        .onAppear { selection = model.workCalendarIDs }
+        .frame(width: 480)
+        .onAppear {
+            selection = model.workCalendarIDs
+            showingOthers = microsoft.isEmpty == false ? false : !selection.isDisjoint(with: Set(others.map(\.id)))
+        }
     }
 }

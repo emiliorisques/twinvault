@@ -102,4 +102,12 @@ final class MeetingPreparationTests: XCTestCase {
         let related = MeetingPreparationBuilder.related(to: current, in: [before, current, after, other])
         XCTAssertEqual(related.map(\.title), ["Clubee day zero", "Clubee pricing"])
     }
+
+    func testRecognisesMicrosoftCalendarAccounts() {
+        XCTAssertTrue(CalendarSource.looksMicrosoft(accountTitle: "Personal", isExchange: true))
+        XCTAssertTrue(CalendarSource.looksMicrosoft(accountTitle: "Outlook", isExchange: false))
+        XCTAssertTrue(CalendarSource.looksMicrosoft(accountTitle: "Microsoft Exchange", isExchange: false))
+        XCTAssertFalse(CalendarSource.looksMicrosoft(accountTitle: "iCloud", isExchange: false))
+        XCTAssertFalse(CalendarSource.looksMicrosoft(accountTitle: "Subscribed Calendars", isExchange: false))
+    }
 }

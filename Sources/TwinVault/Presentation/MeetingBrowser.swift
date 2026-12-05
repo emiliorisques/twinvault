@@ -123,31 +123,61 @@ enum MeetingOrigin {
     }
 }
 
+/// Section header in the sidebar: dark and bold so groups read at a glance.
+struct SidebarHeader: View {
+    let title: String
+    var body: some View {
+        Text(title)
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(.primary)
+            .textCase(nil)
+            .padding(.top, 6)
+    }
+}
+
+/// One meeting in the sidebar, Mail/Notes style: one bold line for the
+/// title (full title on hover), one grey line with time and origin.
+struct SidebarRow: View {
+    let title: String
+    let detail: String
+    let color: Color
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 4)
+        .help(title)
+    }
+}
+
 struct MeetingRow: View {
     let meeting: Meeting
 
     var body: some View {
         let origin = MeetingOrigin(meeting)
-        HStack(alignment: .top, spacing: 8) {
-            Rectangle()
-                .fill(origin.color.opacity(0.8))
-                .frame(width: 3)
-                .clipShape(Capsule())
-            VStack(alignment: .leading, spacing: 2) {
-                Text(meeting.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(Self.shortDate(meeting))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let label = MeetingProcessingText.sidebarLabel(meeting.processingState) {
-                    Text(label).font(.caption2).foregroundStyle(.tint)
-                }
+        var parts = [Self.shortDate(meeting)]
+        if let label = MeetingProcessingText.sidebarLabel(meeting.processingState) {
+            parts.append(label)
+        } else {
+            switch origin {
+            case let .imported(provider): parts.append(provider.displayName)
+            case .recorded: parts.append("TwinVault")
+            case .upcoming: break
             }
         }
-        .padding(.vertical, 3)
-        .help(origin.label)
+        return SidebarRow(title: meeting.title, detail: parts.joined(separator: " · "), color: origin.color)
     }
 
     static func shortDate(_ meeting: Meeting, now: Date = .now) -> String {

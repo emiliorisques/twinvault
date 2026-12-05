@@ -41,7 +41,15 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
     func availableCalendars() async -> [CalendarSource] {
         guard await hasAccess() else { return [] }
         return store.calendars(for: .event)
-            .map { CalendarSource(id: $0.calendarIdentifier, title: $0.title, account: $0.source?.title ?? "") }
+            .map { calendar in
+                let account = calendar.source?.title ?? ""
+                return CalendarSource(
+                    id: calendar.calendarIdentifier, title: calendar.title, account: account,
+                    isMicrosoft: CalendarSource.looksMicrosoft(
+                        accountTitle: account, isExchange: calendar.source?.sourceType == .exchange
+                    )
+                )
+            }
             .sorted { ($0.account, $0.title) < ($1.account, $1.title) }
     }
 

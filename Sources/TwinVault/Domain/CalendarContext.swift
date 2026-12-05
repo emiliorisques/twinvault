@@ -24,6 +24,14 @@ struct CalendarSource: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let account: String
+    /// Exchange / Microsoft 365 (Outlook) account, the company calendar.
+    var isMicrosoft: Bool = false
+
+    static func looksMicrosoft(accountTitle: String, isExchange: Bool) -> Bool {
+        if isExchange { return true }
+        let folded = accountTitle.lowercased()
+        return ["exchange", "outlook", "microsoft", "office 365", "office365", "m365"].contains { folded.contains($0) }
+    }
 }
 
 extension CalendarContextProviding {
