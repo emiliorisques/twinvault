@@ -66,6 +66,38 @@ final class HomeOverviewTests: XCTestCase {
         XCTAssertNotEqual(retitled.reviewableContentFingerprint, meeting.reviewableContentFingerprint)
     }
 
+    func testFingerprintFollowsVisibleSpeakerNotTurnIDs() {
+        let recording = UUID()
+        var meeting = Meeting(title: "M", startDate: date(1, 10), processingState: .readyForReview(warnings: []))
+        meeting.transcriptSegments = [
+            TranscriptSegment(meetingID: meeting.id, startTime: 0, endTime: 4, text: "Hola", sourceRecordingID: recording),
+            TranscriptSegment(meetingID: meeting.id, startTime: 4, endTime: 8, text: "Adiós", sourceRecordingID: recording)
+        ]
+        func turns(_ first: String, _ second: String) -> [DiarizationTurn] {
+            [
+                DiarizationTurn(meetingID: meeting.id, startTime: 0, endTime: 4, sourceRecordingID: recording, temporarySpeakerID: first),
+                DiarizationTurn(meetingID: meeting.id, startTime: 4, endTime: 8, sourceRecordingID: recording, temporarySpeakerID: second)
+            ]
+        }
+        meeting.diarizationTurns = turns("S1", "S2")
+        let reviewed = meeting.reviewableContentFingerprint
+
+        var sameAttributionNewIDs = meeting
+        sameAttributionNewIDs.diarizationTurns = turns("S1", "S2")
+        XCTAssertEqual(sameAttributionNewIDs.reviewableContentFingerprint, reviewed)
+
+        var rediarized = meeting
+        rediarized.diarizationTurns = turns("S1", "S1")
+        XCTAssertNotEqual(rediarized.reviewableContentFingerprint, reviewed)
+
+        var merged = meeting
+        merged.speakerClusterCorrections = [SpeakerClusterCorrection(
+            meetingID: meeting.id, sourceRecordingID: recording,
+            sourceTemporarySpeakerID: "S2", canonicalTemporarySpeakerID: "S1"
+        )]
+        XCTAssertNotEqual(merged.reviewableContentFingerprint, reviewed)
+    }
+
     func testReviewedPreferencesRoundTrip() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "TwinVaultTests-\(UUID().uuidString)"))
         let reviewed = [UUID(): "abc"]

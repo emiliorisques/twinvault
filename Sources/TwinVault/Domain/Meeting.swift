@@ -403,8 +403,9 @@ struct AudioAssetMetadata: Codable, Equatable, Sendable {
 
 extension Meeting {
     /// Deterministic fingerprint of what the owner reviews: title, notes,
-    /// transcript text and speakers, corrections, speaker names and
-    /// processing warnings. Certification, version status, audio repairs and
+    /// transcript text, the speaker each segment visibly shows (resolved from
+    /// diarization turns and merges, not the turns' random ids), corrections,
+    /// speaker names and processing warnings. Certification, version status, audio repairs and
     /// `updatedAt` are deliberately left out, so technical changes do not send
     /// a reviewed meeting back to «Pendiente de revisar».
     var reviewableContentFingerprint: String {
@@ -417,6 +418,21 @@ extension Meeting {
             let speakerLabels: [MeetingSpeakerLabel]
             let speakerPersons: [MeetingSpeakerPersonAssignment]
             let warnings: [MeetingProcessingWarning]
+            let visibleSpeakers: [VisibleSpeaker]
+        }
+        struct VisibleSpeaker: Encodable {
+            let segmentID: UUID
+            let recordingID: UUID?
+            let speaker: String?
+        }
+        let attribution = TranscriptSpeakerAttribution()
+        let visibleSpeakers = transcriptSegments.map { segment in
+            VisibleSpeaker(
+                segmentID: segment.id, recordingID: segment.sourceRecordingID,
+                speaker: attribution.temporarySpeakerID(
+                    for: segment, turns: diarizationTurns, corrections: speakerClusterCorrections
+                )
+            )
         }
         var warnings: [MeetingProcessingWarning] = []
         if case let .readyForReview(list) = processingState { warnings = list }
@@ -426,7 +442,8 @@ extension Meeting {
         let data = (try? encoder.encode(Reviewable(
             title: title, notes: notes, segments: transcriptSegments, corrections: transcriptCorrections,
             clusterCorrections: speakerClusterCorrections, speakerLabels: speakerLabels,
-            speakerPersons: speakerPersonAssignments, warnings: warnings
+            speakerPersons: speakerPersonAssignments, warnings: warnings,
+            visibleSpeakers: visibleSpeakers
         ))) ?? Data()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
