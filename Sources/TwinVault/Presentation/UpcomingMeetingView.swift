@@ -81,6 +81,7 @@ struct UpcomingMeetingView: View {
                     Button("Grabar ahora", systemImage: "record.circle") {
                         let title = event.title
                         let names = event.attendeeNames
+                        model.pendingTemplateID = model.suggestedTemplateID(for: title)
                         Task { await model.startMeeting(title: title, contextTerms: names) }
                     }
                     .buttonStyle(.borderedProminent)

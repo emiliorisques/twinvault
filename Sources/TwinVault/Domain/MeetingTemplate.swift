@@ -23,10 +23,16 @@ struct MeetingTemplate: Codable, Identifiable, Equatable, Sendable {
     static let maxItems = 30
     static let maxTextLength = 300
 
+    static let maxKeywords = 20
+    static let maxKeywordLength = 40
+
     var schema: Int = MeetingTemplate.schema
     let id: String
     var title: String
     var items: [Item]
+    /// Words that make TwinVault suggest this template when the meeting
+    /// title (usually the calendar event) contains one of them. Optional.
+    var keywords: [String]? = nil
 
     var totalMinutes: Int { items.compactMap(\.minutes).reduce(0, +) }
 
@@ -42,7 +48,63 @@ struct MeetingTemplate: Codable, Identifiable, Equatable, Sendable {
             && !title.trimmingCharacters(in: .whitespaces).isEmpty && title.count <= Self.maxTextLength
             && !items.isEmpty && items.count <= Self.maxItems
             && Set(items.map(\.id)).count == items.count
-            && items.allSatisfy { !$0.id.isEmpty && !$0.text.isEmpty && $0.text.count <= Self.maxTextLength && ($0.minutes ?? 0) >= 0 }
+            && items.allSatisfy {
+                !$0.id.isEmpty && $0.id.count <= 60
+                    && !$0.text.trimmingCharacters(in: .whitespaces).isEmpty && $0.text.count <= Self.maxTextLength
+                    && ($0.minutes ?? 0) >= 0 && ($0.minutes ?? 0) <= 600
+            }
+            && (keywords ?? []).count <= Self.maxKeywords
+            && (keywords ?? []).allSatisfy { !$0.isEmpty && $0.count <= Self.maxKeywordLength }
+    }
+
+    /// Why a draft cannot be saved yet, in plain words, or nil if it can.
+    var problem: String? {
+        if title.trimmingCharacters(in: .whitespaces).isEmpty { return "Ponle un nombre." }
+        if items.isEmpty { return "Añade al menos un paso." }
+        if items.contains(where: { $0.text.trimmingCharacters(in: .whitespaces).isEmpty }) { return "Hay un paso sin texto." }
+        if items.count > Self.maxItems { return "Máximo \(Self.maxItems) pasos." }
+        if title.count > Self.maxTextLength || items.contains(where: { $0.text.count > Self.maxTextLength }) {
+            return "Hay un texto demasiado largo (máximo \(Self.maxTextLength) caracteres)."
+        }
+        if items.contains(where: { ($0.minutes ?? 0) < 0 || ($0.minutes ?? 0) > 600 }) { return "Los minutos van de 0 a 600." }
+        return isValid ? nil : "La plantilla no es válida."
+    }
+
+    /// File-safe id from a title: «Seguimiento Clubee» → `seguimiento-clubee`,
+    /// with `-2`, `-3`… if it is taken.
+    static func makeID(from title: String, existing: Set<String>) -> String {
+        let folded = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es_ES")).lowercased()
+        var slug = ""
+        for scalar in folded.unicodeScalars {
+            if scalar.isASCII, CharacterSet.alphanumerics.contains(scalar) { slug.unicodeScalars.append(scalar) }
+            else if !slug.hasSuffix("-") { slug += "-" }
+        }
+        slug = String(slug.trimmingCharacters(in: CharacterSet(charactersIn: "-")).prefix(50))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if slug.isEmpty { slug = "plantilla" }
+        var candidate = slug
+        var counter = 2
+        while existing.contains(candidate) { candidate = "\(slug)-\(counter)"; counter += 1 }
+        return candidate
+    }
+
+    /// Short unique id for a new step.
+    static func newItemID() -> String { "p" + UUID().uuidString.prefix(8).lowercased() }
+
+    /// First template (in list order) with a keyword contained in `title`,
+    /// ignoring case and accents. Nil when none matches.
+    static func suggestion(for title: String, in templates: [MeetingTemplate]) -> MeetingTemplate? {
+        func fold(_ value: String) -> String {
+            value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es_ES")).lowercased()
+        }
+        let folded = fold(title)
+        guard !folded.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return templates.first { template in
+            (template.keywords ?? []).contains { keyword in
+                let key = fold(keyword).trimmingCharacters(in: .whitespaces)
+                return key.count >= 3 && folded.contains(key)
+            }
+        }
     }
 }
 
@@ -60,7 +122,8 @@ extension MeetingTemplate {
             Item(id: "feria", text: "Quién viene del 4 al 6 de mayo; estand si no es gratis", minutes: 5),
             Item(id: "espera", text: "Qué esperáis de la feria; ¿buscáis inversión?", minutes: 3),
             Item(id: "proceso", text: "Explicar el proceso: decisión, reserva, gratuitas", minutes: 2)
-        ]
+        ],
+        keywords: ["entrevista", "pws", "startup"]
     )
 
     static let general = MeetingTemplate(
@@ -76,6 +139,9 @@ extension MeetingTemplate {
     )
 
     static let builtIn: [MeetingTemplate] = [pwsInterview, general]
+
+    static func isBuiltIn(_ id: String) -> Bool { builtIn.contains { $0.id == id } }
+    static func builtIn(id: String) -> MeetingTemplate? { builtIn.first { $0.id == id } }
 }
 
 /// What happened with the script during one meeting: points covered and a
@@ -173,6 +239,45 @@ enum MeetingScriptStore {
             }
         }
         return order.compactMap { byID[$0] }
+    }
+
+    enum TemplateError: LocalizedError {
+        case invalid(String)
+        var errorDescription: String? {
+            switch self { case let .invalid(reason): reason }
+        }
+    }
+
+    static func templateURL(_ paths: VaultPaths, id: String) -> URL {
+        templatesDirectory(paths).appending(path: "\(id).json")
+    }
+
+    /// Writes `<vault>/templates/<id>.json`. Saving a built-in template keeps
+    /// its id and overrides it locally; `deleteTemplate` brings it back.
+    static func saveTemplate(_ template: MeetingTemplate, paths: VaultPaths) throws {
+        if let problem = template.problem { throw TemplateError.invalid(problem) }
+        let directory = templatesDirectory(paths)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try encoder.encode(template).write(to: templateURL(paths, id: template.id), options: .atomic)
+    }
+
+    /// Removes the local file(s) for `id`: a custom template disappears, a
+    /// built-in one returns to its original steps.
+    static func deleteTemplate(id: String, paths: VaultPaths) throws {
+        guard MeetingTemplate.isValidID(id) else { return }
+        let directory = templatesDirectory(paths)
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let template = try? JSONDecoder().decode(MeetingTemplate.self, from: data),
+                  template.id == id else { continue }
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
+    static func hasLocalCopy(id: String, paths: VaultPaths?) -> Bool {
+        guard let paths else { return false }
+        return templates(paths).first { $0.id == id } != MeetingTemplate.builtIn(id: id)
     }
 
     static func save(_ progress: MeetingScriptProgress, paths: VaultPaths) throws {

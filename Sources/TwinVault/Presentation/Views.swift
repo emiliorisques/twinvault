@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 enum AppNavigationRoute: Hashable {
     case home
     case calendarSettings
+    case templates
     case meeting(UUID)
     case person(UUID)
     case upcoming(String)
@@ -54,6 +55,8 @@ struct MeetingsListView: View {
             HomeView(testIDs: testMeetingIDs, reviewedIDs: $reviewedIDs) { selection = $0 }
         case .calendarSettings:
             CalendarSettingsView()
+        case .templates:
+            TemplatesView()
         case let .meeting(id):
             if let meeting = model.meetings.first(where: { $0.id == id }) {
                 if let source = meeting.importedSource {
@@ -90,6 +93,9 @@ struct MeetingsListView: View {
                         }
                         NavigationLink(value: AppNavigationRoute.calendarSettings) {
                             Label("Calendario de trabajo", systemImage: "calendar")
+                        }
+                        NavigationLink(value: AppNavigationRoute.templates) {
+                            Label("Plantillas", systemImage: "checklist")
                         }
                     }
                     Section {
@@ -303,15 +309,24 @@ struct NewMeetingView: View {
     @State private var calendarNames: [String] = []
     @State private var manualTerms = ""
     @State private var calendarChecked = false
+    /// Once the owner picks a script by hand, the title stops changing it.
+    @State private var templateChosenByHand = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("New Meeting").font(.title2.bold())
             TextField("Meeting title", text: $title).textFieldStyle(.roundedBorder)
+                .onChange(of: title) { _, value in
+                    guard !templateChosenByHand else { return }
+                    model.pendingTemplateID = model.suggestedTemplateID(for: value)
+                }
             Toggle("Video call (also record the other participants' audio)", isOn: $captureSystemAudio)
             Picker("Guion", selection: Binding(
                 get: { model.pendingTemplateID ?? "" },
-                set: { model.pendingTemplateID = $0.isEmpty ? nil : $0 }
+                set: {
+                    templateChosenByHand = true
+                    model.pendingTemplateID = $0.isEmpty ? nil : $0
+                }
             )) {
                 Text("Sin guion").tag("")
                 ForEach(model.availableTemplates) { template in
@@ -319,7 +334,7 @@ struct NewMeetingView: View {
                         .tag(template.id)
                 }
             }
-            .help("El guion sale en el panel flotante, encima de la videollamada")
+            .help("El guion sale en el panel flotante, encima de la videollamada. Se sugiere según el título; las plantillas se editan en «Plantillas».")
             if captureSystemAudio {
                 Text("macOS may request Screen & System Audio Recording permission. TwinVault does not capture or store video frames. Turn this off for in-person meetings.")
                     .font(.caption)
@@ -377,6 +392,7 @@ struct NewMeetingView: View {
         .task {
             guard !calendarChecked else { return }
             calendarChecked = true
+            model.pendingTemplateID = model.suggestedTemplateID(for: title)
             guard let context = await model.calendarContext() else { return }
             if title.trimmingCharacters(in: .whitespaces).isEmpty, let eventTitle = context.eventTitle {
                 title = eventTitle

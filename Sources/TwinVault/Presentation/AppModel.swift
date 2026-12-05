@@ -54,8 +54,39 @@ final class AppModel {
     var pendingTemplateID: String?
     /// Script of the meeting being recorded, shown in the floating panel.
     var scriptProgress: MeetingScriptProgress?
-    /// Built-in plus local templates (`<vault>/templates`).
-    var availableTemplates: [MeetingTemplate] { MeetingScriptStore.templates(vaultPaths) }
+    /// Built-in plus local templates (`<vault>/templates`), reloaded on load
+    /// and after every change.
+    private(set) var availableTemplates: [MeetingTemplate] = MeetingTemplate.builtIn
+
+    func reloadTemplates() {
+        availableTemplates = MeetingScriptStore.templates(vaultPaths)
+    }
+
+    func saveTemplate(_ template: MeetingTemplate) -> Bool {
+        guard let paths = vaultPaths else { return false }
+        do {
+            try MeetingScriptStore.saveTemplate(template, paths: paths)
+            reloadTemplates()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func deleteTemplate(id: String) {
+        guard let paths = vaultPaths else { return }
+        do { try MeetingScriptStore.deleteTemplate(id: id, paths: paths) } catch {
+            errorMessage = error.localizedDescription
+        }
+        reloadTemplates()
+        if pendingTemplateID == id, !availableTemplates.contains(where: { $0.id == id }) { pendingTemplateID = nil }
+    }
+
+    /// Template suggested for a meeting title (usually the calendar event).
+    func suggestedTemplateID(for title: String) -> String? {
+        MeetingTemplate.suggestion(for: title, in: availableTemplates)?.id
+    }
     /// Vault paths, so the Company OS calendar feed can be read. Nil in tests
     /// that do not need it.
     var vaultPaths: VaultPaths?
@@ -226,6 +257,7 @@ final class AppModel {
             )
         }
         catch { errorMessage = error.localizedDescription }
+        reloadTemplates()
         await refreshUpcomingEvents()
     }
 

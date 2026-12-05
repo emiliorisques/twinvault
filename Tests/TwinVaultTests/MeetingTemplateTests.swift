@@ -76,4 +76,68 @@ final class MeetingTemplateTests: XCTestCase {
         XCTAssertFalse(MeetingTemplate.isValidID("ñandú"))
         XCTAssertFalse(MeetingTemplate.isValidID(""))
     }
+
+    func testMakeIDIsAFileSafeUniqueSlug() {
+        XCTAssertEqual(MeetingTemplate.makeID(from: "Seguimiento Clubee · ñandú", existing: []), "seguimiento-clubee-nandu")
+        XCTAssertEqual(MeetingTemplate.makeID(from: "Inversores", existing: ["inversores", "inversores-2"]), "inversores-3")
+        XCTAssertEqual(MeetingTemplate.makeID(from: "¿?", existing: []), "plantilla")
+        XCTAssertTrue(MeetingTemplate.isValidID(MeetingTemplate.makeID(from: String(repeating: "Á b ", count: 40), existing: [])))
+    }
+
+    func testSuggestionMatchesKeywordsIgnoringCaseAndAccents() {
+        let clubee = MeetingTemplate(id: "clubee", title: "Seguimiento Clubee", items: [.init(id: "1", text: "x")], keywords: ["clubee", "gilles"])
+        let templates = MeetingTemplate.builtIn + [clubee]
+        XCTAssertEqual(MeetingTemplate.suggestion(for: "Entrevista Startup Ejemplo · PWS", in: templates)?.id, "entrevista-pws")
+        XCTAssertEqual(MeetingTemplate.suggestion(for: "Llamada con GILLES", in: templates)?.id, "clubee")
+        XCTAssertNil(MeetingTemplate.suggestion(for: "Comité inversión", in: templates))
+        XCTAssertNil(MeetingTemplate.suggestion(for: "  ", in: templates))
+        let short = MeetingTemplate(id: "s", title: "S", items: [.init(id: "1", text: "x")], keywords: ["ia"])
+        XCTAssertNil(MeetingTemplate.suggestion(for: "media", in: [short]), "keywords under 3 letters are ignored")
+    }
+
+    func testProblemExplainsWhyADraftCannotBeSaved() {
+        var draft = MeetingTemplate(id: "n", title: "", items: [])
+        XCTAssertEqual(draft.problem, "Ponle un nombre.")
+        draft.title = "Nueva"
+        XCTAssertEqual(draft.problem, "Añade al menos un paso.")
+        draft.items = [.init(id: "a", text: " ")]
+        XCTAssertEqual(draft.problem, "Hay un paso sin texto.")
+        draft.items = [.init(id: "a", text: "Hola", minutes: -1)]
+        XCTAssertEqual(draft.problem, "Los minutos van de 0 a 600.")
+        draft.items = [.init(id: "a", text: "Hola", minutes: 5)]
+        XCTAssertNil(draft.problem)
+    }
+
+    func testSaveOverrideRestoreAndDeleteTemplates() throws {
+        let (paths, root) = vault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var edited = MeetingTemplate.pwsInterview
+        edited.items.move(fromOffsets: [7], toOffset: 0)
+        edited.items.append(.init(id: MeetingTemplate.newItemID(), text: "Paso nuevo", minutes: nil))
+        try MeetingScriptStore.saveTemplate(edited, paths: paths)
+        XCTAssertEqual(MeetingScriptStore.templates(paths).first, edited)
+        XCTAssertTrue(MeetingScriptStore.hasLocalCopy(id: edited.id, paths: paths))
+
+        try MeetingScriptStore.deleteTemplate(id: edited.id, paths: paths)
+        XCTAssertEqual(MeetingScriptStore.templates(paths).first, .pwsInterview, "restored to built-in")
+        XCTAssertFalse(MeetingScriptStore.hasLocalCopy(id: edited.id, paths: paths))
+
+        let custom = MeetingTemplate(id: "cliente", title: "Cliente", items: [.init(id: "1", text: "Objetivo", minutes: 2)])
+        try MeetingScriptStore.saveTemplate(custom, paths: paths)
+        XCTAssertEqual(MeetingScriptStore.templates(paths).map(\.id), ["entrevista-pws", "reunion-general", "cliente"])
+        let text = try String(contentsOf: MeetingScriptStore.templateURL(paths, id: "cliente"), encoding: .utf8)
+        XCTAssertFalse(text.contains("keywords"), "optional keywords are omitted when empty")
+        try MeetingScriptStore.deleteTemplate(id: "cliente", paths: paths)
+        XCTAssertEqual(MeetingScriptStore.templates(paths).map(\.id), ["entrevista-pws", "reunion-general"])
+
+        XCTAssertThrowsError(try MeetingScriptStore.saveTemplate(MeetingTemplate(id: "x", title: "", items: []), paths: paths))
+    }
+
+    func testTemplateWithoutKeywordsDecodes() throws {
+        let json = #"{"schema": 1, "id": "a", "title": "A", "items": [{"id": "1", "text": "Uno"}]}"#
+        let template = try JSONDecoder().decode(MeetingTemplate.self, from: Data(json.utf8))
+        XCTAssertNil(template.keywords)
+        XCTAssertNil(template.items[0].minutes)
+        XCTAssertTrue(template.isValid)
+    }
 }
