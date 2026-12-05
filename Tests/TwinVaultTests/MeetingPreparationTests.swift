@@ -92,4 +92,13 @@ final class MeetingPreparationTests: XCTestCase {
         XCTAssertEqual(result.map(\.title), ["Reunión sin título", "Later"])
         XCTAssertEqual(result[1].attendeeNames, ["Ana"])
     }
+
+    func testRelatedLooksBothWaysAndExcludesItself() {
+        let before = imported("Clubee pricing", daysAgo: 30)
+        let current = imported("Clubee integration plan", daysAgo: 10)
+        let after = imported("Clubee day zero", daysAgo: 2)
+        let other = imported("Mentoría logística", daysAgo: 5)
+        let related = MeetingPreparationBuilder.related(to: current, in: [before, current, after, other])
+        XCTAssertEqual(related.map(\.title), ["Clubee day zero", "Clubee pricing"])
+    }
 }

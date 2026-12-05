@@ -137,3 +137,35 @@ struct UpcomingMeetingView: View {
         return "\(day) · \(hours)"
     }
 }
+
+/// Side column with meetings related to the one on screen, so the history of
+/// a client or person is one click away. Test meetings are left out.
+struct RelatedMeetingsColumn: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+
+    var body: some View {
+        let testIDs = TestMeetingPreferences.load()
+        let related = MeetingPreparationBuilder.related(
+            to: meeting,
+            in: model.meetings.filter { !testIDs.contains($0.id) },
+            persons: model.persons
+        )
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Relacionadas").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+            if related.isEmpty {
+                Text("Ninguna con nombres o palabras del título en común.")
+                    .font(.caption).foregroundStyle(.tertiary)
+            } else {
+                ForEach(related) { item in
+                    NavigationLink(value: AppNavigationRoute.meeting(item.id)) {
+                        MeetingRow(meeting: item)
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                }
+            }
+        }
+        .frame(width: 230, alignment: .leading)
+    }
+}

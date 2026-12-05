@@ -1726,10 +1726,16 @@ struct ImportedMeetingDetailView: View {
                 Divider()
                 switch tab {
                 case .summary:
-                    if source.summaryMarkdown.isEmpty {
-                        Text("Esta reunión no tiene resumen.").foregroundStyle(.secondary)
-                    } else {
-                        MarkdownBlocksView(markdown: source.summaryMarkdown)
+                    HStack(alignment: .top, spacing: 28) {
+                        Group {
+                            if source.summaryMarkdown.isEmpty {
+                                Text("Esta reunión no tiene resumen.").foregroundStyle(.secondary)
+                            } else {
+                                MarkdownBlocksView(markdown: source.summaryMarkdown)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        RelatedMeetingsColumn(meeting: meeting)
                     }
                 case .transcript:
                     Text(source.transcriptText)
@@ -1741,7 +1747,7 @@ struct ImportedMeetingDetailView: View {
             }
             .padding(.horizontal, 32)
             .padding(.vertical, 24)
-            .frame(maxWidth: 820, alignment: .leading)
+            .frame(maxWidth: 1040, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .navigationTitle(meeting.title)

@@ -128,6 +128,19 @@ enum MeetingPreparationBuilder {
         return MeetingPreparation(related: Array(related), followUps: followUps, matchedTerms: used.sorted())
     }
 
+    /// Other meetings (before or after) that share distinctive title words or
+    /// participant names with `meeting`, newest first.
+    static func related(to meeting: Meeting, in meetings: [Meeting], persons: [Person] = []) -> [Meeting] {
+        let names = meeting.participants.compactMap { participant in
+            persons.first { $0.id == participant.personID }?.displayName
+        }
+        let pseudoEvent = UpcomingCalendarEvent(
+            id: meeting.id.uuidString, title: meeting.title,
+            startDate: .distantFuture, endDate: .distantFuture, attendeeNames: names
+        )
+        return build(for: pseudoEvent, meetings: meetings.filter { $0.id != meeting.id }, now: .distantFuture).related
+    }
+
     /// Bullets under the first heading that reads like "next steps".
     static func followUps(in meeting: Meeting) -> [String] {
         guard let summary = meeting.importedSource?.summaryMarkdown, !summary.isEmpty else { return [] }
