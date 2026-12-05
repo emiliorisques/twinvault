@@ -193,11 +193,19 @@ struct GranolaMeetingImporter: Sendable {
         return namespacedMeetingID(forGranolaDocumentID: documentID)
     }
 
+    /// One spelling per Granola note: UUIDs in canonical upper case, anything
+    /// else trimmed as is. Used for every comparison and for the namespaced id.
+    static func canonicalDocumentID(_ documentID: String) -> String {
+        let trimmed = documentID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return UUID(uuidString: trimmed)?.uuidString ?? trimmed
+    }
+
     /// Name-based id in Granola's own namespace. Used for non-UUID ids, and
     /// when a Granola UUID is already taken by a meeting that is not that
     /// same Granola note (for example one recorded in TwinVault).
     static func namespacedMeetingID(forGranolaDocumentID documentID: String) -> UUID {
-        var bytes = Array(Insecure.SHA1.hash(data: Data("granola:\(documentID)".utf8)).prefix(16))
+        let canonical = canonicalDocumentID(documentID)
+        var bytes = Array(Insecure.SHA1.hash(data: Data("granola:\(canonical)".utf8)).prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x50
         bytes[8] = (bytes[8] & 0x3F) | 0x80
         return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -239,11 +247,12 @@ struct GranolaMeetingImporter: Sendable {
         report.rejected = parsed.rejected
         var seen = Set<UUID>()
         func isSameNote(_ existing: Meeting, _ record: GranolaExportRecord) -> Bool {
-            existing.importedSource?.provider == .granola && existing.importedSource?.externalID == record.documentID
+            guard let source = existing.importedSource, source.provider == .granola else { return false }
+            return Self.canonicalDocumentID(source.externalID) == Self.canonicalDocumentID(record.documentID)
         }
         var seenDocuments = Set<String>()
         for (row, record) in parsed.records {
-            guard seenDocuments.insert(record.documentID).inserted else {
+            guard seenDocuments.insert(Self.canonicalDocumentID(record.documentID)).inserted else {
                 report.rejected.append((row, "duplicate document_id in file"))
                 continue
             }

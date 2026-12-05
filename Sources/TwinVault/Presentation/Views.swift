@@ -105,10 +105,10 @@ struct MeetingsListView: View {
                     } header: {
                         SidebarHeader(title: "Próximas · trabajo")
                     }
-                    let pending = HomeOverview.pendingReview(model.meetings, testIDs: testMeetingIDs, reviewedIDs: reviewedIDs)
+                    let pending = HomeOverview.pendingReview(model.meetings, testIDs: testMeetingIDs, reviewed: reviewedIDs)
                     if !pending.isEmpty {
                         Section {
-                            ForEach(pending.prefix(5)) { meeting in meetingLink(meeting) }
+                            ForEach(pending.prefix(5)) { item in meetingLink(item.meeting) }
                         } header: {
                             SidebarHeader(title: "Pendiente de revisar · \(pending.count)")
                         }

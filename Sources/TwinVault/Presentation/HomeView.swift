@@ -47,14 +47,39 @@ enum HomeOverview {
         }
     }
 
-    /// Meetings recorded in TwinVault whose automatic processing finished,
-    /// stopped or is still running, and that the owner has not marked as
-    /// reviewed. Imported and test meetings are left out. Newest first.
-    static func pendingReview(_ meetings: [Meeting], testIDs: Set<UUID>, reviewedIDs: Set<UUID>) -> [Meeting] {
+    struct PendingItem: Identifiable, Equatable {
+        enum Kind: Equatable {
+            /// Processing finished: the owner can review and mark it.
+            case ready
+            /// Still queued or running: nothing to review yet.
+            case processing
+            /// Interrupted or cancelled: needs to be resumed, not reviewed.
+            case stopped
+        }
+        let meeting: Meeting
+        let kind: Kind
+        var id: UUID { meeting.id }
+        var canMarkReviewed: Bool { kind == .ready }
+    }
+
+    /// Meetings recorded in TwinVault that need attention, newest first.
+    /// A finished meeting stays until it is marked as reviewed at its current
+    /// version (`updatedAt`): if it changes afterwards it comes back.
+    /// Imported and test meetings are left out.
+    static func pendingReview(_ meetings: [Meeting], testIDs: Set<UUID>, reviewed: [UUID: Date]) -> [PendingItem] {
         meetings
-            .filter { $0.importedSource == nil && $0.processingState != nil }
-            .filter { !testIDs.contains($0.id) && !reviewedIDs.contains($0.id) }
-            .sorted { $0.startDate > $1.startDate }
+            .filter { $0.importedSource == nil && !testIDs.contains($0.id) }
+            .compactMap { meeting -> PendingItem? in
+                switch meeting.processingState {
+                case .none: return nil
+                case .queued, .running: return PendingItem(meeting: meeting, kind: .processing)
+                case .interrupted, .cancelled: return PendingItem(meeting: meeting, kind: .stopped)
+                case .readyForReview:
+                    if let at = reviewed[meeting.id], at >= meeting.updatedAt { return nil }
+                    return PendingItem(meeting: meeting, kind: .ready)
+                }
+            }
+            .sorted { $0.meeting.startDate > $1.meeting.startDate }
     }
 
     /// One grey line under an upcoming meeting: who comes and what there is
@@ -77,16 +102,20 @@ enum HomeOverview {
     }
 }
 
-/// Meetings the owner already reviewed. Kept on this Mac only (preferences).
+/// Meetings the owner already reviewed, with the version (`updatedAt`) they
+/// reviewed. Kept on this Mac only (preferences).
 enum ReviewedMeetingPreferences {
-    static let key = "reviewedMeetingIDs"
+    static let key = "reviewedMeetingVersions"
 
-    static func load(_ defaults: UserDefaults = .standard) -> Set<UUID> {
-        Set((defaults.stringArray(forKey: key) ?? []).compactMap(UUID.init(uuidString:)))
+    static func load(_ defaults: UserDefaults = .standard) -> [UUID: Date] {
+        let raw = defaults.dictionary(forKey: key) as? [String: Double] ?? [:]
+        return Dictionary(uniqueKeysWithValues: raw.compactMap { key, value in
+            UUID(uuidString: key).map { ($0, Date(timeIntervalSince1970: value)) }
+        })
     }
 
-    static func save(_ ids: Set<UUID>, _ defaults: UserDefaults = .standard) {
-        defaults.set(ids.map(\.uuidString).sorted(), forKey: key)
+    static func save(_ reviewed: [UUID: Date], _ defaults: UserDefaults = .standard) {
+        defaults.set(Dictionary(uniqueKeysWithValues: reviewed.map { ($0.uuidString, $1.timeIntervalSince1970) }), forKey: key)
     }
 }
 
@@ -157,7 +186,7 @@ struct AgendaStatusPill: View {
 struct HomeView: View {
     @Environment(AppModel.self) private var model
     let testIDs: Set<UUID>
-    @Binding var reviewedIDs: Set<UUID>
+    @Binding var reviewedIDs: [UUID: Date]
     let open: (AppNavigationRoute) -> Void
 
     private var usableMeetings: [Meeting] { model.meetings.filter { !testIDs.contains($0.id) } }
@@ -189,6 +218,7 @@ struct HomeView: View {
     @ViewBuilder
     private var agenda: some View {
         let days = HomeOverview.days(model.upcomingEvents)
+        let index = MeetingPreparationIndex(meetings: usableMeetings)
         if days.isEmpty {
             HomeCard(title: "Próximas reuniones") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -204,7 +234,7 @@ struct HomeView: View {
         ForEach(days) { day in
             HomeCard(title: day.title) {
                 ForEach(day.events) { event in
-                    let preparation = MeetingPreparationBuilder.build(for: event, meetings: usableMeetings)
+                    let preparation = MeetingPreparationBuilder.build(for: event, index: index)
                     Divider()
                     Button { open(.upcoming(event.id)) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -239,16 +269,17 @@ struct HomeView: View {
 
     @ViewBuilder
     private var pending: some View {
-        let items = HomeOverview.pendingReview(model.meetings, testIDs: testIDs, reviewedIDs: reviewedIDs)
+        let items = HomeOverview.pendingReview(model.meetings, testIDs: testIDs, reviewed: reviewedIDs)
         HomeCard(title: "Pendiente de revisar", trailing: items.isEmpty ? nil : "\(items.count)") {
             if items.isEmpty {
                 Text("Todo revisado. Las reuniones que grabes aparecerán aquí hasta que las revises.")
                     .foregroundStyle(.secondary)
             }
-            ForEach(items.prefix(8)) { meeting in
+            ForEach(items.prefix(8)) { item in
+                let meeting = item.meeting
                 Divider()
                 HStack(spacing: 10) {
-                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                    Circle().fill(item.kind == .processing ? Color.secondary : Color.orange).frame(width: 7, height: 7)
                     Button { open(.meeting(meeting.id)) } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(meeting.title).fontWeight(.semibold).lineLimit(1)
@@ -261,12 +292,19 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    Button("Revisada") {
-                        reviewedIDs.insert(meeting.id)
-                        ReviewedMeetingPreferences.save(reviewedIDs)
+                    switch item.kind {
+                    case .ready:
+                        Button("Revisada") {
+                            reviewedIDs[meeting.id] = meeting.updatedAt
+                            ReviewedMeetingPreferences.save(reviewedIDs)
+                        }
+                        .controlSize(.small)
+                        .help("Quitar de pendientes. Vuelve si la reunión cambia. No cambia ni borra nada.")
+                    case .processing:
+                        Text("Procesando").font(.caption).foregroundStyle(.secondary)
+                    case .stopped:
+                        Text("Hay que reanudarla").font(.caption).foregroundStyle(.orange)
                     }
-                    .controlSize(.small)
-                    .help("Quitar de pendientes. No cambia ni borra la reunión.")
                 }
                 .padding(.vertical, 8)
             }
@@ -336,6 +374,7 @@ struct CalendarSettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showingChoice) { CalendarChoiceView() }
+        .task { await model.loadAvailableCalendars() }
     }
 
     private var companyOSStatus: String {

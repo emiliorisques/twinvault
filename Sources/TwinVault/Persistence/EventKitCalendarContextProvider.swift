@@ -9,12 +9,15 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
     private var accessResolved = false
     private var accessGranted = false
 
-    func currentMeetingContext(at date: Date) async -> CalendarMeetingContext? {
-        guard await hasAccess() else { return nil }
+    func currentMeetingContext(at date: Date, calendarIDs: Set<String>) async -> CalendarMeetingContext? {
+        // Only the calendars the owner marked as work; none means no context.
+        guard !calendarIDs.isEmpty, await hasAccess() else { return nil }
+        let calendars = store.calendars(for: .event).filter { calendarIDs.contains($0.calendarIdentifier) }
+        guard !calendars.isEmpty else { return nil }
         let predicate = store.predicateForEvents(
             withStart: date.addingTimeInterval(-12 * 60 * 60),
             end: date.addingTimeInterval(CalendarEventSelector.upcomingTolerance),
-            calendars: nil
+            calendars: calendars
         )
         let candidates = store.events(matching: predicate).map { event in
             CalendarEventSelector.Candidate(

@@ -9,9 +9,10 @@ struct CalendarMeetingContext: Equatable, Sendable {
 }
 
 protocol CalendarContextProviding: Sendable {
-    /// Returns the best local event overlapping `date` (or starting soon), or
-    /// nil when there is none or access is not granted. Never throws to the UI.
-    func currentMeetingContext(at date: Date) async -> CalendarMeetingContext?
+    /// Returns the best local event overlapping `date` (or starting soon) in
+    /// the given calendars, or nil when there is none, no calendar is given or
+    /// access is not granted. Never throws to the UI.
+    func currentMeetingContext(at date: Date, calendarIDs: Set<String>) async -> CalendarMeetingContext?
     /// Timed events from now until `horizon` seconds ahead in the given
     /// calendars, soonest first. Empty when there is no access.
     func upcomingEvents(from date: Date, horizon: TimeInterval, calendarIDs: Set<String>) async -> [UpcomingCalendarEvent]
@@ -40,7 +41,7 @@ extension CalendarContextProviding {
 }
 
 struct NoCalendarContextProvider: CalendarContextProviding {
-    func currentMeetingContext(at date: Date) async -> CalendarMeetingContext? { nil }
+    func currentMeetingContext(at date: Date, calendarIDs: Set<String>) async -> CalendarMeetingContext? { nil }
 }
 
 /// Pure selection rules, kept separate from EventKit so they are testable.

@@ -81,7 +81,7 @@ enum MeetingPreparationBuilder {
             .filter { $0.count >= 4 && !stopwords.contains($0) }
     }
 
-    private static func searchableText(_ meeting: Meeting) -> (title: String, body: String) {
+    fileprivate static func searchableText(_ meeting: Meeting) -> (title: String, body: String) {
         var body = meeting.notes.map(\.text).joined(separator: "\n")
         if let source = meeting.importedSource {
             body += "\n" + source.summaryMarkdown + "\n" + source.ownNotes
@@ -95,9 +95,21 @@ enum MeetingPreparationBuilder {
         meetings: [Meeting],
         now: Date = .now
     ) -> MeetingPreparation {
-        let past = meetings.filter { $0.startDate < min(now, event.startDate) }
+        build(for: event, index: MeetingPreparationIndex(meetings: meetings), now: now)
+    }
+
+    /// Same as `build(for:meetings:now:)`, reusing normalised texts so several
+    /// events can be prepared without re-reading every summary each time.
+    static func build(
+        for event: UpcomingCalendarEvent,
+        index: MeetingPreparationIndex,
+        now: Date = .now
+    ) -> MeetingPreparation {
+        let cutoff = min(now, event.startDate)
+        let entries = index.entries.filter { $0.meeting.startDate < cutoff }
+        let past = entries.map(\.meeting)
         guard !past.isEmpty else { return MeetingPreparation(related: [], followUps: [], matchedTerms: []) }
-        let texts = past.map(searchableText)
+        let texts = entries.map { (title: $0.title, body: $0.body) }
 
         func frequency(_ term: String) -> Double {
             let needle = " \(term) "
@@ -167,5 +179,23 @@ enum MeetingPreparationBuilder {
             if result.count >= maxFollowUps { break }
         }
         return result
+    }
+}
+
+/// Normalised title and body words of each meeting, computed once.
+struct MeetingPreparationIndex {
+    struct Entry {
+        let meeting: Meeting
+        let title: String
+        let body: String
+    }
+
+    let entries: [Entry]
+
+    init(meetings: [Meeting]) {
+        entries = meetings.map { meeting in
+            let text = MeetingPreparationBuilder.searchableText(meeting)
+            return Entry(meeting: meeting, title: text.title, body: text.body)
+        }
     }
 }

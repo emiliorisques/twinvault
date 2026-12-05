@@ -236,7 +236,8 @@ struct CalendarChoiceView: View {
         }
         .padding(24)
         .frame(width: 480)
-        .onAppear {
+        .task {
+            await model.loadAvailableCalendars()
             selection = model.workCalendarIDs
             showingOthers = microsoft.isEmpty == false ? false : !selection.isDisjoint(with: Set(others.map(\.id)))
         }

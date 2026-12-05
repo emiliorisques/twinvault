@@ -97,6 +97,29 @@ final class GranolaExportImporterTests: XCTestCase {
         XCTAssertEqual(again.alreadyPresent, 1)
     }
 
+    func testReimportWithDifferentUUIDCaseIsTheSameNote() async throws {
+        let root = granolaTestRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try SQLiteMeetingRepository(paths: VaultPaths(root: root))
+        let lower = "abcdef01-2345-4678-89ab-cdef01234567"
+        let line = ",u,Note,WS,2026-04-02T09:00:00Z,s,n,t\n"
+        let importer = GranolaMeetingImporter()
+        let first = try await importer.importExport(Data((header + "\n" + lower + line).utf8), into: repository)
+        XCTAssertEqual(first.imported, 1)
+        let second = try await importer.importExport(Data((header + "\n" + lower.uppercased() + line).utf8), into: repository)
+        XCTAssertEqual(second.imported, 0)
+        XCTAssertEqual(second.alreadyPresent, 1)
+        let both = header + "\n" + lower + line + lower.uppercased() + line
+        let parsedTwice = try await importer.importExport(Data(both.utf8), into: repository)
+        XCTAssertEqual(parsedTwice.rejected.map(\.reason), ["duplicate document_id in file"])
+        let count = try await repository.meetings().count
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(
+            GranolaMeetingImporter.namespacedMeetingID(forGranolaDocumentID: lower),
+            GranolaMeetingImporter.namespacedMeetingID(forGranolaDocumentID: lower.uppercased())
+        )
+    }
+
     func testMeetingIDIsStableAndUsesGranolaUUIDWhenPresent() {
         let uuid = "9E8DE010-BBB6-45A0-A545-BC461A3B36D4"
         XCTAssertEqual(GranolaMeetingImporter.meetingID(forGranolaDocumentID: uuid.lowercased()).uuidString, uuid)

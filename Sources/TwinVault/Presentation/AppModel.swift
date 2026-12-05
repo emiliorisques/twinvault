@@ -225,11 +225,16 @@ final class AppModel {
 
     /// Next seven days from the local calendar. Read-only; nothing is stored.
     /// Company OS (Outlook) first; the Mac's work calendars only as fallback.
+    /// The Mac calendar (EventKit, which may ask for permission) is touched
+    /// only when there is no valid Company OS feed and the owner chose work
+    /// calendars, or when the calendar settings are opened.
     func refreshUpcomingEvents(now: Date = .now) async {
-        availableCalendars = await calendarContextProvider.availableCalendars()
         var fallbackReason: String?
         if let paths = vaultPaths {
-            switch CompanyOSCalendarFeed.read(paths: paths, now: now) {
+            let result = await Task.detached(priority: .utility) {
+                CompanyOSCalendarFeed.read(paths: paths, now: now)
+            }.value
+            switch result {
             case let .fresh(feed):
                 upcomingEvents = feed.events
                 upcomingSource = .companyOS(updatedAt: feed.generatedAt)
@@ -242,10 +247,20 @@ final class AppModel {
                 break
             }
         }
+        guard !workCalendarIDs.isEmpty else {
+            upcomingEvents = []
+            upcomingSource = .none(reason: fallbackReason)
+            return
+        }
         upcomingEvents = await calendarContextProvider.upcomingEvents(
             from: now, horizon: 7 * 24 * 60 * 60, calendarIDs: workCalendarIDs
         )
-        upcomingSource = workCalendarIDs.isEmpty ? .none(reason: fallbackReason) : .macCalendars
+        upcomingSource = .macCalendars
+    }
+
+    /// Lists the Mac's calendars for the settings page. May ask for access.
+    func loadAvailableCalendars() async {
+        availableCalendars = await calendarContextProvider.availableCalendars()
     }
 
     func setWorkCalendars(_ ids: Set<String>) async {
@@ -492,8 +507,20 @@ final class AppModel {
         return true
     }
 
+    /// Context for a new meeting from the work agenda only: the Company OS
+    /// feed when it is in use, otherwise the Mac calendars marked as work.
     func calendarContext(at date: Date = .now) async -> CalendarMeetingContext? {
-        await calendarContextProvider.currentMeetingContext(at: date)
+        if case .companyOS = upcomingSource {
+            let candidates = upcomingEvents.map {
+                CalendarEventSelector.Candidate(
+                    title: $0.title, startDate: $0.startDate, endDate: $0.endDate,
+                    isAllDay: false, attendeeNames: $0.attendeeNames
+                )
+            }
+            guard let selected = CalendarEventSelector.select(candidates, at: date) else { return nil }
+            return CalendarMeetingContext(eventTitle: selected.title, attendeeNames: selected.attendeeNames)
+        }
+        return await calendarContextProvider.currentMeetingContext(at: date, calendarIDs: workCalendarIDs)
     }
 
     func startMeeting(
