@@ -1,0 +1,55 @@
+import EventKit
+import Foundation
+
+/// Reads the local macOS calendar store through EventKit. Access is requested
+/// on first use; denial simply yields no context. Nothing is written to the
+/// calendar and no attendee e-mail address is read.
+actor EventKitCalendarContextProvider: CalendarContextProviding {
+    private let store = EKEventStore()
+    private var accessResolved = false
+    private var accessGranted = false
+
+    func currentMeetingContext(at date: Date) async -> CalendarMeetingContext? {
+        guard await hasAccess() else { return nil }
+        let predicate = store.predicateForEvents(
+            withStart: date.addingTimeInterval(-12 * 60 * 60),
+            end: date.addingTimeInterval(CalendarEventSelector.upcomingTolerance),
+            calendars: nil
+        )
+        let candidates = store.events(matching: predicate).map { event in
+            CalendarEventSelector.Candidate(
+                title: event.title,
+                startDate: event.startDate,
+                endDate: event.endDate,
+                isAllDay: event.isAllDay,
+                attendeeNames: (event.attendees ?? []).compactMap { attendee in
+                    // `name` may be an e-mail address for unresolved invitees;
+                    // only human-readable names are used as vocabulary.
+                    guard let name = attendee.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !name.isEmpty, !name.contains("@") else { return nil }
+                    return name
+                }
+            )
+        }
+        guard let selected = CalendarEventSelector.select(candidates, at: date) else { return nil }
+        return CalendarMeetingContext(
+            eventTitle: selected.title,
+            attendeeNames: selected.attendeeNames
+        )
+    }
+
+    private func hasAccess() async -> Bool {
+        if accessResolved { return accessGranted }
+        let status = EKEventStore.authorizationStatus(for: .event)
+        switch status {
+        case .fullAccess:
+            accessGranted = true
+        case .notDetermined:
+            accessGranted = (try? await store.requestFullAccessToEvents()) ?? false
+        default:
+            accessGranted = false
+        }
+        accessResolved = true
+        return accessGranted
+    }
+}

@@ -1,0 +1,158 @@
+import Foundation
+
+/// One stage of the automatic post-meeting chain. Each stage reuses an
+/// existing explicit action; the chain only orders them.
+enum MeetingProcessingStage: String, Codable, Equatable, Sendable, CaseIterable {
+    case transcribingMicrophone
+    case transcribingSystemAudio
+    case diarizingSystemAudio
+}
+
+/// A non-blocking outcome collected while the chain runs. These are the same
+/// conditions that manual actions report as alerts; the chain keeps them with
+/// the meeting instead of interrupting the user.
+struct MeetingProcessingWarning: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case channelSkippedSilent
+        case reviewIntervalsPresent
+        case stageFailed
+        case diarizationUnavailable
+        case other
+    }
+
+    let kind: Kind
+    let stage: MeetingProcessingStage?
+    let message: String
+
+    init(kind: Kind, stage: MeetingProcessingStage?, message: String) {
+        self.kind = kind
+        self.stage = stage
+        self.message = message
+    }
+}
+
+/// Durable state of the automatic chain. `nil` on a meeting means it was
+/// processed manually or predates Step A; nothing is invented for it.
+enum MeetingProcessingState: Codable, Equatable, Sendable {
+    case queued
+    case running(stage: MeetingProcessingStage)
+    case readyForReview(warnings: [MeetingProcessingWarning])
+    case interrupted(stage: MeetingProcessingStage?)
+    case cancelled(stage: MeetingProcessingStage?)
+
+    var isActive: Bool {
+        switch self {
+        case .queued, .running: true
+        default: false
+        }
+    }
+
+    var canResume: Bool {
+        switch self {
+        case .interrupted, .cancelled: true
+        default: false
+        }
+    }
+}
+
+/// Builds the bounded vocabulary prompt from explicit local context only.
+/// Order is deterministic: title, planned attendee names, then other terms.
+enum ContextualVocabularyBuilder {
+    struct Result: Equatable, Sendable {
+        let terms: [String]
+        let candidateCount: Int
+        var isTruncated: Bool { candidateCount > terms.count }
+    }
+
+    static func build(
+        title: String,
+        attendeeNames: [String],
+        contextTerms: [String]
+    ) -> Result {
+        let candidates = [title] + attendeeNames + contextTerms
+        let all = sanitizedWithoutLimit(candidates)
+        return Result(
+            terms: Array(all.prefix(ContextualVocabulary.maximumTerms)),
+            candidateCount: all.count
+        )
+    }
+
+    /// Splits a free-text field such as "Acme, Laura Pérez; Fira" into terms.
+    static func parseTerms(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func sanitizedWithoutLimit(_ candidates: [String]) -> [String] {
+        // Reuse the provider-facing sanitizer in bounded batches so the rules
+        // (control characters, length, diacritic-insensitive dedup) stay single-sourced.
+        var accepted: [String] = []
+        var seen = Set<String>()
+        for candidate in candidates {
+            guard let term = ContextualVocabulary.sanitize([candidate]).first else { continue }
+            let key = term.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            if seen.insert(key).inserted { accepted.append(term) }
+        }
+        return accepted
+    }
+}
+
+/// A display-only suggestion that a temporary system-audio speaker may be one
+/// of the meeting's planned attendees. It is never persisted; only an explicit
+/// user confirmation through the existing assignment path creates evidence.
+struct SpeakerNameProposal: Equatable, Sendable {
+    let sourceRecordingID: UUID
+    let canonicalTemporarySpeakerID: String
+    let candidatePersonIDs: [UUID]
+    /// True when exactly one unassigned attendee and one unnamed speaker remain.
+    let isSingleMatch: Bool
+}
+
+enum SpeakerNameProposer {
+    static func proposals(
+        for meeting: Meeting,
+        persons: [Person]
+    ) -> [SpeakerNameProposal] {
+        guard !meeting.plannedAttendeePersonIDs.isEmpty,
+              let system = meeting.audioRecordings.first(where: { $0.channel == .systemAudio }) else {
+            return []
+        }
+        let resolver = SpeakerClusterResolver()
+        let canonicalSpeakers = Array(Set(meeting.diarizationTurns.compactMap { turn -> String? in
+            guard turn.sourceRecordingID == system.id else { return nil }
+            return resolver.canonicalTemporarySpeakerID(
+                for: turn.temporarySpeakerID,
+                meetingID: meeting.id,
+                sourceRecordingID: system.id,
+                corrections: meeting.speakerClusterCorrections
+            )
+        })).sorted()
+        let namedSpeakers = Set(meeting.speakerLabels.filter { $0.sourceRecordingID == system.id }
+            .map(\.canonicalTemporarySpeakerID))
+            .union(meeting.speakerPersonAssignments.filter { $0.sourceRecordingID == system.id }
+                .map(\.canonicalTemporarySpeakerID))
+        let assignedPersonIDs = Set(meeting.speakerPersonAssignments.compactMap { assignment in
+            meeting.participants.first(where: { $0.id == assignment.meetingParticipantID })?.personID
+        })
+        let knownPersonIDs = Set(persons.map(\.id))
+        let candidates = meeting.plannedAttendeePersonIDs.filter {
+            knownPersonIDs.contains($0) && !assignedPersonIDs.contains($0)
+        }
+        let unnamed = canonicalSpeakers.filter { !namedSpeakers.contains($0) }
+        guard !candidates.isEmpty, !unnamed.isEmpty else { return [] }
+        let names = Dictionary(uniqueKeysWithValues: persons.map { ($0.id, $0.displayName) })
+        let ordered = candidates.sorted {
+            (names[$0] ?? "").localizedStandardCompare(names[$1] ?? "") == .orderedAscending
+        }
+        let single = candidates.count == 1 && unnamed.count == 1
+        return unnamed.map {
+            SpeakerNameProposal(
+                sourceRecordingID: system.id,
+                canonicalTemporarySpeakerID: $0,
+                candidatePersonIDs: ordered,
+                isSingleMatch: single
+            )
+        }
+    }
+}

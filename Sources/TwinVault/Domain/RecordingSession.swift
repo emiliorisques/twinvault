@@ -3,12 +3,21 @@ import Foundation
 struct RecordingSession: Equatable, Sendable {
     private(set) var meeting: Meeting
 
-    init(title: String, captureSystemAudio: Bool = false, now: Date = .now) {
+    init(
+        title: String,
+        captureSystemAudio: Bool = false,
+        plannedAttendeePersonIDs: [UUID] = [],
+        contextTerms: [String] = [],
+        now: Date = .now
+    ) {
         let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var seenAttendees = Set<UUID>()
         meeting = Meeting(
             title: normalized.isEmpty ? "Untitled Meeting" : normalized,
             startDate: now,
             requestedSystemAudioCapture: captureSystemAudio,
+            plannedAttendeePersonIDs: plannedAttendeePersonIDs.filter { seenAttendees.insert($0).inserted },
+            contextTerms: contextTerms,
             createdAt: now,
             updatedAt: now
         )
@@ -21,6 +30,11 @@ struct RecordingSession: Equatable, Sendable {
         } else if !text.isEmpty {
             meeting.notes.append(MeetingNote(meetingID: meeting.id, text: text, createdAt: now, updatedAt: now))
         }
+        meeting.updatedAt = now
+    }
+
+    mutating func queueAutomaticProcessing(now: Date = .now) {
+        meeting.processingState = .queued
         meeting.updatedAt = now
     }
 

@@ -28,6 +28,12 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     var requestedSystemAudioCapture: Bool
     var audioCaptureIssues: [AudioCaptureIssue]
     var evidenceRepairRecords: [EvidenceRepairRecord]
+    /// Planned attendance chosen before recording. Not a confirmed participant
+    /// and never a speaker identity; used for vocabulary and name proposals.
+    var plannedAttendeePersonIDs: [UUID]
+    /// Explicit local vocabulary terms (calendar attendee names, companies, manual terms).
+    var contextTerms: [String]
+    var processingState: MeetingProcessingState?
     var status: Status
     let createdAt: Date
     var updatedAt: Date
@@ -57,6 +63,9 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         requestedSystemAudioCapture: Bool = false,
         audioCaptureIssues: [AudioCaptureIssue] = [],
         evidenceRepairRecords: [EvidenceRepairRecord] = [],
+        plannedAttendeePersonIDs: [UUID] = [],
+        contextTerms: [String] = [],
+        processingState: MeetingProcessingState? = nil,
         status: Status = .recording, createdAt: Date = .now,
         updatedAt: Date = .now, importedSource: ImportedMeetingSource? = nil
     ) {
@@ -84,6 +93,9 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.requestedSystemAudioCapture = requestedSystemAudioCapture
         self.audioCaptureIssues = audioCaptureIssues
         self.evidenceRepairRecords = evidenceRepairRecords
+        self.plannedAttendeePersonIDs = plannedAttendeePersonIDs
+        self.contextTerms = contextTerms
+        self.processingState = processingState
         self.status = status
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -112,6 +124,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case transcriptionLocaleIdentifiers
         case requestedSystemAudioCapture, audioCaptureIssues
         case evidenceRepairRecords
+        case plannedAttendeePersonIDs, contextTerms, processingState
         case status, createdAt, updatedAt
     }
 
@@ -189,6 +202,15 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
             [EvidenceRepairRecord].self,
             forKey: .evidenceRepairRecords
         ) ?? []
+        plannedAttendeePersonIDs = try container.decodeIfPresent(
+            [UUID].self,
+            forKey: .plannedAttendeePersonIDs
+        ) ?? []
+        contextTerms = try container.decodeIfPresent([String].self, forKey: .contextTerms) ?? []
+        processingState = try container.decodeIfPresent(
+            MeetingProcessingState.self,
+            forKey: .processingState
+        )
         status = try container.decode(Status.self, forKey: .status)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
@@ -221,6 +243,9 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(requestedSystemAudioCapture, forKey: .requestedSystemAudioCapture)
         try container.encode(audioCaptureIssues, forKey: .audioCaptureIssues)
         try container.encode(evidenceRepairRecords, forKey: .evidenceRepairRecords)
+        try container.encode(plannedAttendeePersonIDs, forKey: .plannedAttendeePersonIDs)
+        try container.encode(contextTerms, forKey: .contextTerms)
+        try container.encodeIfPresent(processingState, forKey: .processingState)
         try container.encode(status, forKey: .status)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)

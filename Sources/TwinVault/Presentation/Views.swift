@@ -130,7 +130,7 @@ struct MeetingsListView: View {
         )) { Button("OK") { model.errorMessage = nil } } message: {
             Text(model.errorMessage ?? "Unknown error")
         }
-        .task { await model.load() }
+        .task { await model.recoverInterruptedProcessing() }
     }
 }
 
@@ -212,27 +212,213 @@ struct NewMeetingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
-    @State private var captureSystemAudio = false
+    // Step A: video calls are the common case, so the other participants'
+    // audio is captured by default. Turn off for in-person meetings.
+    @State private var captureSystemAudio = true
+    @State private var selectedAttendeeIDs: Set<UUID> = []
+    @State private var calendarNames: [String] = []
+    @State private var manualTerms = ""
+    @State private var calendarChecked = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("New Meeting").font(.title2.bold())
             TextField("Meeting title", text: $title).textFieldStyle(.roundedBorder)
-            Toggle("Capture system audio", isOn: $captureSystemAudio)
+            Toggle("Video call (also record the other participants' audio)", isOn: $captureSystemAudio)
             if captureSystemAudio {
-                Text("macOS may request Screen & System Audio Recording permission. TwinVault does not capture or store video frames.")
+                Text("macOS may request Screen & System Audio Recording permission. TwinVault does not capture or store video frames. Turn this off for in-person meetings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if !model.persons.isEmpty {
+                Text("Attendees").font(.headline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(model.persons) { person in
+                            Toggle(person.displayName, isOn: Binding(
+                                get: { selectedAttendeeIDs.contains(person.id) },
+                                set: { isOn in
+                                    if isOn { selectedAttendeeIDs.insert(person.id) }
+                                    else { selectedAttendeeIDs.remove(person.id) }
+                                }
+                            ))
+                        }
+                    }
+                }
+                .frame(maxHeight: 120)
+            }
+            if !calendarNames.isEmpty {
+                Text("From your calendar: \(calendarNames.joined(separator: ", "))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            TextField("Terms (companies, names, products — comma separated)", text: $manualTerms)
+                .textFieldStyle(.roundedBorder)
+            Text("Used only as local vocabulary hints for transcription (up to 12 terms). Nothing leaves this Mac.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Start Recording") {
+                    let attendees = model.persons.map(\.id).filter { selectedAttendeeIDs.contains($0) }
+                    let terms = calendarNames + ContextualVocabularyBuilder.parseTerms(manualTerms)
+                    let capture = captureSystemAudio
+                    let meetingTitle = title
                     dismiss()
-                    Task { await model.startMeeting(title: title, captureSystemAudio: captureSystemAudio) }
+                    Task {
+                        await model.startMeeting(
+                            title: meetingTitle,
+                            captureSystemAudio: capture,
+                            plannedAttendeePersonIDs: attendees,
+                            contextTerms: terms
+                        )
+                    }
                 }.buttonStyle(.borderedProminent)
             }
-        }.padding(24).frame(width: 420)
+        }
+        .padding(24)
+        .frame(width: 460)
+        .task {
+            guard !calendarChecked else { return }
+            calendarChecked = true
+            guard let context = await model.calendarContext() else { return }
+            if title.trimmingCharacters(in: .whitespaces).isEmpty, let eventTitle = context.eventTitle {
+                title = eventTitle
+            }
+            let match = CalendarEventSelector.match(
+                attendeeNames: context.attendeeNames,
+                persons: model.persons
+            )
+            selectedAttendeeIDs.formUnion(match.personIDs)
+            calendarNames = match.unmatchedNames
+        }
+    }
+}
+
+enum MeetingProcessingText {
+    static func sidebarLabel(_ state: MeetingProcessingState?) -> String? {
+        switch state {
+        case .none: nil
+        case .queued, .running: "Processing…"
+        case let .readyForReview(warnings):
+            warnings.isEmpty ? "Ready for review" : "Ready for review · \(warnings.count) warning\(warnings.count == 1 ? "" : "s")"
+        case .interrupted: "Processing interrupted"
+        case .cancelled: "Processing cancelled"
+        }
+    }
+
+    static func stageLabel(_ stage: MeetingProcessingStage) -> String {
+        switch stage {
+        case .transcribingMicrophone: "Transcribing microphone"
+        case .transcribingSystemAudio: "Transcribing other participants"
+        case .diarizingSystemAudio: "Separating speakers"
+        }
+    }
+}
+
+/// Step A status of the automatic chain, with resume/cancel and warnings.
+struct MeetingProcessingBanner: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+
+    var body: some View {
+        switch meeting.processingState {
+        case .none:
+            EmptyView()
+        case .queued:
+            row(icon: "hourglass", text: "Queued for automatic processing", tint: .secondary, cancellable: true)
+        case let .running(stage):
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("\(MeetingProcessingText.stageLabel(stage))…").foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel", role: .cancel) { model.cancelAutomaticProcessing() }
+            }
+        case let .readyForReview(warnings):
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Ready for review", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .fontWeight(.semibold)
+                ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
+                    Label(warning.message, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+        case let .interrupted(stage), let .cancelled(stage):
+            HStack {
+                Label(
+                    stage.map { "Processing stopped while \(MeetingProcessingText.stageLabel($0).lowercased())" }
+                        ?? "Processing stopped",
+                    systemImage: "pause.circle"
+                )
+                .foregroundStyle(.orange)
+                Spacer()
+                Button("Resume") { model.startAutomaticProcessing(meetingID: meeting.id) }
+                    .disabled(
+                        !AppModel.isEligibleForAutomaticProcessing(meeting)
+                            || model.processingMeetingID != nil
+                            || model.transcriptionActivity != nil
+                            || model.diarizationActivity != nil
+                    )
+            }
+        }
+    }
+
+    private func row(icon: String, text: String, tint: Color, cancellable: Bool) -> some View {
+        HStack {
+            Label(text, systemImage: icon).foregroundStyle(tint)
+            Spacer()
+        }
+    }
+}
+
+/// Display-only name suggestions from planned attendees. Nothing is stored
+/// until the user presses Confirm, which uses the existing person link.
+struct SpeakerNameProposalsView: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+    @State private var dismissed: Set<String> = []
+
+    var body: some View {
+        let proposals = model.speakerNameProposals(meetingID: meeting.id)
+            .filter { !dismissed.contains($0.canonicalTemporarySpeakerID) }
+        if !proposals.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Suggested names").font(.headline)
+                Text("Suggestions come only from the attendees you selected. They are not voice recognition and nothing is saved until you confirm.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(proposals, id: \.canonicalTemporarySpeakerID) { proposal in
+                    HStack {
+                        Text(speakerLabel(proposal.canonicalTemporarySpeakerID)).fontWeight(.medium)
+                        Spacer()
+                        ForEach(proposal.candidatePersonIDs, id: \.self) { personID in
+                            if let person = model.persons.first(where: { $0.id == personID }) {
+                                Button(proposal.isSingleMatch ? "Is it \(person.displayName)? Confirm" : person.displayName) {
+                                    Task {
+                                        await model.linkSpeakerToPerson(
+                                            meetingID: meeting.id,
+                                            sourceRecordingID: proposal.sourceRecordingID,
+                                            temporarySpeakerID: proposal.canonicalTemporarySpeakerID,
+                                            personID: personID
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Button("Not now") { dismissed.insert(proposal.canonicalTemporarySpeakerID) }
+                    }
+                }
+            }
+            .padding(12)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func speakerLabel(_ identifier: String) -> String {
+        identifier.replacingOccurrences(of: "speaker-", with: "Speaker ")
     }
 }
 
@@ -259,6 +445,19 @@ struct RecordingView: View {
                     }
                     .padding(12)
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                }
+                switch model.modelPreparation {
+                case .none:
+                    Label("Preparing local models…", systemImage: "cpu").font(.caption).foregroundStyle(.secondary)
+                case .ready:
+                    Label("Local models ready — processing starts as soon as you stop", systemImage: "checkmark.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .notDownloaded:
+                    Label("Local models will be downloaded after you stop (never during the call)", systemImage: "arrow.down.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                case let .failed(message):
+                    Label("Models could not be preloaded; they will load after you stop. \(message)", systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.orange)
                 }
                 TextEditor(text: $noteText)
                     .font(.body).frame(minHeight: 180).border(.quaternary)
@@ -544,6 +743,8 @@ struct MeetingDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text(meeting.title).font(.largeTitle.bold())
+                MeetingProcessingBanner(meeting: meeting)
+                SpeakerNameProposalsView(meeting: meeting)
                 LabeledContent("Started", value: meeting.startDate.formatted(date: .long, time: .shortened))
                 LabeledContent("Duration", value: duration(meeting.duration))
                 LabeledContent(

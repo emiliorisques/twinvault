@@ -66,7 +66,7 @@ struct TwinVaultApplication: App {
                     localeIdentifiers: ["es-ES", "en-US"]
                 )
             ]
-            _model = State(initialValue: AppModel(
+            let appModel = AppModel(
                 repository: repository,
                 audio: audio,
                 systemAudio: systemAudio,
@@ -75,7 +75,14 @@ struct TwinVaultApplication: App {
                 transcriptionProfiles: transcriptionProfiles,
                 audioDirectory: paths.audioDirectory,
                 diarizationProvider: diarization
-            ))
+            )
+            appModel.automaticProcessingEnabled = true
+            appModel.calendarContextProvider = EventKitCalendarContextProvider()
+            appModel.liveLanguageAnalysis = LocalLiveLanguageAnalysisService(
+                engine: whisperEngine,
+                systemAudio: systemAudio
+            )
+            _model = State(initialValue: appModel)
         } catch {
             fatalError("Unable to initialize local vault: \(error)")
         }

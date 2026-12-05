@@ -141,6 +141,9 @@ struct MeetingRow: View {
                 Text(Self.shortDate(meeting))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let label = MeetingProcessingText.sidebarLabel(meeting.processingState) {
+                    Text(label).font(.caption2).foregroundStyle(.tint)
+                }
             }
         }
         .padding(.vertical, 3)

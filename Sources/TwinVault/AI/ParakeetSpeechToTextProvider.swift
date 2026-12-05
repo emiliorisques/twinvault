@@ -106,9 +106,21 @@ enum ParakeetSegmenter {
 
 /// Owns FluidAudio and its Core ML objects behind an actor. Model download is
 /// triggered only when the user explicitly selects the Parakeet profile.
-actor LocalParakeetEngine: ParakeetTranscribingEngine {
+actor LocalParakeetEngine: ParakeetTranscribingEngine, ModelPreparing {
     private let modelDirectory: URL
     private var manager: AsrManager?
+    private var isLoading = false
+
+    func prepareLocalModels() async -> ModelPreparationResult {
+        if manager != nil { return .ready }
+        guard AsrModels.modelsExist(at: modelDirectory, version: .v3) else { return .notDownloaded }
+        do {
+            _ = try await loadManager(progressHandler: nil)
+            return .ready
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
 
     init(modelsDirectory: URL) {
         modelDirectory = modelsDirectory
@@ -145,7 +157,12 @@ actor LocalParakeetEngine: ParakeetTranscribingEngine {
     private func loadManager(
         progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
     ) async throws -> AsrManager {
+        while isLoading {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         if let manager { return manager }
+        isLoading = true
+        defer { isLoading = false }
         let models = try await AsrModels.downloadAndLoad(
             to: modelDirectory,
             version: .v3,
@@ -176,7 +193,11 @@ actor LocalParakeetEngine: ParakeetTranscribingEngine {
 
 /// Experimental high-speed local provider restricted to the two languages
 /// validated for this product profile. It never claims a per-segment language.
-actor ParakeetSpeechToTextProvider: SpeechToTextProvider {
+actor ParakeetSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
+    func prepareLocalModels() async -> ModelPreparationResult {
+        await (engine as? any ModelPreparing)?.prepareLocalModels() ?? .ready
+    }
+
     nonisolated let identifier = "parakeet.tdt-0.6b-v3.es-en"
     nonisolated let displayName = "Parakeet v3 (experimental ES · EN)"
 
