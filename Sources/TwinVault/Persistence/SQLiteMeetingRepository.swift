@@ -58,6 +58,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
                 meeting.participants = try participants(meetingID: id)
                 meeting.speakerPersonAssignments = try speakerAssignments(meetingID: id)
                 meeting.transcriptReviewAttestations = try reviewAttestations(meetingID: id)
+                meeting.importedSource = try importedSource(meetingID: id)
                 result.append(meeting)
             case SQLITE_DONE:
                 return result
@@ -283,6 +284,21 @@ actor SQLiteMeetingRepository: MeetingRepository {
                 UNIQUE(meeting_id, source_recording_id, canonical_temporary_speaker_id)
             )
             """)
+        // Additive table: older builds ignore it, and deleting a meeting from
+        // any build removes its imported text through the cascade.
+        try execute("""
+            CREATE TABLE IF NOT EXISTS imported_meeting_sources (
+                meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                source_created_at REAL NOT NULL,
+                imported_at REAL NOT NULL,
+                summary_markdown TEXT NOT NULL,
+                own_notes TEXT NOT NULL,
+                transcript_text TEXT NOT NULL,
+                UNIQUE(provider, external_id)
+            )
+            """)
         try execute("CREATE INDEX IF NOT EXISTS meetings_start_date ON meetings(start_date DESC)")
         try execute("CREATE INDEX IF NOT EXISTS participants_person_id ON meeting_participants(person_id)")
     }
@@ -334,6 +350,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
         payloadMeeting.participants = []
         payloadMeeting.speakerPersonAssignments = []
         payloadMeeting.transcriptReviewAttestations = []
+        payloadMeeting.importedSource = nil
         let payload = try encoder.encode(payloadMeeting)
         let statement = try prepare("""
             INSERT INTO meetings(id, start_date, payload_schema_version, payload) VALUES(?, ?, ?, ?)
@@ -354,6 +371,61 @@ actor SQLiteMeetingRepository: MeetingRepository {
         for attestation in meeting.transcriptReviewAttestations {
             try preserveReviewAttestation(attestation, in: meeting)
         }
+        // Absent means "not loaded by this caller", not "remove": the imported
+        // text is only removed together with its meeting (ON DELETE CASCADE).
+        if let source = meeting.importedSource {
+            guard source.meetingID == meeting.id else {
+                throw SQLiteMeetingRepositoryError.corruptData("Imported source belongs to another meeting")
+            }
+            try saveImportedSource(source)
+        }
+    }
+
+    private func saveImportedSource(_ source: ImportedMeetingSource) throws {
+        let statement = try prepare("""
+            INSERT INTO imported_meeting_sources(
+                meeting_id, provider, external_id, source_created_at, imported_at,
+                summary_markdown, own_notes, transcript_text
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(meeting_id) DO UPDATE SET
+                summary_markdown = excluded.summary_markdown,
+                own_notes = excluded.own_notes,
+                transcript_text = excluded.transcript_text
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(source.meetingID.uuidString, to: 1, in: statement)
+        bind(source.provider.rawValue, to: 2, in: statement)
+        bind(source.externalID, to: 3, in: statement)
+        sqlite3_bind_double(statement, 4, source.sourceCreatedAt.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 5, source.importedAt.timeIntervalSince1970)
+        bind(source.summaryMarkdown, to: 6, in: statement)
+        bind(source.ownNotes, to: 7, in: statement)
+        bind(source.transcriptText, to: 8, in: statement)
+        try stepDone(statement)
+    }
+
+    private func importedSource(meetingID: UUID) throws -> ImportedMeetingSource? {
+        let statement = try prepare("""
+            SELECT provider, external_id, source_created_at, imported_at,
+                   summary_markdown, own_notes, transcript_text
+            FROM imported_meeting_sources WHERE meeting_id = ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(meetingID.uuidString, to: 1, in: statement)
+        guard try stepHasRow(statement) else { return nil }
+        guard let provider = ImportedMeetingSource.Provider(rawValue: stringColumn(statement, index: 0)) else {
+            throw SQLiteMeetingRepositoryError.corruptData("Unknown import provider")
+        }
+        return ImportedMeetingSource(
+            meetingID: meetingID,
+            provider: provider,
+            externalID: stringColumn(statement, index: 1),
+            sourceCreatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2)),
+            importedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3)),
+            summaryMarkdown: stringColumn(statement, index: 4),
+            ownNotes: stringColumn(statement, index: 5),
+            transcriptText: stringColumn(statement, index: 6)
+        )
     }
 
     private func meetingValue(id: UUID) throws -> Meeting? {
@@ -365,6 +437,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
         meeting.participants = try participants(meetingID: id)
         meeting.speakerPersonAssignments = try speakerAssignments(meetingID: id)
         meeting.transcriptReviewAttestations = try reviewAttestations(meetingID: id)
+        meeting.importedSource = try importedSource(meetingID: id)
         return meeting
     }
 

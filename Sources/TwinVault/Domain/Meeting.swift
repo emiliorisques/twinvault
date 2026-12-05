@@ -31,6 +31,9 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     var status: Status
     let createdAt: Date
     var updatedAt: Date
+    /// Present only for meetings imported from another tool. Persisted in its
+    /// own table, never in the meeting payload (see `ImportedMeetingSource`).
+    var importedSource: ImportedMeetingSource?
 
     init(
         id: UUID = UUID(), workspaceID: UUID = Workspace.localID,
@@ -55,7 +58,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         audioCaptureIssues: [AudioCaptureIssue] = [],
         evidenceRepairRecords: [EvidenceRepairRecord] = [],
         status: Status = .recording, createdAt: Date = .now,
-        updatedAt: Date = .now
+        updatedAt: Date = .now, importedSource: ImportedMeetingSource? = nil
     ) {
         self.id = id
         self.workspaceID = workspaceID
@@ -84,6 +87,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.status = status
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.importedSource = importedSource
     }
 
     var duration: TimeInterval { max(0, (endDate ?? .now).timeIntervalSince(startDate)) }
@@ -188,6 +192,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         status = try container.decode(Status.self, forKey: .status)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        importedSource = nil
     }
 
     func encode(to encoder: any Encoder) throws {

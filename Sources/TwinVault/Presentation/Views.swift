@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum AppNavigationRoute: Hashable {
     case meeting(UUID)
@@ -10,6 +11,7 @@ struct MeetingsListView: View {
     @Environment(AppModel.self) private var model
     @State private var showingNewMeeting = false
     @State private var showingNewPerson = false
+    @State private var showingGranolaImporter = false
 
     var body: some View {
         NavigationSplitView {
@@ -19,8 +21,13 @@ struct MeetingsListView: View {
                         NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(meeting.title).font(.headline)
-                                Text(meeting.startDate, format: .dateTime.day().month().year().hour().minute())
-                                    .font(.caption).foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(meeting.startDate, format: .dateTime.day().month().year().hour().minute())
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if let source = meeting.importedSource {
+                                        ImportedSourceBadge(provider: source.provider)
+                                    }
+                                }
                             }
                         }
                     }
@@ -35,6 +42,10 @@ struct MeetingsListView: View {
             }
             .navigationTitle("TwinVault")
             .toolbar {
+                Button("Import from Granola", systemImage: "square.and.arrow.down") {
+                    showingGranolaImporter = true
+                }
+                .help("Import a Granola CSV export. Nothing leaves this Mac.")
                 Button("New Person", systemImage: "person.badge.plus") {
                     showingNewPerson = true
                 }
@@ -47,7 +58,11 @@ struct MeetingsListView: View {
                 switch route {
                 case let .meeting(id):
                     if let meeting = model.meetings.first(where: { $0.id == id }) {
-                        MeetingDetailView(meeting: meeting)
+                        if let source = meeting.importedSource {
+                            ImportedMeetingDetailView(meeting: meeting, source: source)
+                        } else {
+                            MeetingDetailView(meeting: meeting)
+                        }
                     }
                 case let .person(id):
                     if let person = model.persons.first(where: { $0.id == id }) {
@@ -60,6 +75,21 @@ struct MeetingsListView: View {
         }
         .sheet(isPresented: $showingNewMeeting) { NewMeetingView() }
         .sheet(isPresented: $showingNewPerson) { NewPersonView() }
+        .fileImporter(
+            isPresented: $showingGranolaImporter,
+            allowedContentTypes: [.commaSeparatedText]
+        ) { result in
+            switch result {
+            case let .success(url): Task { await model.importGranolaExport(from: url) }
+            case let .failure(error): model.errorMessage = error.localizedDescription
+            }
+        }
+        .alert("Granola import", isPresented: Binding(
+            get: { model.granolaImportMessage != nil },
+            set: { if !$0 { model.granolaImportMessage = nil } }
+        )) { Button("OK") { model.granolaImportMessage = nil } } message: {
+            Text(model.granolaImportMessage ?? "")
+        }
         .sheet(isPresented: Binding(
             get: { model.activeSession != nil },
             set: { _ in }
@@ -1386,5 +1416,75 @@ private func diarizationStatus(_ progress: DiarizationProgress) -> String {
         return "Loading local speaker model…"
     case .analyzingSpeakers:
         return "Detecting temporary speakers locally…"
+    }
+}
+
+struct ImportedSourceBadge: View {
+    let provider: ImportedMeetingSource.Provider
+
+    var body: some View {
+        Text(provider.displayName)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(.purple.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+            .foregroundStyle(.purple)
+    }
+}
+
+/// Read-only view of a meeting imported from another tool. It has no audio,
+/// timing or speakers, so none of the evidence tools apply to it.
+struct ImportedMeetingDetailView: View {
+    let meeting: Meeting
+    let source: ImportedMeetingSource
+    @State private var showingTranscript = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text(meeting.title).font(.largeTitle.bold())
+                HStack(spacing: 8) {
+                    ImportedSourceBadge(provider: source.provider)
+                    Text(meeting.startDate.formatted(date: .long, time: .shortened))
+                        .foregroundStyle(.secondary)
+                }
+                Label(
+                    "Imported from \(source.provider.displayName) on \(source.importedAt.formatted(date: .abbreviated, time: .omitted)). No audio, timings or speakers: the text is kept as \(source.provider.displayName) delivered it.",
+                    systemImage: "info.circle"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if !source.summaryMarkdown.isEmpty {
+                    Text("Summary").font(.title2.bold())
+                    Text(markdown(source.summaryMarkdown))
+                        .textSelection(.enabled)
+                }
+                if !source.ownNotes.isEmpty {
+                    Text("Your notes").font(.title2.bold())
+                    Text(source.ownNotes).textSelection(.enabled)
+                }
+                if !source.transcriptText.isEmpty {
+                    DisclosureGroup(isExpanded: $showingTranscript) {
+                        Text(source.transcriptText)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 8)
+                    } label: {
+                        Text("Transcript").font(.title2.bold())
+                    }
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .navigationTitle(meeting.title)
+    }
+
+    private func markdown(_ value: String) -> AttributedString {
+        (try? AttributedString(
+            markdown: value,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(value)
     }
 }

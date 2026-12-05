@@ -173,3 +173,7 @@ Types crossing boundaries conform to `Sendable`. The repository is an actor. Pre
 5. Normalize legacy transcript histories and backfill audio integrity metadata lazily before first publication.
 
 Speaker diarization and speaker identification remain distinct boundaries. The local diarizer produces only temporary turns; speaker identification remains unimplemented.
+
+## Imported meetings (Granola)
+
+`GranolaMeetingImporter` reads Granola's CSV export ("Generate CSV" in Settings → Profile) and creates one completed meeting per note, with a stable id derived from Granola's `document_id`, so re-importing never duplicates. The imported summary, own notes and transcript live in the additive table `imported_meeting_sources` (`ImportedMeetingSource`), not in the meeting payload: builds that predate it can open and re-save the meeting without losing the text, and deleting the meeting cascades. Imported text is never turned into `TranscriptSegment`s, because it has no local audio, timings or speakers and must not pose as TwinVault evidence. Import runs from the toolbar ("Import from Granola") or headless with `TwinVault --import-granola <export.csv> [--dry-run]`, which prints counts only.

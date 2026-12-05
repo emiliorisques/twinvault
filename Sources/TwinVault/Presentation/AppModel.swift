@@ -46,6 +46,7 @@ final class AppModel {
     private var diarizationTask: Task<Void, Never>?
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
+    var granolaImportMessage: String?
     private(set) var persons: [Person] = []
     private(set) var workspaces: [Workspace] = []
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
@@ -195,6 +196,27 @@ final class AppModel {
             )
         }
         catch { errorMessage = error.localizedDescription }
+    }
+
+    /// Imports a Granola CSV export. Everything stays on this Mac; the report
+    /// shown afterwards contains counts only.
+    func importGranolaExport(from url: URL) async {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            let report = try await GranolaMeetingImporter().importExport(data, into: repository)
+            await load()
+            var parts = ["Imported \(report.imported) meetings from Granola"]
+            if report.alreadyPresent > 0 { parts.append("\(report.alreadyPresent) were already here") }
+            if !report.rejected.isEmpty {
+                let rows = report.rejected.map { "row \($0.row): \($0.reason)" }.joined(separator: "; ")
+                parts.append("\(report.rejected.count) skipped (\(rows))")
+            }
+            granolaImportMessage = parts.joined(separator: ". ") + "."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func createPerson(displayName: String) async {

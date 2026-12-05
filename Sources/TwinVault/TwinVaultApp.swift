@@ -5,6 +5,7 @@ struct TwinVaultApplication: App {
     @State private var model: AppModel
 
     init() {
+        GranolaCommandLineImport.runIfRequested()
         do {
             let paths = try VaultPaths.applicationDefault()
             let repository = try SQLiteMeetingRepository(paths: paths)
@@ -83,5 +84,43 @@ struct TwinVaultApplication: App {
     var body: some Scene {
         WindowGroup { MeetingsListView().environment(model) }
             .defaultSize(width: 980, height: 680)
+    }
+}
+
+/// `TwinVault --import-granola <export.csv> [--dry-run]` imports a Granola CSV
+/// export into the local vault and exits without opening a window. Output is
+/// counts only, never titles or content.
+enum GranolaCommandLineImport {
+    static func runIfRequested(arguments: [String] = CommandLine.arguments) {
+        guard let flag = arguments.firstIndex(of: "--import-granola") else { return }
+        guard flag + 1 < arguments.count else {
+            FileHandle.standardError.write(Data("usage: TwinVault --import-granola <export.csv> [--dry-run]\n".utf8))
+            exit(2)
+        }
+        let url = URL(fileURLWithPath: arguments[flag + 1])
+        let dryRun = arguments.contains("--dry-run")
+        let semaphore = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var status: Int32 = 0
+        Task.detached {
+            do {
+                let data = try Data(contentsOf: url)
+                if dryRun {
+                    let parsed = try GranolaExportParser.parse(data)
+                    print("dry run: \(parsed.records.count) meetings readable, \(parsed.rejected.count) rows skipped")
+                    for item in parsed.rejected { print("  row \(item.row): \(item.reason)") }
+                } else {
+                    let repository = try SQLiteMeetingRepository(paths: try VaultPaths.applicationDefault())
+                    let report = try await GranolaMeetingImporter().importExport(data, into: repository)
+                    print("imported \(report.imported), already present \(report.alreadyPresent), skipped \(report.rejected.count)")
+                    for item in report.rejected { print("  row \(item.row): \(item.reason)") }
+                }
+            } catch {
+                FileHandle.standardError.write(Data("Granola import failed: \(error.localizedDescription)\n".utf8))
+                status = 1
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        exit(status)
     }
 }
