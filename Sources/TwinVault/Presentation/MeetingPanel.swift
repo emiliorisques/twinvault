@@ -1,0 +1,336 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+/// What the floating panel needs to remember while a meeting runs.
+@MainActor
+@Observable
+final class MeetingPanelState {
+    var isStrip = false
+    var shareReminderDismissed = false
+    var showingHelp = false
+    var editingNoteIndex: Int?
+}
+
+/// Small window that stays above Teams, Meet or Zoom (also in full screen),
+/// with recording status and the meeting script. macOS only; it is not part
+/// of any data contract.
+///
+/// Screen sharing: there is no reliable way to hide a window from captures,
+/// so nothing here promises it. The strip mode (button or ⌥⌘T) shrinks the
+/// panel to a neutral «● 12:34» with no script or notes.
+@MainActor
+final class MeetingPanelController {
+    static let shared = MeetingPanelController()
+
+    static let fullSize = NSSize(width: 340, height: 520)
+    static let stripSize = NSSize(width: 118, height: 34)
+
+    private var panel: NSPanel?
+    private var expandedFrame: NSRect?
+    private let state = MeetingPanelState()
+    private var hotKey: GlobalHotKey?
+
+    func show(model: AppModel) {
+        state.isStrip = false
+        state.shareReminderDismissed = false
+        state.editingNoteIndex = nil
+        if panel == nil {
+            let panel = FloatingPanel(
+                contentRect: NSRect(origin: .zero, size: Self.fullSize),
+                styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel, .fullSizeContentView],
+                backing: .buffered, defer: false
+            )
+            panel.title = "Reunión"
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.level = .floating
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            panel.hidesOnDeactivate = false
+            panel.isMovableByWindowBackground = true
+            panel.isReleasedWhenClosed = false
+            panel.minSize = Self.stripSize
+            panel.contentView = NSHostingView(rootView: MeetingPanelView(
+                state: state,
+                toggleStrip: { [weak self] in self?.toggleStrip() }
+            ).environment(model))
+            if let screen = NSScreen.main {
+                let visible = screen.visibleFrame
+                panel.setFrameOrigin(NSPoint(x: visible.maxX - Self.fullSize.width - 24, y: visible.maxY - Self.fullSize.height - 24))
+            }
+            self.panel = panel
+        }
+        panel?.orderFrontRegardless()
+        hotKey = nil
+        hotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(optionKey | cmdKey)) { [weak self] in
+            self?.toggleStrip()
+        }
+    }
+
+    func hide() {
+        hotKey = nil
+        panel?.orderOut(nil)
+    }
+
+    func toggleStrip() {
+        guard let panel else { return }
+        state.editingNoteIndex = nil
+        if state.isStrip {
+            state.isStrip = false
+            let frame = expandedFrame ?? NSRect(origin: panel.frame.origin, size: Self.fullSize)
+            // Keep the top edge where the strip is.
+            let origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - frame.height)
+            panel.setFrame(NSRect(origin: origin, size: frame.size), display: true, animate: false)
+        } else {
+            expandedFrame = panel.frame
+            state.isStrip = true
+            let origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - Self.stripSize.height)
+            panel.setFrame(NSRect(origin: origin, size: Self.stripSize), display: true, animate: false)
+        }
+    }
+}
+
+/// Floating panel that can take keyboard focus (keys 1–9, notes) when
+/// clicked, without activating TwinVault's main window.
+private final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// System-wide shortcut through Carbon `RegisterEventHotKey`, which needs no
+/// Accessibility permission. Released when the object goes away.
+@MainActor
+final class GlobalHotKey {
+    nonisolated(unsafe) private var reference: EventHotKeyRef?
+    nonisolated(unsafe) private var handler: EventHandlerRef?
+    private let action: () -> Void
+
+    init?(keyCode: UInt32, modifiers: UInt32, action: @escaping () -> Void) {
+        self.action = action
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
+            guard let userData else { return noErr }
+            let hotKey = Unmanaged<GlobalHotKey>.fromOpaque(userData).takeUnretainedValue()
+            MainActor.assumeIsolated { hotKey.action() }
+            return noErr
+        }, 1, &eventType, context, &handler)
+        guard status == noErr else { return nil }
+        let id = EventHotKeyID(signature: OSType(0x5456_4B59), id: 1) // "TVKY"
+        guard RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &reference) == noErr else {
+            if let handler { RemoveEventHandler(handler) }
+            return nil
+        }
+    }
+
+    deinit {
+        if let reference { UnregisterEventHotKey(reference) }
+        if let handler { RemoveEventHandler(handler) }
+    }
+}
+
+// MARK: - View
+
+struct MeetingPanelView: View {
+    @Environment(AppModel.self) private var model
+    @Bindable var state: MeetingPanelState
+    let toggleStrip: () -> Void
+    @State private var now = Date.now
+    @State private var noteDraft = ""
+    @FocusState private var noteFocused: Bool
+    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var elapsed: String {
+        guard let start = model.activeSession?.meeting.startDate else { return "0:00" }
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        let h = seconds / 3600, m = (seconds % 3600) / 60, s = seconds % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
+    var body: some View {
+        Group {
+            if state.isStrip { strip } else { full }
+        }
+        .onReceive(timer) { now = $0 }
+    }
+
+    private var isRecording: Bool { model.activeSession != nil }
+
+    private var strip: some View {
+        Button(action: toggleStrip) {
+            HStack(spacing: 6) {
+                Circle().fill(isRecording ? Color.red : Color.secondary).frame(width: 9, height: 9)
+                Text(elapsed).font(.system(size: 14, weight: .semibold)).monospacedDigit()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Desplegar el panel (⌥⌘T)")
+    }
+
+    private var full: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            if !state.shareReminderDismissed { shareReminder }
+            captureStatus
+            Text("La transcripción se hará al terminar.")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            script
+            Spacer(minLength: 0)
+            footer
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 26)
+        .padding(.bottom, 12)
+        .frame(minWidth: 280, minHeight: 300)
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Circle().fill(isRecording ? Color.red : Color.secondary).frame(width: 9, height: 9)
+            Text(isRecording ? "Grabando \(elapsed)" : "Sin grabar")
+                .font(.headline).monospacedDigit()
+                .foregroundStyle(isRecording ? Color.red : Color.secondary)
+            Spacer()
+            if let progress = model.scriptProgress {
+                Text(progress.templateTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
+    private var shareReminder: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "rectangle.on.rectangle").foregroundStyle(.orange)
+            Text("Si compartes pantalla, el panel puede verse: comparte solo la ventana o pulsa «Tira».")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Entendido") { state.shareReminderDismissed = true }
+                .controlSize(.mini)
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private var captureStatus: some View {
+        if let status = model.recordingCaptureStatus {
+            VStack(alignment: .leading, spacing: 4) {
+                channelRow("Tu micrófono", status.microphone)
+                channelRow("Audio de la llamada", status.systemAudio)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func channelRow(_ label: String, _ status: RecordingChannelStatus) -> some View {
+        switch status {
+        case .recording:
+            Label("\(label): grabando", systemImage: "checkmark.circle.fill")
+                .font(.caption).foregroundStyle(.green)
+        case .notRequested:
+            Label("\(label): no se graba", systemImage: "minus.circle")
+                .font(.caption).foregroundStyle(.secondary)
+        case .unavailable:
+            Label("\(label): interrumpido", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption).foregroundStyle(.orange)
+        }
+    }
+
+    @ViewBuilder
+    private var script: some View {
+        if let progress = model.scriptProgress {
+            HStack {
+                Text("Guion").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(progress.doneCount) de \(progress.items.count)").font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(progress.items.enumerated()), id: \.element.id) { index, item in
+                        scriptRow(index: index, item: item, minutes: minutes(for: item.id))
+                    }
+                }
+            }
+            Text("Teclas 1–9 marcan cada punto cuando el panel está activo.")
+                .font(.caption2).foregroundStyle(.tertiary)
+        } else {
+            Text("Sin guion para esta reunión.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func minutes(for itemID: String) -> Int? {
+        guard let templateID = model.scriptProgress?.templateID else { return nil }
+        return model.availableTemplates.first { $0.id == templateID }?.items.first { $0.id == itemID }?.minutes
+    }
+
+    @ViewBuilder
+    private func scriptRow(index: Int, item: MeetingScriptProgress.ItemState, minutes: Int?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Button { model.toggleScriptItem(index) } label: {
+                    Image(systemName: item.done ? "checkmark.square.fill" : "square")
+                        .foregroundStyle(item.done ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(index < 9 ? "Marcar (\(index + 1))" : "Marcar")
+                Text("\(index + 1). \(item.text)")
+                    .font(.callout)
+                    .strikethrough(item.done, color: .secondary)
+                    .foregroundStyle(item.done ? Color.secondary : Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let minutes { Text("\(minutes)′").font(.caption).foregroundStyle(.tertiary) }
+                Button {
+                    noteDraft = item.note
+                    state.editingNoteIndex = index
+                    noteFocused = true
+                } label: {
+                    Image(systemName: item.note.isEmpty ? "square.and.pencil" : "note.text")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Nota de una línea")
+            }
+            if state.editingNoteIndex == index {
+                TextField("Nota de una línea", text: $noteDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .focused($noteFocused)
+                    .onSubmit {
+                        model.setScriptNote(noteDraft, at: index)
+                        state.editingNoteIndex = nil
+                    }
+            } else if !item.note.isEmpty {
+                Text(item.note).font(.caption).foregroundStyle(.secondary).padding(.leading, 22)
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            Button("Momento", systemImage: "star") { model.markImportant() }
+                .disabled(!isRecording)
+                .help("Marcar un momento importante")
+            Spacer()
+            Button("Tira", systemImage: "rectangle.compress.vertical", action: toggleStrip)
+                .help("Encoger a «● 12:34» sin guion ni notas (⌥⌘T)")
+        }
+        .controlSize(.small)
+        .background(keyHandler)
+    }
+
+    /// Keys 1–9 toggle the matching point while no note is being edited.
+    private var keyHandler: some View {
+        Color.clear
+            .focusable()
+            .focusEffectDisabled()
+            .onKeyPress(characters: .decimalDigits) { press in
+                guard state.editingNoteIndex == nil,
+                      let digit = Int(press.characters), (1...9).contains(digit) else { return .ignored }
+                model.toggleScriptItem(digit - 1)
+                return .handled
+            }
+    }
+}

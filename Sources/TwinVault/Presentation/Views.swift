@@ -206,6 +206,10 @@ struct MeetingsListView: View {
             Text(model.errorMessage ?? "Unknown error")
         }
         .task { await model.recoverInterruptedProcessing() }
+        .onChange(of: model.activeSession?.meeting.id) { _, id in
+            if id != nil { MeetingPanelController.shared.show(model: model) }
+            else { MeetingPanelController.shared.hide() }
+        }
         .onChange(of: model.meetings.count, initial: true) {
             if let migrated = ReviewedMeetingPreferences.migrateLegacy(meetings: model.meetings) {
                 reviewedIDs = migrated
@@ -305,6 +309,17 @@ struct NewMeetingView: View {
             Text("New Meeting").font(.title2.bold())
             TextField("Meeting title", text: $title).textFieldStyle(.roundedBorder)
             Toggle("Video call (also record the other participants' audio)", isOn: $captureSystemAudio)
+            Picker("Guion", selection: Binding(
+                get: { model.pendingTemplateID ?? "" },
+                set: { model.pendingTemplateID = $0.isEmpty ? nil : $0 }
+            )) {
+                Text("Sin guion").tag("")
+                ForEach(model.availableTemplates) { template in
+                    Text(template.totalMinutes > 0 ? "\(template.title) · \(template.totalMinutes) min" : template.title)
+                        .tag(template.id)
+                }
+            }
+            .help("El guion sale en el panel flotante, encima de la videollamada")
             if captureSystemAudio {
                 Text("macOS may request Screen & System Audio Recording permission. TwinVault does not capture or store video frames. Turn this off for in-person meetings.")
                     .font(.caption)
@@ -824,6 +839,9 @@ struct MeetingDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text(meeting.title).font(.largeTitle.bold())
                 MeetingProcessingBanner(meeting: meeting)
+                if let progress = model.savedScriptProgress(for: meeting.id) {
+                    ScriptProgressSummary(progress: progress)
+                }
                 SpeakerNameProposalsView(meeting: meeting)
                 LabeledContent("Started", value: meeting.startDate.formatted(date: .long, time: .shortened))
                 LabeledContent("Duration", value: duration(meeting.duration))
@@ -1823,5 +1841,35 @@ struct ImportedMeetingDetailView: View {
         formatter.setLocalizedDateFormatFromTemplate("EEEE d MMMM yyyy HH:mm")
         let text = formatter.string(from: meeting.startDate)
         return text.prefix(1).uppercased() + text.dropFirst()
+    }
+}
+
+/// Script checklist saved with a meeting: «Guion …: 7 de 8 · Faltó: punto 5»,
+/// with each point and its note.
+struct ScriptProgressSummary: View {
+    let progress: MeetingScriptProgress
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(progress.items.enumerated()), id: \.element.id) { index, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: item.done ? "checkmark.square.fill" : "square")
+                            .foregroundStyle(item.done ? Color.green : Color.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(index + 1). \(item.text)")
+                            if !item.note.isEmpty {
+                                Text(item.note).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            Label(progress.summaryLine, systemImage: "checklist")
+                .foregroundStyle(progress.missingNumbers.isEmpty ? Color.primary : Color.orange)
+        }
     }
 }

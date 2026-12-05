@@ -50,6 +50,12 @@ final class AppModel {
     private(set) var upcomingEvents: [UpcomingCalendarEvent] = []
     private(set) var availableCalendars: [CalendarSource] = []
     private(set) var upcomingSource: UpcomingSource = .none(reason: nil)
+    /// Script chosen for the next recording (nil = no script).
+    var pendingTemplateID: String?
+    /// Script of the meeting being recorded, shown in the floating panel.
+    var scriptProgress: MeetingScriptProgress?
+    /// Built-in plus local templates (`<vault>/templates`).
+    var availableTemplates: [MeetingTemplate] { MeetingScriptStore.templates(vaultPaths) }
     /// Vault paths, so the Company OS calendar feed can be read. Nil in tests
     /// that do not need it.
     var vaultPaths: VaultPaths?
@@ -570,6 +576,12 @@ final class AppModel {
             }
             try await repository.save(session.meeting)
             activeSession = session
+            if let templateID = pendingTemplateID,
+               let template = availableTemplates.first(where: { $0.id == templateID }) {
+                scriptProgress = MeetingScriptProgress(meetingID: session.meeting.id, template: template)
+            } else {
+                scriptProgress = nil
+            }
             await load()
             startModelWarmUp()
             liveLanguageAnalysis?.start(
@@ -589,6 +601,21 @@ final class AppModel {
 
     func markImportant() {
         activeSession?.markImportant()
+    }
+
+    func toggleScriptItem(_ index: Int) {
+        guard let start = activeSession?.meeting.startDate else { return }
+        scriptProgress?.toggle(index, elapsed: Date.now.timeIntervalSince(start))
+    }
+
+    func setScriptNote(_ note: String, at index: Int) {
+        scriptProgress?.setNote(note, at: index)
+    }
+
+    /// Script progress saved with a past meeting, if any.
+    func savedScriptProgress(for meetingID: UUID) -> MeetingScriptProgress? {
+        guard let paths = vaultPaths else { return nil }
+        return MeetingScriptStore.load(meetingID: meetingID, paths: paths)
     }
 
     func stopMeeting() async {
@@ -629,9 +656,15 @@ final class AppModel {
                 }
             }
         }
+        if let progress = scriptProgress, let paths = vaultPaths {
+            do { try MeetingScriptStore.save(progress, paths: paths) } catch {
+                errorMessage = "The meeting was saved, but the script checklist could not be saved."
+            }
+        }
         do {
             try await repository.save(session.meeting)
             activeSession = nil
+            scriptProgress = nil
             await load()
         } catch {
             errorMessage = error.localizedDescription
