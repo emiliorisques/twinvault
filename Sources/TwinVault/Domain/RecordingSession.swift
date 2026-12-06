@@ -8,6 +8,7 @@ struct RecordingSession: Equatable, Sendable {
         captureSystemAudio: Bool = false,
         plannedAttendeePersonIDs: [UUID] = [],
         contextTerms: [String] = [],
+        attendeeEmails: [String] = [],
         now: Date = .now
     ) {
         let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -18,6 +19,7 @@ struct RecordingSession: Equatable, Sendable {
             requestedSystemAudioCapture: captureSystemAudio,
             plannedAttendeePersonIDs: plannedAttendeePersonIDs.filter { seenAttendees.insert($0).inserted },
             contextTerms: contextTerms,
+            attendeeEmails: AttendeeEmail.normalized(attendeeEmails),
             createdAt: now,
             updatedAt: now
         )

@@ -1,11 +1,12 @@
 import Foundation
 
 /// Read-only context from the Mac's local calendar for the meeting about to
-/// start. Only the event title and attendee display names are used; e-mail
-/// addresses and any other attendee data are never read into TwinVault.
+/// start: the event title, attendee display names and attendee e-mail
+/// addresses (kept with the meeting, D4). Nothing else of the invitation.
 struct CalendarMeetingContext: Equatable, Sendable {
     let eventTitle: String?
     let attendeeNames: [String]
+    var attendeeEmails: [String] = []
 }
 
 protocol CalendarContextProviding: Sendable {
@@ -19,6 +20,9 @@ protocol CalendarContextProviding: Sendable {
     /// Calendars on this Mac (names and account only), so the owner can
     /// choose which ones are work.
     func availableCalendars() async -> [CalendarSource]
+    /// Timed events between the dates in the given calendars, with attendee
+    /// e-mails, to fill in past meetings (D4). Empty when there is no access.
+    func pastEvents(from start: Date, to end: Date, calendarIDs: Set<String>) async -> [CalendarEventSelector.Candidate]
 }
 
 struct CalendarSource: Identifiable, Equatable, Sendable {
@@ -38,6 +42,7 @@ struct CalendarSource: Identifiable, Equatable, Sendable {
 extension CalendarContextProviding {
     func upcomingEvents(from date: Date, horizon: TimeInterval, calendarIDs: Set<String>) async -> [UpcomingCalendarEvent] { [] }
     func availableCalendars() async -> [CalendarSource] { [] }
+    func pastEvents(from start: Date, to end: Date, calendarIDs: Set<String>) async -> [CalendarEventSelector.Candidate] { [] }
 }
 
 struct NoCalendarContextProvider: CalendarContextProviding {
@@ -54,6 +59,8 @@ enum CalendarEventSelector {
         let attendeeNames: [String]
         /// Teams/Meet/Zoom link found in the invitation; nothing else of it is kept.
         var callURL: URL? = nil
+        /// Normalised attendee and organiser e-mail addresses (D4).
+        var attendeeEmails: [String] = []
     }
 
     static let upcomingTolerance: TimeInterval = 10 * 60

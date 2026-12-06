@@ -1,8 +1,8 @@
 import Foundation
 
-/// A future event from the Mac's local calendar. Only title, times,
-/// attendee display names (never e-mail addresses) and the video-call link
-/// are kept; the rest of the invitation text is never stored.
+/// A future event from the work calendar. Only title, times, attendee
+/// display names and e-mail addresses (D4) and the video-call link are
+/// kept; the rest of the invitation text is never stored.
 struct UpcomingCalendarEvent: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
@@ -10,6 +10,7 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Sendable {
     let endDate: Date
     let attendeeNames: [String]
     var callURL: URL? = nil
+    var attendeeEmails: [String] = []
 }
 
 /// Finds the Teams, Meet, Zoom or Webex link of an invitation.
@@ -58,7 +59,8 @@ extension CalendarEventSelector {
                     startDate: item.candidate.startDate,
                     endDate: item.candidate.endDate,
                     attendeeNames: item.candidate.attendeeNames,
-                    callURL: item.candidate.callURL
+                    callURL: item.candidate.callURL,
+                    attendeeEmails: item.candidate.attendeeEmails
                 )
             }
     }
@@ -164,9 +166,13 @@ enum MeetingPreparationBuilder {
         for event: UpcomingCalendarEvent,
         meetings: [Meeting],
         now: Date = .now,
-        ownerName: String? = MeetingPreparationBuilder.ownerName
+        ownerName: String? = MeetingPreparationBuilder.ownerName,
+        internalDomains: Set<String> = AttendeeEmail.defaultInternalDomains
     ) -> MeetingPreparation {
-        build(for: event, index: MeetingPreparationIndex(meetings: meetings), now: now, ownerName: ownerName)
+        build(
+            for: event, index: MeetingPreparationIndex(meetings: meetings, internalDomains: internalDomains),
+            now: now, ownerName: ownerName
+        )
     }
 
     /// Same as `build(for:meetings:now:)`, reusing normalised texts so several
@@ -179,6 +185,10 @@ enum MeetingPreparationBuilder {
     /// - when the title names a counterpart («Mentoria 6 - Startup»), only
     ///   meetings about that counterpart or with those attendees count;
     /// - nothing reliable → nothing shown. No «same series» list.
+    ///
+    /// D4 (6 Dec): the same external e-mail address is the strongest link,
+    /// then the same company domain. The team's own domain and personal mail
+    /// providers never count, nor an address present in most meetings.
     static func build(
         for event: UpcomingCalendarEvent,
         index: MeetingPreparationIndex,
@@ -212,12 +222,30 @@ enum MeetingPreparationBuilder {
         // of them must appear together.
         let rareCounterpart = counterpartTerms.filter { hits($0) <= 3 }
 
+        // An address or domain in a large share of the meetings that have
+        // e-mails (the owner's personal address, a shared tool) relates nothing.
+        let withEmails = entries.filter { !$0.emails.isEmpty }
+        func common<T: Hashable>(_ value: T, _ path: KeyPath<MeetingPreparationIndex.Entry, Set<T>>) -> Bool {
+            withEmails.count >= 5
+                && Double(withEmails.filter { $0[keyPath: path].contains(value) }.count) / Double(withEmails.count) > 0.4
+        }
+        let eventEmails = AttendeeEmail.external(event.attendeeEmails, internalDomains: index.internalDomains)
+            .filter { !common($0, \.emails) }
+        let eventCompanies = Set(eventEmails.compactMap {
+            AttendeeEmail.companyDomain(of: $0, internalDomains: index.internalDomains)
+        }).filter { !common($0, \.companies) }
+
         var scored: [(meeting: Meeting, score: Int, anchored: Bool)] = []
         var used = Set<String>()
         for entry in entries {
             var score = 0
             var anchored = false
             var terms = Set<String>()
+            if !eventEmails.isDisjoint(with: entry.emails) {
+                score += 6; anchored = true; terms.insert("correo en común")
+            } else if !eventCompanies.isDisjoint(with: entry.companies) {
+                score += 4; anchored = true; terms.formUnion(eventCompanies.intersection(entry.companies))
+            }
             for person in people {
                 if person.count >= 2, let first = person.first, let last = person.last {
                     // Full name: first and last in the same place.
@@ -271,7 +299,8 @@ enum MeetingPreparationBuilder {
         }
         let pseudoEvent = UpcomingCalendarEvent(
             id: meeting.id.uuidString, title: meeting.title,
-            startDate: .distantFuture, endDate: .distantFuture, attendeeNames: names
+            startDate: .distantFuture, endDate: .distantFuture, attendeeNames: names,
+            attendeeEmails: meeting.attendeeEmails
         )
         return build(for: pseudoEvent, meetings: meetings.filter { $0.id != meeting.id }, now: .distantFuture).related
     }
@@ -304,14 +333,23 @@ struct MeetingPreparationIndex {
         let meeting: Meeting
         let title: Set<String>
         let body: Set<String>
+        /// External attendee addresses and their company domains (D4).
+        var emails: Set<String> = []
+        var companies: Set<String> = []
     }
 
     let entries: [Entry]
+    let internalDomains: Set<String>
 
-    init(meetings: [Meeting]) {
+    init(meetings: [Meeting], internalDomains: Set<String> = AttendeeEmail.defaultInternalDomains) {
+        self.internalDomains = internalDomains
         entries = meetings.map { meeting in
             let text = MeetingPreparationBuilder.searchableText(meeting)
-            return Entry(meeting: meeting, title: text.title, body: text.body)
+            let emails = AttendeeEmail.external(meeting.attendeeEmails, internalDomains: internalDomains)
+            return Entry(
+                meeting: meeting, title: text.title, body: text.body, emails: emails,
+                companies: Set(emails.compactMap { AttendeeEmail.companyDomain(of: $0, internalDomains: internalDomains) })
+            )
         }
     }
 }

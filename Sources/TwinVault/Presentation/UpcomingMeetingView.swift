@@ -105,8 +105,9 @@ struct UpcomingMeetingView: View {
             Button("Grabar ahora", systemImage: "record.circle") {
                 let title = event.title
                 let names = event.attendeeNames
+                let emails = event.attendeeEmails
                 model.pendingTemplateID = model.suggestedTemplateID(for: title)
-                Task { await model.startMeeting(title: title, contextTerms: names) }
+                Task { await model.startMeeting(title: title, contextTerms: names, attendeeEmails: emails) }
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.activeSession != nil)
@@ -162,7 +163,7 @@ struct RelatedMeetingsColumn: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Relacionadas").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
             if related.isEmpty {
-                Text("Ninguna con nombres o palabras del título en común.")
+                Text("Ninguna con asistentes, empresa o título en común.")
                     .font(.caption).foregroundStyle(.tertiary)
             } else {
                 ForEach(related) { item in

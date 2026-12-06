@@ -307,6 +307,7 @@ struct NewMeetingView: View {
     @State private var captureSystemAudio = true
     @State private var selectedAttendeeIDs: Set<UUID> = []
     @State private var calendarNames: [String] = []
+    @State private var calendarEmails: [String] = []
     @State private var manualTerms = ""
     @State private var calendarChecked = false
     /// Once the owner picks a script by hand, the title stops changing it.
@@ -375,13 +376,15 @@ struct NewMeetingView: View {
                     let terms = calendarNames + ContextualVocabularyBuilder.parseTerms(manualTerms)
                     let capture = captureSystemAudio
                     let meetingTitle = title
+                    let emails = calendarEmails
                     dismiss()
                     Task {
                         await model.startMeeting(
                             title: meetingTitle,
                             captureSystemAudio: capture,
                             plannedAttendeePersonIDs: attendees,
-                            contextTerms: terms
+                            contextTerms: terms,
+                            attendeeEmails: emails
                         )
                     }
                 }.buttonStyle(.borderedProminent)
@@ -403,6 +406,7 @@ struct NewMeetingView: View {
             )
             selectedAttendeeIDs.formUnion(match.personIDs)
             calendarNames = match.unmatchedNames
+            calendarEmails = context.attendeeEmails
         }
     }
 }

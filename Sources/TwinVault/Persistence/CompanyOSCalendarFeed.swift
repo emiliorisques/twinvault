@@ -4,8 +4,8 @@ import Foundation
 ///
 /// Contract: Company OS writes `calendar-upcoming.json` into the vault's
 /// `inbox` folder. TwinVault only reads it; it never calls Company OS or
-/// Microsoft for this. Attendees are display names only, never e-mail
-/// addresses. A feed older than `maxAge` is ignored and TwinVault falls back
+/// Microsoft for this. Attendees are display names; `attendee_emails` is
+/// optional and kept with the meeting when one is recorded (D4). A feed older than `maxAge` is ignored and TwinVault falls back
 /// to the Mac calendars the owner marked as work.
 ///
 /// ```json
@@ -16,7 +16,8 @@ import Foundation
 ///   "events": [
 ///     {"id": "AAMk…", "title": "Cliente A · arranque",
 ///      "start": "2026-12-07T08:30:00Z", "end": "2026-12-07T09:30:00Z",
-///      "attendees": ["Gilles", "Dani"], "is_all_day": false}
+///      "attendees": ["Gilles", "Dani"],
+///      "attendee_emails": ["gilles@cliente-a.com"], "is_all_day": false}
 ///   ]
 /// }
 /// ```
@@ -49,6 +50,7 @@ struct CompanyOSCalendarFeed: Equatable, Sendable {
             let start: String
             let end: String
             let attendees: [String]?
+            let attendee_emails: [String]?
             let is_all_day: Bool?
         }
         let schema: Int
@@ -110,10 +112,13 @@ struct CompanyOSCalendarFeed: Equatable, Sendable {
         for event in payload.events {
             let id = event.id.trimmingCharacters(in: .whitespacesAndNewlines)
             let attendees = event.attendees ?? []
+            let emails = event.attendee_emails ?? []
             guard !id.isEmpty, id.count <= maxTextLength, seenIDs.insert(id).inserted,
                   (event.title ?? "").count <= maxTextLength,
                   attendees.count <= maxAttendees,
                   attendees.allSatisfy({ $0.count <= maxTextLength }),
+                  emails.count <= maxAttendees,
+                  emails.allSatisfy({ $0.count <= maxTextLength }),
                   let start = GranolaExportParser.parseDate(event.start),
                   let end = GranolaExportParser.parseDate(event.end), end >= start
             else {
@@ -124,7 +129,8 @@ struct CompanyOSCalendarFeed: Equatable, Sendable {
                 .filter { !$0.isEmpty && !$0.contains("@") }
             candidates.append((id: "m365:\(id)", candidate: .init(
                 title: event.title, startDate: start, endDate: end,
-                isAllDay: event.is_all_day ?? false, attendeeNames: names
+                isAllDay: event.is_all_day ?? false, attendeeNames: names,
+                attendeeEmails: AttendeeEmail.normalized(emails)
             )))
         }
         return .fresh(CompanyOSCalendarFeed(

@@ -261,6 +261,41 @@ final class AppModel {
         catch { errorMessage = error.localizedDescription }
         reloadTemplates()
         await refreshUpcomingEvents()
+        if !attendeeEmailBackfillDone {
+            attendeeEmailBackfillDone = true
+            await backfillAttendeeEmails()
+        }
+    }
+
+    private var attendeeEmailBackfillDone = false
+
+    /// D4: fills in the attendee e-mails of past meetings (Granola imports and
+    /// recordings made before 6 Dec) from the work calendar event they were
+    /// held in. Runs once per launch and again when the work calendars change.
+    /// Only meetings with no e-mails are touched; ambiguous ones are skipped.
+    @discardableResult
+    func backfillAttendeeEmails(now: Date = .now) async -> Int {
+        guard !workCalendarIDs.isEmpty else { return 0 }
+        let missing = meetings.filter { $0.attendeeEmails.isEmpty && $0.status == .completed }
+        guard let earliest = missing.map(\.startDate).min() else { return 0 }
+        let events = await calendarContextProvider.pastEvents(
+            from: earliest.addingTimeInterval(-24 * 60 * 60), to: now, calendarIDs: workCalendarIDs
+        )
+        let matches = AttendeeEmailBackfill.matches(meetings: missing, events: events)
+        var saved = 0
+        for (id, emails) in matches {
+            do {
+                guard var meeting = try await repository.meeting(id: id), meeting.attendeeEmails.isEmpty else { continue }
+                meeting.attendeeEmails = emails
+                try await repository.save(meeting)
+                saved += 1
+            } catch {
+                errorMessage = error.localizedDescription
+                break
+            }
+        }
+        if saved > 0, let reloaded = try? await repository.meetings() { meetings = reloaded }
+        return saved
     }
 
     /// Next seven days from the local calendar. Read-only; nothing is stored.
@@ -307,6 +342,7 @@ final class AppModel {
         workCalendarIDs = ids
         UserDefaults.standard.set(ids.sorted(), forKey: "workCalendarIDs")
         await refreshUpcomingEvents()
+        await backfillAttendeeEmails()
     }
 
     /// Imports a Granola CSV export. Everything stays on this Mac; the report
@@ -554,11 +590,14 @@ final class AppModel {
             let candidates = upcomingEvents.map {
                 CalendarEventSelector.Candidate(
                     title: $0.title, startDate: $0.startDate, endDate: $0.endDate,
-                    isAllDay: false, attendeeNames: $0.attendeeNames
+                    isAllDay: false, attendeeNames: $0.attendeeNames, attendeeEmails: $0.attendeeEmails
                 )
             }
             guard let selected = CalendarEventSelector.select(candidates, at: date) else { return nil }
-            return CalendarMeetingContext(eventTitle: selected.title, attendeeNames: selected.attendeeNames)
+            return CalendarMeetingContext(
+                eventTitle: selected.title, attendeeNames: selected.attendeeNames,
+                attendeeEmails: selected.attendeeEmails
+            )
         }
         return await calendarContextProvider.currentMeetingContext(at: date, calendarIDs: workCalendarIDs)
     }
@@ -567,7 +606,8 @@ final class AppModel {
         title: String,
         captureSystemAudio: Bool = true,
         plannedAttendeePersonIDs: [UUID] = [],
-        contextTerms: [String] = []
+        contextTerms: [String] = [],
+        attendeeEmails: [String] = []
     ) async {
         stopPlayback()
         guard await audio.requestPermission() == .granted else {
@@ -580,7 +620,8 @@ final class AppModel {
             plannedAttendeePersonIDs: plannedAttendeePersonIDs.filter { id in
                 persons.contains { $0.id == id }
             },
-            contextTerms: contextTerms
+            contextTerms: contextTerms,
+            attendeeEmails: attendeeEmails
         )
         do {
             let reference = try audio.start(

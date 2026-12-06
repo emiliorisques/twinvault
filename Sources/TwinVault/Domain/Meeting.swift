@@ -34,6 +34,10 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     var plannedAttendeePersonIDs: [UUID]
     /// Explicit local vocabulary terms (calendar attendee names, companies, manual terms).
     var contextTerms: [String]
+    /// Attendee e-mail addresses from the work calendar invitation (D4).
+    /// Local only; used to relate meetings and, later, by Core to resolve
+    /// attendees. Never shown where it is not needed.
+    var attendeeEmails: [String]
     var processingState: MeetingProcessingState?
     var status: Status
     let createdAt: Date
@@ -66,6 +70,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         evidenceRepairRecords: [EvidenceRepairRecord] = [],
         plannedAttendeePersonIDs: [UUID] = [],
         contextTerms: [String] = [],
+        attendeeEmails: [String] = [],
         processingState: MeetingProcessingState? = nil,
         status: Status = .recording, createdAt: Date = .now,
         updatedAt: Date = .now, importedSource: ImportedMeetingSource? = nil
@@ -96,6 +101,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.evidenceRepairRecords = evidenceRepairRecords
         self.plannedAttendeePersonIDs = plannedAttendeePersonIDs
         self.contextTerms = contextTerms
+        self.attendeeEmails = attendeeEmails
         self.processingState = processingState
         self.status = status
         self.createdAt = createdAt
@@ -125,7 +131,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case transcriptionLocaleIdentifiers
         case requestedSystemAudioCapture, audioCaptureIssues
         case evidenceRepairRecords
-        case plannedAttendeePersonIDs, contextTerms, processingState
+        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, processingState
         case status, createdAt, updatedAt
     }
 
@@ -208,6 +214,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
             forKey: .plannedAttendeePersonIDs
         ) ?? []
         contextTerms = try container.decodeIfPresent([String].self, forKey: .contextTerms) ?? []
+        attendeeEmails = try container.decodeIfPresent([String].self, forKey: .attendeeEmails) ?? []
         processingState = try container.decodeIfPresent(
             MeetingProcessingState.self,
             forKey: .processingState
@@ -246,6 +253,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(evidenceRepairRecords, forKey: .evidenceRepairRecords)
         try container.encode(plannedAttendeePersonIDs, forKey: .plannedAttendeePersonIDs)
         try container.encode(contextTerms, forKey: .contextTerms)
+        if !attendeeEmails.isEmpty { try container.encode(attendeeEmails, forKey: .attendeeEmails) }
         try container.encodeIfPresent(processingState, forKey: .processingState)
         try container.encode(status, forKey: .status)
         try container.encode(createdAt, forKey: .createdAt)

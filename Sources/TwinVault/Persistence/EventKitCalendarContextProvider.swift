@@ -3,7 +3,8 @@ import Foundation
 
 /// Reads the local macOS calendar store through EventKit. Access is requested
 /// on first use; denial simply yields no context. Nothing is written to the
-/// calendar and no attendee e-mail address is read.
+/// calendar. Attendee e-mail addresses are read only to keep them with the
+/// meeting (D4); the rest of the invitation is not kept.
 actor EventKitCalendarContextProvider: CalendarContextProviding {
     private let store = EKEventStore()
     private var accessResolved = false
@@ -31,13 +32,15 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
                     guard let name = attendee.name?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !name.isEmpty, !name.contains("@") else { return nil }
                     return name
-                }
+                },
+                attendeeEmails: Self.emails(of: event)
             )
         }
         guard let selected = CalendarEventSelector.select(candidates, at: date) else { return nil }
         return CalendarMeetingContext(
             eventTitle: selected.title,
-            attendeeNames: selected.attendeeNames
+            attendeeNames: selected.attendeeNames,
+            attendeeEmails: selected.attendeeEmails
         )
     }
 
@@ -75,11 +78,42 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
                     isAllDay: event.isAllDay,
                     attendeeNames: Self.readableNames(event.attendees),
                     // Only the call link is extracted; location and notes are not kept.
-                    callURL: VideoCallLink.find(in: [event.url?.absoluteString, event.location, event.notes])
+                    callURL: VideoCallLink.find(in: [event.url?.absoluteString, event.location, event.notes]),
+                    attendeeEmails: Self.emails(of: event)
                 )
             )
         }
         return CalendarEventSelector.upcoming(candidates, now: date, horizon: horizon)
+    }
+
+    func pastEvents(from start: Date, to end: Date, calendarIDs: Set<String>) async -> [CalendarEventSelector.Candidate] {
+        guard start < end, await hasAccess() else { return [] }
+        let calendars = store.calendars(for: .event).filter { calendarIDs.contains($0.calendarIdentifier) }
+        guard !calendars.isEmpty else { return [] }
+        // EventKit shortens ranges longer than four years, so read by year.
+        var result: [CalendarEventSelector.Candidate] = []
+        var cursor = start
+        while cursor < end {
+            let next = min(end, cursor.addingTimeInterval(365 * 24 * 60 * 60))
+            let predicate = store.predicateForEvents(withStart: cursor, end: next, calendars: calendars)
+            result += store.events(matching: predicate).map { event in
+                CalendarEventSelector.Candidate(
+                    title: event.title, startDate: event.startDate, endDate: event.endDate,
+                    isAllDay: event.isAllDay, attendeeNames: Self.readableNames(event.attendees),
+                    attendeeEmails: Self.emails(of: event)
+                )
+            }
+            cursor = next
+        }
+        return result
+    }
+
+    /// Organiser and attendee addresses from their `mailto:` links.
+    private static func emails(of event: EKEvent) -> [String] {
+        AttendeeEmail.normalized(([event.organizer] + (event.attendees ?? []).map(Optional.some)).map { participant in
+            guard let url = participant?.url, url.scheme?.lowercased() == "mailto" else { return nil }
+            return url.absoluteString
+        })
     }
 
     private static func readableNames(_ attendees: [EKParticipant]?) -> [String] {
