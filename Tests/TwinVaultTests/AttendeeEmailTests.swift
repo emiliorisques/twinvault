@@ -114,6 +114,15 @@ final class AttendeeEmailTests: XCTestCase {
         XCTAssertEqual(prep.related.map(\.title), ["Llamada"])
     }
 
+    func testSurnamesAloneDoNotLiftTheVeto() {
+        let before = meeting("Llamada", daysAgo: 40, emails: ["x@oldco.com"], summary: "Reunión con García López")
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Seguimiento", emails: ["juan@newco.com"], attendees: ["Juan García López"]),
+            meetings: [before], now: now, ownerName: nil
+        )
+        XCTAssertTrue(prep.related.isEmpty)
+    }
+
     func testCounterpartNamedInThePastDomainLiftsTheVeto() {
         let before = meeting("Mentoria 5 - Acme", daysAgo: 40, emails: ["ana@acme-labs.io"])
         let prep = MeetingPreparationBuilder.build(

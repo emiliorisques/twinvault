@@ -197,6 +197,13 @@ enum MeetingPreparationBuilder {
         return nil
     }
 
+    /// Whether a matched name pair starts with one of the person's given
+    /// names (the words before surname position, see `fullNameMatch`).
+    static func hasGivenName(_ pair: [String], of person: [String]) -> Bool {
+        guard let first = pair.first else { return false }
+        return person.prefix(max(1, person.count / 2)).contains(first)
+    }
+
     static func build(
         for event: UpcomingCalendarEvent,
         meetings: [Meeting],
@@ -293,7 +300,9 @@ enum MeetingPreparationBuilder {
             // nothing. A full name or a strong counterpart lifts the veto.
             let entryCompanies = entry.companies.filter { !common($0, \.companies) }
             var contradictedByDomains = false
-            var fullNameFound = false
+            // Only a full name that includes a given name (not «García
+            // López» alone) lifts the e-mail veto.
+            var fullNameWithGivenName = false
             if !eventEmails.isDisjoint(with: entry.emails) {
                 score += 6; anchored = true; terms.insert("correo en común")
             } else if !eventCompanies.isDisjoint(with: entryCompanies) {
@@ -305,9 +314,11 @@ enum MeetingPreparationBuilder {
                 if person.count >= 2, let first = person.first {
                     // Full name: two of its words, exactly, in the same place.
                     if let pair = fullNameMatch(person, in: entry.titlePairs) {
-                        score += 4; anchored = true; fullNameFound = true; terms.formUnion(pair)
+                        score += 4; anchored = true; terms.formUnion(pair)
+                        fullNameWithGivenName = hasGivenName(pair, of: person)
                     } else if let pair = fullNameMatch(person, in: entry.bodyPairs) {
-                        score += 3; anchored = true; fullNameFound = true; terms.formUnion(pair)
+                        score += 3; anchored = true; terms.formUnion(pair)
+                        fullNameWithGivenName = hasGivenName(pair, of: person)
                     } else if entry.title.contains(first), personDistinctive(first) {
                         // First name alone in a title: a hint, never enough
                         // when the title names a counterpart.
@@ -334,7 +345,7 @@ enum MeetingPreparationBuilder {
                     }
                 }
             }
-            if contradictedByDomains && !fullNameFound && !strongCounterpart {
+            if contradictedByDomains && !fullNameWithGivenName && !strongCounterpart {
                 // Both sides have company e-mails and none is shared: it is
                 // someone else, whatever the title words say.
                 continue

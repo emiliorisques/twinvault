@@ -46,6 +46,13 @@ final class DiarizationEvaluationTests: XCTestCase {
 
     /// Codex r4: with 7 speakers the old greedy mapping took A→X (9 s) and
     /// left 16 s of confusion; the optimum is A→Y, B→X with 9 s.
+    func testOutOfRangeSpeakerCountsLetTheModelDecide() {
+        let recording = AudioRecordingReference(meetingID: UUID(), relativePath: "m.m4a")
+        XCTAssertNil(DiarizationRequest(meetingID: UUID(), recording: recording, expectedSpeakerCount: 0).expectedSpeakerCount)
+        XCTAssertNil(DiarizationRequest(meetingID: UUID(), recording: recording, expectedSpeakerCount: 99).expectedSpeakerCount)
+        XCTAssertEqual(DiarizationRequest(meetingID: UUID(), recording: recording, expectedSpeakerCount: 3).expectedSpeakerCount, 3)
+    }
+
     func testSevenSpeakersUseTheOptimalMapping() {
         var reference = [
             ReferenceSpeakerTurn(start: 0, end: 9, speaker: "A"),

@@ -572,6 +572,9 @@ struct DiarizationProgress: Equatable, Sendable {
 }
 
 struct DiarizationRequest: Sendable {
+    /// Speaker counts the owner can confirm («En la sala éramos N»).
+    static let supportedSpeakerCounts = 1...8
+
     let meetingID: UUID
     let recording: AudioRecordingReference
     /// How many people the user says spoke on this channel («En la sala
@@ -587,7 +590,11 @@ struct DiarizationRequest: Sendable {
     ) {
         self.meetingID = meetingID
         self.recording = recording
-        self.expectedSpeakerCount = expectedSpeakerCount.map { max(1, $0) }
+        // Out of range is not clamped into a wrong but plausible number: it
+        // means «let the model decide».
+        self.expectedSpeakerCount = expectedSpeakerCount.flatMap {
+            Self.supportedSpeakerCounts.contains($0) ? $0 : nil
+        }
         self.progressHandler = progressHandler
     }
 }

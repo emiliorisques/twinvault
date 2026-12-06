@@ -1248,7 +1248,7 @@ struct MeetingDetailView: View {
                                     if meeting.audioRecordings.first(where: { $0.id == recordingID })?.channel == .microphone {
                                         HStack {
                                             Menu("En la sala éramos…") {
-                                                ForEach(1...8, id: \.self) { count in
+                                                ForEach(Array(DiarizationRequest.supportedSpeakerCounts), id: \.self) { count in
                                                     Button(count == 1 ? "1 persona" : "\(count) personas") {
                                                         model.startDiarization(
                                                             meetingID: meeting.id,

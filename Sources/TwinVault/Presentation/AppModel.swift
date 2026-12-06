@@ -478,7 +478,16 @@ final class AppModel {
 
     /// Imports a Granola CSV export. Everything stays on this Mac; the report
     /// shown afterwards contains counts only.
+    /// The importer writes through the repository directly (it creates new
+    /// meetings, ids derived from Granola's document ids). Re-importing a file
+    /// deliberately recreates meetings deleted earlier: it is an explicit
+    /// owner action. It is refused while a deletion or its cancelled work is
+    /// in progress, so it cannot race with one.
     func importGranolaExport(from url: URL) async {
+        guard deletingMeetingIDs.isEmpty, lingeringWorkMeetingIDs.isEmpty else {
+            errorMessage = "Espera a que termine el borrado en curso antes de importar."
+            return
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -1773,6 +1782,11 @@ final class AppModel {
         recordingID: UUID,
         expectedSpeakerCount: Int? = nil
     ) async {
+        if let expectedSpeakerCount,
+           !DiarizationRequest.supportedSpeakerCounts.contains(expectedSpeakerCount) {
+            errorMessage = "El número de personas debe estar entre 1 y \(DiarizationRequest.supportedSpeakerCounts.upperBound)."
+            return
+        }
         guard diarizationActivity == nil, !deletingMeetingIDs.contains(meetingID),
               let provider = diarizationProvider,
               let meeting = meetings.first(where: { $0.id == meetingID }) else {
@@ -1863,7 +1877,8 @@ final class AppModel {
     func startDiarization(meetingID: UUID, recordingID: UUID, speakerCount: Int) {
         guard diarizationTask == nil, diarizationActivity == nil,
               transcriptionTask == nil, transcriptionActivity == nil,
-              transcribingMeetingID == nil, speakerCount >= 1,
+              transcribingMeetingID == nil,
+              DiarizationRequest.supportedSpeakerCounts.contains(speakerCount),
               !deletingMeetingIDs.contains(meetingID) else { return }
         errorMessage = nil
         diarizationTaskMeetingID = meetingID

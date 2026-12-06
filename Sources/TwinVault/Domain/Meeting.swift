@@ -468,8 +468,16 @@ extension Meeting {
     /// reviewable content (`reviewableContentFingerprint`, which the Home list
     /// keeps using on its own) plus the attendee e-mails (normalised, unique,
     /// sorted), the confirmed participants, the planned attendees and which
-    /// person each detected speaker was assigned to. Ids, confirmation times
-    /// and list order are left out, so only a change of meaning counts.
+    /// person each detected speaker was assigned to.
+    ///
+    /// For those added fields, ids, confirmation times and list order are
+    /// left out: re-linking the same person or reordering e-mails is not a
+    /// change. The reviewable part is included as is, with its own
+    /// sensitivity (it does cover ids, dates and order of notes and
+    /// segments). That is deliberate: what Core receives must be exactly what
+    /// was approved, and `contentFingerprint` already invalidates on those
+    /// changes, so a coarser payload fingerprint would not make approvals
+    /// any more stable.
     ///
     /// `MeetingApproval.payloadFingerprint` stores it at approval time; a
     /// different value (for example the e-mail backfill filling in other
