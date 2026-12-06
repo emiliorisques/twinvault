@@ -653,6 +653,7 @@ final class AppModel {
         if !attendeeEmailBackfillDone {
             attendeeEmailBackfillDone = true
             await backfillAttendeeEmails()
+            await sendApprovedMeetingsToCore()
         }
     }
 
@@ -1814,6 +1815,28 @@ final class AppModel {
             errorMessage = error.localizedDescription
             return false
         }
+        await sendApprovedMeetingsToCore()
+    }
+
+    @ObservationIgnored private var coreDrainRunning = false
+    /// How the last attempt to send to Core ended (nil: the sender is off or has not run).
+    private(set) var coreDeliveryStop: CoreDeliverySender.StopReason?
+
+    /// Sends the approved meetings waiting for Core, oldest first. Does nothing (and touches
+    /// nothing) unless the sender was switched on explicitly (`CoreDeliverySettings`) and the key
+    /// is in the Keychain.
+    func sendApprovedMeetingsToCore() async {
+        var settings = CoreDeliverySettings.load()
+        guard settings.isEnabled, !coreDrainRunning else { return }
+        coreDrainRunning = true
+        defer { coreDrainRunning = false }
+        settings.installationID = CoreDeliverySettings.installationID()
+        let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport())
+        let repository = self.repository
+        let all = (try? await repository.meetings()) ?? meetings
+        let report = await sender.drain(all) { try await repository.save($0) }
+        coreDeliveryStop = report.stop
+        if !report.sent.isEmpty || !report.rejected.isEmpty { await load() }
     }
 
     /// Whether «Dar por buena» is available now: the meeting itself can be

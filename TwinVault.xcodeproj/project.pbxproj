@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A100000000000000000000C3 /* CoreDeliverySender.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C3 /* CoreDeliverySender.swift */; };
+		A100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift */; };
+		A100000000000000000000C1 /* CoreCommunicationPackage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C1 /* CoreCommunicationPackage.swift */; };
 		A1000000000000000000009D /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009D /* AppIcon.icns */; };
 		A1000000000000000000009C /* TemplatesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009C /* TemplatesView.swift */; };
 		A1000000000000000000009B /* MeetingPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009B /* MeetingPanel.swift */; };
@@ -129,6 +132,9 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		B100000000000000000000C3 /* CoreDeliverySender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreDeliverySender.swift; sourceTree = "<group>"; };
+		B100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreCommunicationPackageBuilder.swift; sourceTree = "<group>"; };
+		B100000000000000000000C1 /* CoreCommunicationPackage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreCommunicationPackage.swift; sourceTree = "<group>"; };
 		B1000000000000000000009D /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		B1000000000000000000009C /* TemplatesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemplatesView.swift; sourceTree = "<group>"; };
 		B1000000000000000000009B /* MeetingPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingPanel.swift; sourceTree = "<group>"; };
@@ -302,6 +308,8 @@
 				B10000000000000000000095 /* MeetingPreparation.swift */,
 				B1000000000000000000009E /* AttendeeEmail.swift */,
 				B100000000000000000000A0 /* HiddenAgenda.swift */,
+				B100000000000000000000C1 /* CoreCommunicationPackage.swift */,
+				B100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift */,
 				B1000000000000000000009F /* MeetingApproval.swift */,
 				B100000000000000000000B4 /* MeetingVocabulary.swift */,
 				B100000000000000000000BA /* VoiceIdentity.swift */,
@@ -323,6 +331,7 @@
 				B10000000000000000000034 /* SQLiteMeetingRepository.swift */,
 				B10000000000000000000091 /* GranolaExportImporter.swift */,
 				B10000000000000000000045 /* EventKitCalendarContextProvider.swift */,
+				B100000000000000000000C3 /* CoreDeliverySender.swift */,
 				B10000000000000000000098 /* CompanyOSCalendarFeed.swift */,
 				B100000000000000000000A5 /* PendingFileCleanup.swift */,
 			);
@@ -607,6 +616,9 @@
 				A10000000000000000000095 /* MeetingPreparation.swift in Sources */,
 				A1000000000000000000009E /* AttendeeEmail.swift in Sources */,
 				A100000000000000000000A0 /* HiddenAgenda.swift in Sources */,
+				A100000000000000000000C1 /* CoreCommunicationPackage.swift in Sources */,
+				A100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift in Sources */,
+				A100000000000000000000C3 /* CoreDeliverySender.swift in Sources */,
 				A1000000000000000000009F /* MeetingApproval.swift in Sources */,
 				A100000000000000000000B4 /* MeetingVocabulary.swift in Sources */,
 				A100000000000000000000BA /* VoiceIdentity.swift in Sources */,

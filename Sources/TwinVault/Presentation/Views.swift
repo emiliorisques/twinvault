@@ -738,11 +738,9 @@ struct MeetingApprovalBar: View {
                 Label("Dada por buena · \(approval.approvedAt.formatted(date: .abbreviated, time: .shortened))",
                       systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
-                Text(approval.coreDelivery == .sent
-                     ? "Enviada a Company OS"
-                     : "Lista para Company OS: se enviará sola cuando la conexión con Core esté activa")
+                Text(Self.coreDeliveryText(approval))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(approval.coreDelivery == .rejected ? .orange : .secondary)
                 if approval.recordingNotified == true {
                     Label("Avisaste de que se grababa", systemImage: "checkmark.square")
                         .font(.caption)
@@ -763,6 +761,17 @@ struct MeetingApprovalBar: View {
                     color: .orange
                 )
             }
+        }
+    }
+
+    static func coreDeliveryText(_ approval: MeetingApproval) -> String {
+        switch approval.coreDelivery {
+        case .sent:
+            return "Enviada a Company OS. Si hay algo que revisar, lo verás en Hoy"
+        case .rejected:
+            return "Company OS no la aceptó (\(approval.coreRejection?.code ?? "sin motivo")). No se reintentará"
+        case .pending:
+            return "Lista para Company OS: se enviará sola cuando la conexión con Core esté activa"
         }
     }
 

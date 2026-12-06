@@ -1,0 +1,106 @@
+# Paquete para Core: discrepancias con el contrato y qué falta para encender
+
+TwinVault, 6 dic 2026. Contrato `coos-communication-package/1` de Company OS (F1, migración 038, rama
+`claude/f1-entrada-comunicaciones-6bc9a7`). F1 dejó escrito que la forma de los campos es su lectura del §2 y que
+TwinVault debe alinearse o pedir cambios. Aquí está lo que no encaja. Donde no encaja, TwinVault no fuerza nada: deja
+el campo vacío o no envía la reunión, y lo anota. Deciden Emilio y F1.
+
+Código: el formato está en un solo archivo (`Sources/TwinVault/Domain/CoreCommunicationPackage.swift`), el montaje
+desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
+`Sources/TwinVault/Persistence/CoreDeliverySender.swift`.
+
+## Paridad (lo que sí encaja)
+
+- Huella `rfc8785-zeroed-integrity-field-v1`: Swift reproduce byte a byte los bytes canónicos de Core para
+  `valid.json` y las huellas de todos los fixtures (`b209a2a8…`, `a8e0a67e…`).
+- El codificador Swift reproduce `valid.json` exacto. Cada fixture recibe la respuesta que espera `cases.json`:
+  `schema_invalid` en `invalid-schema`, `transcript-included` y `revoke-mode`; `quote_invalid` en `invalid-semantic`;
+  `digest_mismatch` en `invalid-digest`.
+- TwinVault repite las capas 1 a 3 de Core antes de enviar. Así no envía nada que Core tenga que rechazar.
+
+## Discrepancias y propuestas
+
+| # | Qué | Qué hace TwinVault ahora | Propuesta (decide) |
+|---|---|---|---|
+| D1 | **Acta / resumen.** El contrato pide un resumen de 1 a 6 líneas y como mucho 1200 caracteres. TwinVault no genera acta propia. El resumen de Granola de las importadas es largo y no lo escribió el dueño. | Solo se envían las notas del dueño, y solo si ya caben (1 a 6 líneas, ≤ 1200). No se recortan ni se reescriben. Si no caben, el paquete va sin resumen. | Un campo «Resumen para Core» en la reunión, que el dueño escribe o corrige al darla por buena. Otra opción es un resumen local que el dueño revisa. Nada va a una IA externa. **Emilio** |
+| D2 | **Aviso de grabación.** Si `recording_notice` es `unknown`, Core no admite el resumen (`summary_not_admitted`). TwinVault no guarda si se avisó. | Envía `unknown` y omite el resumen. Hay un ajuste global `CoreDelivery.recordingNoticeAlwaysGiven`, apagado: si Emilio siempre avisa, lo enciende y el resumen viaja con `notified`. | Una casilla «Avisé de que se grababa» por reunión en la barra de «Dar por buena», o el ajuste global. **Emilio** |
+| D3 | **Empresa.** Emilio decidió que vaya la empresa. El contrato no tiene ese campo (§3.1: `relationships` no entra en v1). Core la deduce de los asistentes enlazados (§9.4). | No envía empresa ni dominio. | Dejarlo así: Core decide con sus vínculos persona-empresa. Si hace falta una pista, añadir `company_domain_hint` en una 1.1. **F1 / Emilio** |
+| D4 | **Tareas.** TwinVault no tiene lista de tareas. Los «próximos pasos» de Granola no dicen de quién es cada tarea, y un compromiso `theirs` necesita el asistente que lo debe. | El constructor acepta compromisos (`CoreCommitmentDraft`), pero la app aún no le pasa ninguno. Un `theirs` sin asistente conocido no se envía. | Lista de tareas en la reunión, de quién y para cuándo, revisada al darla por buena. **Emilio** |
+| D5 | **Un solo `transcript_ref` con dos canales.** Una reunión con micrófono y audio del sistema tiene dos transcripciones, y cada una tiene su certificación. | Referencia compuesta y estable. Huella = SHA-256 de `twinvault-composite-transcript-v1` más las huellas certificadas por canal, en orden. Los ids se derivan de los reales. Versión = la mayor. Revisión = la suma. Con un solo canal se envía la certificación tal cual. | Aceptar la compuesta documentada en el contrato, o `transcript_refs[]` en una 1.1. **F1** |
+| D6 | **Reunión solo con notas.** Se puede dar por buena sin transcripción, pero el contrato exige `transcript_ref` y revisión atestada. | No se envía: queda «rechazada» en local con `local_no_certified_transcript`, visible en la reunión. | Que Core admita reuniones sin transcripción (`transcript_ref` nulo con `health_check.status = not_run`), o no ofrecer Core en esas reuniones. **F1 / Emilio** |
+| D7 | **Asistentes.** TwinVault no sabe qué nombre corresponde a cada correo, ni quién organiza. | El dueño va como `owner` y los demás correos del calendario como `attendee`, sin `display_name`. Las personas confirmadas sin correo no se envían. | Suficiente para v1: Core resuelve por correo. Más adelante se podría añadir el nombre cuando la invitación lo traiga junto al correo. **Emilio** |
+| D8 | **Hechos.** Necesitan una cita literal de la transcripción. El catálogo es provisional. | No se envían hechos. | Decidir si una cita de ≤ 200 caracteres es aceptable frente a «nunca la transcripción», y confirmar el catálogo. **Emilio / F1** |
+| D9 | **Nulo frente a ausente.** Dan huellas distintas. Los fixtures escriben `due_on: null` y omiten los demás opcionales. | La misma política que los fixtures: un opcional sin valor se omite, salvo `due_on`, que siempre se escribe. Cada lado calcula la huella sobre lo enviado, así que no hay conflicto. | Dejar escrita la convención en el contrato. **F1** |
+| D10 | **Health check.** El contrato espera un análisis de salud con política y hallazgos. TwinVault tiene avisos de procesamiento. | Sin avisos: `passed`. Con avisos: `passed_with_warnings`, con un hallazgo `twinvault_<tipo>` por tipo y `accepted_for_publication = true`, porque el dueño la dio por buena viéndolos. `policy_version = twinvault-hc-1`. | Confirmar que esa lectura vale. **F1** |
+| D11 | **`calendar_uid_sha256` e idioma.** TwinVault no guarda el id del evento de calendario. | Sin `calendar_uid_sha256`. El idioma es el más frecuente en los fragmentos revisados (`es`, `en`…). | Guardar el UID del evento al grabar, si F1 lo quiere para deduplicar. **F1** |
+| D12 | **Volver a dar por buena tras un cambio.** No hay `GET` del recibo (§5). | Si Core ya tiene la reunión, el paquete nuevo hace `supersede` del `publication_id` guardado. Si el recibo anterior se perdió y se cambió la reunión antes de repetir, Core responde 409 `conversation_exists` y queda rechazada, con el motivo visible. | Aceptable en v1. Otra opción es que el 409 de Core diga cuál es la cabeza. **F1** |
+| D13 | **Cloudflare Access.** El §5 lleva también `CF-Access-Client-Id/Secret`, que se configuran «en la ventana, no ahora» (§6.5). | No se envían. | Añadirlas en el Llavero y en el emisor cuando exista el service token. **Emilio** |
+| D14 | **Estado `rejected`.** Es nuevo en `MeetingApproval.CoreDelivery`. | Una versión anterior de TwinVault no sabría leer una reunión rechazada. | Solo importa si se vuelve a una versión anterior. Nada que hacer. |
+
+## Qué falta para encender (con OK de Emilio)
+
+1. Core: la 038 en el servidor con `COOS_WEB_COMMS_INTAKE=1`, después del CONFORME de Codex (r3/r4) y la aprobación
+   humana.
+2. En la web de Core, Emilio abre una conexión de fuente `twinvault` con las direcciones que usa como dueño. Se le
+   muestran una vez el `connection_id` y la llave `coos_ci.<key_id>.<secreto>`.
+3. La llave se guarda en el Llavero. El servicio es `com.twinvault.app.core-intake` y la cuenta, el `connection_id`
+   en minúsculas. Con `-w` al final y sin valor, la llave se pide por teclado y no queda en el historial:
+
+   ```bash
+   security add-generic-password -s com.twinvault.app.core-intake -a <connection_id> -w
+   ```
+
+4. Ajustes de la app (dominio `com.twinvault.app`; no son secretos):
+
+   ```bash
+   defaults write com.twinvault.app CoreDelivery.intakeURL "https://<core>/api/v1/communications/packages"
+   ```
+
+   ```bash
+   defaults write com.twinvault.app CoreDelivery.connectionID "<connection_id>"
+   ```
+
+   ```bash
+   defaults write com.twinvault.app CoreDelivery.ownerEmail "<correo del dueño en Core>"
+   ```
+
+   El interruptor va el último:
+
+   ```bash
+   defaults write com.twinvault.app CoreDelivery.enabled -bool true
+   ```
+
+   `CoreDelivery.installationID` se crea solo la primera vez que el emisor está encendido.
+5. Si el túnel exige Cloudflare Access: D13.
+6. Decidir D1 y D2. Sin eso, las reuniones viajan sin acta: solo metadatos, asistentes y la huella de la transcripción
+   revisada.
+7. Primera prueba con una sola reunión y comprobarla en «Hoy». Para apagar:
+
+   ```bash
+   defaults write com.twinvault.app CoreDelivery.enabled -bool false
+   ```
+
+## Cómo se comporta el emisor
+
+- Está apagado salvo que `CoreDelivery.enabled` sea verdadero y existan URL (https, o loopback en pruebas), conexión,
+  correo del dueño, instalación y una llave con el formato `coos_ci`. Apagado no lee la base ni el Llavero, y no escribe
+  nada.
+- Se ejecuta al abrir la app y después de cada «Dar por buena». Recorre la cola `Meeting.awaitingCoreDelivery`, de la
+  más antigua a la más nueva.
+- Monta el paquete una sola vez y lo guarda congelado en la aprobación antes del primer envío. Los reintentos mandan
+  los mismos bytes con la misma `Idempotency-Key`, así que Core responde 200 con el mismo recibo (idempotencia por
+  huella).
+- `.sent` solo con un recibo 200 o 201 cuyo `manifest_sha256` y `conversation_id` son los de ese paquete.
+- Sin respuesta, timeout, 408 o 5xx: hasta 5 intentos con espera de 2, 4, 8 y 16 s. Después la reunión queda pendiente
+  para la próxima vez.
+- Otros 4xx del paquete (400, 403, 409, 413, 415, 422): `.rejected`, con el código de Core visible en la reunión
+  («Company OS no la aceptó (código)»). No se reintenta.
+- 401 (llave), 404 (entrada apagada) y 429 (límite): para la cola sin marcar nada.
+- La llave solo está en el Llavero. No va a archivos, a la base ni a logs. Se prueba que no llega a la reunión guardada.
+
+## No hecho
+
+- Prueba opcional contra la 038 real en el PostgreSQL desechable de F1: no es fácil, porque haría falta levantar el
+  Core de Python con su clúster. Las pruebas usan un servidor HTTP falso en 127.0.0.1 que valida cada paquete con la
+  copia Swift de las capas 1 a 3.
+- Interfaz para configurar la conexión: por ahora son los comandos de arriba.
