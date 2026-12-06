@@ -391,7 +391,7 @@ final class AppModelTests: XCTestCase {
             model.errorMessage ?? "No AppModel error was reported."
         )
         XCTAssertNil(stored?.channelAlignmentEstimate)
-        XCTAssertTrue(model.errorMessage?.contains("System Audio") == true)
+        XCTAssertTrue(model.errorMessage?.contains("Audio del sistema") == true)
     }
 
     func testPartialMultilingualTranscriptionIsSavedAndWarnsUser() async {

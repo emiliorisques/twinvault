@@ -411,19 +411,19 @@ enum MeetingProcessingText {
     static func sidebarLabel(_ state: MeetingProcessingState?) -> String? {
         switch state {
         case .none: nil
-        case .queued, .running: "Processing…"
+        case .queued, .running: "Procesando…"
         case let .readyForReview(warnings):
-            warnings.isEmpty ? "Ready for review" : "Ready for review · \(warnings.count) warning\(warnings.count == 1 ? "" : "s")"
-        case .interrupted: "Processing interrupted"
-        case .cancelled: "Processing cancelled"
+            warnings.isEmpty ? "Lista para revisar" : "Lista para revisar · \(warnings.count) aviso\(warnings.count == 1 ? "" : "s")"
+        case .interrupted: "Procesado interrumpido"
+        case .cancelled: "Procesado cancelado"
         }
     }
 
     static func stageLabel(_ stage: MeetingProcessingStage) -> String {
         switch stage {
-        case .transcribingMicrophone: "Transcribing microphone"
-        case .transcribingSystemAudio: "Transcribing other participants"
-        case .diarizingSystemAudio: "Separating speakers"
+        case .transcribingMicrophone: "Transcribiendo el micrófono"
+        case .transcribingSystemAudio: "Transcribiendo a los demás participantes"
+        case .diarizingSystemAudio: "Separando hablantes"
         }
     }
 }
@@ -438,17 +438,17 @@ struct MeetingProcessingBanner: View {
         case .none:
             EmptyView()
         case .queued:
-            row(icon: "hourglass", text: "Queued for automatic processing", tint: .secondary, cancellable: true)
+            row(icon: "hourglass", text: "En cola para el procesado automático", tint: .secondary, cancellable: true)
         case let .running(stage):
             HStack {
                 ProgressView().controlSize(.small)
                 Text("\(MeetingProcessingText.stageLabel(stage))…").foregroundStyle(.secondary)
                 Spacer()
-                Button("Cancel", role: .cancel) { model.cancelAutomaticProcessing() }
+                Button("Cancelar", role: .cancel) { model.cancelAutomaticProcessing() }
             }
         case let .readyForReview(warnings):
             VStack(alignment: .leading, spacing: 4) {
-                Label("Ready for review", systemImage: "checkmark.circle.fill")
+                Label("Lista para revisar", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .fontWeight(.semibold)
                 ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
@@ -460,13 +460,13 @@ struct MeetingProcessingBanner: View {
         case let .interrupted(stage), let .cancelled(stage):
             HStack {
                 Label(
-                    stage.map { "Processing stopped while \(MeetingProcessingText.stageLabel($0).lowercased())" }
-                        ?? "Processing stopped",
+                    stage.map { "Procesado detenido mientras estaba \(MeetingProcessingText.stageLabel($0).lowercased())" }
+                        ?? "Procesado detenido",
                     systemImage: "pause.circle"
                 )
                 .foregroundStyle(.orange)
                 Spacer()
-                Button("Resume") { model.startAutomaticProcessing(meetingID: meeting.id) }
+                Button("Reanudar") { model.startAutomaticProcessing(meetingID: meeting.id) }
                     .disabled(
                         !AppModel.isEligibleForAutomaticProcessing(meeting)
                             || model.processingMeetingID != nil
@@ -551,8 +551,8 @@ struct RecordingView: View {
                 Text(session.meeting.title).font(.title2.bold())
                 if let status = model.recordingCaptureStatus {
                     VStack(alignment: .leading, spacing: 8) {
-                        captureStatusRow("Microphone", status: status.microphone)
-                        captureStatusRow("System Audio", status: status.systemAudio)
+                        captureStatusRow("Micrófono", status: status.microphone)
+                        captureStatusRow("Audio del sistema", status: status.systemAudio)
                     }
                     .padding(12)
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
@@ -609,8 +609,8 @@ struct RecordingView: View {
 
 struct MeetingDetailView: View {
     private enum TranscriptDisplayMode: String, CaseIterable, Identifiable {
-        case conversation = "Conversation"
-        case rawChannels = "Raw Channels"
+        case conversation = "Conversación"
+        case rawChannels = "Por canal"
 
         var id: Self { self }
     }
@@ -861,10 +861,10 @@ struct MeetingDetailView: View {
                     ScriptProgressSummary(progress: progress)
                 }
                 SpeakerNameProposalsView(meeting: meeting)
-                LabeledContent("Started", value: meeting.startDate.formatted(date: .long, time: .shortened))
-                LabeledContent("Duration", value: duration(meeting.duration))
+                LabeledContent("Inicio", value: meeting.startDate.formatted(date: .long, time: .shortened))
+                LabeledContent("Duración", value: duration(meeting.duration))
                 LabeledContent(
-                    "Transcription Languages",
+                    "Idiomas de transcripción",
                     value: meeting.transcriptionLocaleIdentifiers.map(languageLabel).joined(separator: " · ")
                 )
                 if meeting.requestedSystemAudioCapture,
@@ -892,15 +892,15 @@ struct MeetingDetailView: View {
                     HStack {
                         if let activity = model.transcriptionActivity {
                             ProgressView().controlSize(.small)
-                            Text("Transcribing meeting · \(transcriptionStatus(activity))")
+                            Text("Transcribiendo · \(transcriptionStatus(activity))")
                                 .foregroundStyle(.secondary)
                         } else {
                             ProgressView().controlSize(.small)
-                            Text("Analyzing meeting channels…")
+                            Text("Analizando los canales…")
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Cancel", role: .cancel) { model.cancelTranscription() }
+                        Button("Cancelar", role: .cancel) { model.cancelTranscription() }
                     }
                 } else {
                     Menu {
@@ -913,14 +913,14 @@ struct MeetingDetailView: View {
                             } label: {
                                 Label(
                                     profile.isRecommended
-                                        ? "\(profile.displayName) — Recommended"
+                                        ? "\(profile.displayName) — recomendado"
                                         : profile.displayName,
                                     systemImage: profile.isRecommended ? "checkmark.seal" : "waveform"
                                 )
                             }
                         }
                     } label: {
-                        Label("Transcribe Meeting", systemImage: "waveform.badge.magnifyingglass")
+                        Label("Transcribir reunión", systemImage: "waveform.badge.magnifyingglass")
                     }
                     .disabled(model.diarizationActivity != nil)
                     .help("Detect speech, transcribe every useful channel locally, align both timelines, and flag probable speaker playback captured by the microphone.")
@@ -994,7 +994,7 @@ struct MeetingDetailView: View {
                                     }
                                     Text(transcriptionStatus(activity))
                                         .foregroundStyle(.secondary)
-                                    Button("Cancel", role: .cancel) {
+                                    Button("Cancelar", role: .cancel) {
                                         model.cancelTranscription()
                                     }
                                 } else {
@@ -1009,7 +1009,7 @@ struct MeetingDetailView: View {
                                             } label: {
                                                 Label(
                                                     profile.isRecommended
-                                                        ? "\(profile.displayName) — Recommended"
+                                                        ? "\(profile.displayName) — recomendado"
                                                         : profile.displayName,
                                                     systemImage: profile.isRecommended ? "checkmark.seal" : "waveform"
                                                 )
@@ -1046,7 +1046,7 @@ struct MeetingDetailView: View {
                                     Text(diarizationStatus(activity.progress))
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Button("Cancel", role: .cancel) { model.cancelDiarization() }
+                                    Button("Cancelar", role: .cancel) { model.cancelDiarization() }
                                 }
                             } else {
                                 HStack {
@@ -1360,11 +1360,11 @@ struct MeetingDetailView: View {
                     }
                 }
                 Divider()
-                Text("Transcript").font(.title2.bold())
+                Text("Transcripción").font(.title2.bold())
                 if meeting.transcriptSegments.isEmpty {
-                    Text("Not transcribed").foregroundStyle(.secondary)
+                    Text("Sin transcribir").foregroundStyle(.secondary)
                 } else {
-                    Picker("Transcript view", selection: $transcriptDisplayMode) {
+                    Picker("Vista", selection: $transcriptDisplayMode) {
                         ForEach(TranscriptDisplayMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
@@ -1372,7 +1372,7 @@ struct MeetingDetailView: View {
                     .pickerStyle(.segmented)
                     if transcriptDisplayMode == .conversation, hiddenPlaybackCount > 0 {
                         Label(
-                            "\(hiddenPlaybackCount) microphone playback duplicate\(hiddenPlaybackCount == 1 ? "" : "s") hidden. Original channel evidence is preserved.",
+                            "\(hiddenPlaybackCount) duplicado\(hiddenPlaybackCount == 1 ? "" : "s") del altavoz captado\(hiddenPlaybackCount == 1 ? "" : "s") por el micrófono oculto\(hiddenPlaybackCount == 1 ? "" : "s"). El audio original de cada canal se conserva.",
                             systemImage: "checkmark.shield"
                         )
                         .font(.callout)
@@ -1443,7 +1443,7 @@ struct MeetingDetailView: View {
                                     }
                                 }
                                 .labelStyle(.iconOnly)
-                                .help("Play source audio from \(duration(segment.startTime))")
+                                .help("Escuchar el audio desde \(duration(segment.startTime))")
                                 Button("Correct Transcript", systemImage: "pencil") {
                                     transcriptEditingTarget = TranscriptEditingTarget(
                                         segment: segment,
@@ -1451,22 +1451,20 @@ struct MeetingDetailView: View {
                                     )
                                 }
                                 .labelStyle(.iconOnly)
-                                .help("Review or correct this transcript segment")
+                                .help("Revisar o corregir este fragmento")
                             }
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            if let provider = segment.providerIdentifier {
-                                Text("Provider: \(provider)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(displayedText(for: segment)).textSelection(.enabled)
+                            // The engine id is technical: shown on hover instead of on every row.
+                            Text(displayedText(for: segment))
+                                .textSelection(.enabled)
+                                .help(segment.providerIdentifier.map { "Transcrito con \($0)" } ?? "")
                             if let correction = transcriptCorrection(for: segment) {
-                                Text("Original: \(correction.originalText)")
+                                Text("Texto original: \(correction.originalText)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
-                                Button("Undo Correction", role: .destructive) {
+                                Button("Deshacer corrección", role: .destructive) {
                                     Task {
                                         await model.resetTranscriptCorrection(
                                             meetingID: meeting.id,
@@ -1481,12 +1479,12 @@ struct MeetingDetailView: View {
                     }
                 }
                 Divider()
-                Text("Notes").font(.title2.bold())
-                Text(meeting.notes.first?.text.isEmpty == false ? meeting.notes.first!.text : "No notes")
+                Text("Notas").font(.title2.bold())
+                Text(meeting.notes.first?.text.isEmpty == false ? meeting.notes.first!.text : "Sin notas")
                     .textSelection(.enabled)
                 Divider()
-                Text("Important Moments").font(.title2.bold())
-                if meeting.importantMoments.isEmpty { Text("No important moments").foregroundStyle(.secondary) }
+                Text("Momentos importantes").font(.title2.bold())
+                if meeting.importantMoments.isEmpty { Text("Sin momentos importantes").foregroundStyle(.secondary) }
                 ForEach(meeting.importantMoments) { moment in
                     Label(duration(moment.elapsedTime), systemImage: "bookmark.fill")
                 }

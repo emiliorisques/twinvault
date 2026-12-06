@@ -1203,7 +1203,7 @@ final class AppModel {
         }
 
         if !skippedChannels.isEmpty, errorMessage == nil {
-            errorMessage = "No speech was detected in \(skippedChannels.joined(separator: ", ")); that channel was safely skipped."
+            errorMessage = "No se detectó voz en: \(skippedChannels.joined(separator: ", ")). Ese canal se ha omitido sin perder nada."
         }
     }
 
@@ -1627,7 +1627,7 @@ final class AppModel {
                 guard try await containsSpeech(recording) else {
                     silentRecordingIDs.insert(recording.id)
                     report(
-                        "No speech was detected in \(recording.channel.displayName); that channel was safely skipped.",
+                        "No se detectó voz en el \(recording.channel.displayName.lowercased()). Ese canal se ha omitido sin perder nada.",
                         kind: .channelSkippedSilent
                     )
                     continue

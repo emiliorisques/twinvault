@@ -319,8 +319,8 @@ struct AudioRecordingReference: Identifiable, Codable, Equatable, Sendable {
 
         var displayName: String {
             switch self {
-            case .microphone: "Microphone"
-            case .systemAudio: "System Audio"
+            case .microphone: "Micrófono"
+            case .systemAudio: "Audio del sistema"
             }
         }
     }
