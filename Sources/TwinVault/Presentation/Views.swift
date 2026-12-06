@@ -22,6 +22,9 @@ struct MeetingsListView: View {
     @State private var showingCalendarChoice = false
     @State private var selection: AppNavigationRoute? = .home
     @State private var reviewedIDs = ReviewedMeetingPreferences.load()
+    /// Deleting asks twice: a dialog, then typing BORRAR (`DeleteMeetingConfirmation`).
+    @State private var deletionCandidate: Meeting?
+    @State private var deletionToConfirm: Meeting?
 
     private var grouped: (groups: [MeetingListGrouping.Group], tests: [Meeting]) {
         MeetingListGrouping.groups(
@@ -44,6 +47,11 @@ struct MeetingsListView: View {
             Button(testMeetingIDs.contains(meeting.id) ? "Quitar de pruebas" : "Marcar como prueba") {
                 toggleTest(meeting.id)
             }
+            Divider()
+            Button("Borrar reunión…", systemImage: "trash", role: .destructive) {
+                deletionCandidate = meeting
+            }
+            .disabled(!model.canDeleteMeeting(meeting.id))
         }
     }
 
@@ -107,6 +115,7 @@ struct MeetingsListView: View {
                             NavigationLink(value: AppNavigationRoute.upcoming(event.id)) {
                                 UpcomingEventRow(event: event)
                             }
+                            .contextMenu { AgendaEventMenu(event: event) }
                         }
                     } header: {
                         SidebarHeader(title: "Próximas · trabajo")
@@ -185,6 +194,23 @@ struct MeetingsListView: View {
         }
         .sheet(isPresented: $showingNewMeeting) { NewMeetingView() }
         .sheet(isPresented: $showingNewPerson) { NewPersonView() }
+        .confirmationDialog(
+            "¿Borrar «\(deletionCandidate?.title ?? "")»?",
+            isPresented: Binding(get: { deletionCandidate != nil }, set: { if !$0 { deletionCandidate = nil } }),
+            titleVisibility: .visible,
+            presenting: deletionCandidate
+        ) { meeting in
+            Button("Continuar…", role: .destructive) { deletionToConfirm = meeting }
+            Button("Cancelar", role: .cancel) {}
+        } message: { _ in
+            Text("Se quitará de TwinVault con su transcripción, notas y audio. Una copia irá a la Papelera del Mac.")
+        }
+        .sheet(item: $deletionToConfirm) { meeting in
+            DeleteMeetingConfirmation(meeting: meeting) {
+                if selection == .meeting(meeting.id) { selection = .home }
+                Task { await model.deleteMeeting(meetingID: meeting.id) }
+            }
+        }
         .sheet(isPresented: $showingCalendarChoice) { CalendarChoiceView() }
         .fileImporter(
             isPresented: $showingGranolaImporter,
@@ -221,6 +247,50 @@ struct MeetingsListView: View {
                 reviewedIDs = migrated
             }
         }
+    }
+}
+
+/// Second confirmation before deleting a meeting: the owner types BORRAR.
+struct DeleteMeetingConfirmation: View {
+    @Environment(\.dismiss) private var dismiss
+    let meeting: Meeting
+    let onDelete: () -> Void
+    @State private var typed = ""
+
+    static let word = "BORRAR"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Borrar reunión", systemImage: "trash").font(.title2.bold()).foregroundStyle(.red)
+            Text("«\(meeting.title)» · \(meeting.startDate.formatted(date: .long, time: .shortened))")
+                .fontWeight(.semibold)
+            Text("Desaparecerá de TwinVault: transcripción, notas, resumen y audio. Antes se guarda una carpeta con los datos y el audio en la Papelera del Mac; desde allí se puede recuperar hasta que la vacíes.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Para confirmar, escribe \(Self.word):")
+            TextField(Self.word, text: $typed)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(confirm)
+            HStack {
+                Spacer()
+                Button("Cancelar", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Borrar", role: .destructive, action: confirm)
+                    .disabled(!matches)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+    }
+
+    private var matches: Bool {
+        typed.trimmingCharacters(in: .whitespaces).uppercased() == Self.word
+    }
+
+    private func confirm() {
+        guard matches else { return }
+        dismiss()
+        onDelete()
     }
 }
 

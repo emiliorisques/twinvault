@@ -291,6 +291,7 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contextMenu { AgendaEventMenu(event: event) }
                 }
             }
         }
@@ -341,6 +342,21 @@ struct HomeView: View {
     }
 }
 
+/// Right-click menu of an agenda event: hide it, or every event with its title.
+struct AgendaEventMenu: View {
+    @Environment(AppModel.self) private var model
+    let event: UpcomingCalendarEvent
+
+    var body: some View {
+        Button("Ocultar este evento", systemImage: "eye.slash") {
+            model.hideAgendaEvent(event, allWithSameTitle: false)
+        }
+        Button("Ocultar siempre «\(event.title)»", systemImage: "eye.slash.circle") {
+            model.hideAgendaEvent(event, allWithSameTitle: true)
+        }
+    }
+}
+
 // MARK: - Calendar settings
 
 struct CalendarSettingsView: View {
@@ -360,7 +376,7 @@ struct CalendarSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Calendario de trabajo").font(.largeTitle.weight(.semibold))
-                Text("TwinVault solo lee título, hora y nombres de los asistentes. Nunca correos, y no sube nada.")
+                Text("TwinVault lee título, hora, asistentes y sus correos. Todo se queda en este Mac.")
                     .foregroundStyle(.secondary)
 
                 HomeCard(title: "1 · Outlook vía Company OS", trailing: companyOSInUse ? "En uso" : nil) {
@@ -385,6 +401,30 @@ struct CalendarSettingsView: View {
                         let chosen = model.availableCalendars.filter { model.workCalendarIDs.contains($0.id) }
                         Text(chosen.isEmpty ? "Ninguno marcado." : chosen.map(\.title).joined(separator: ", "))
                         Button("Elegir calendarios…") { showingChoice = true }
+                    }
+                }
+
+                let hidden = model.hiddenUpcomingEvents
+                if !model.hiddenAgenda.isEmpty {
+                    HomeCard(title: "Ocultas en la agenda", trailing: hidden.isEmpty ? nil : "\(hidden.count)") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("No salen en Inicio ni en la barra lateral. Puedes grabarlas igual.")
+                                .foregroundStyle(.secondary)
+                            if !model.hiddenAgenda.titles.isEmpty {
+                                Text("Siempre ocultas: " + model.hiddenAgenda.titles.sorted().joined(separator: ", "))
+                                    .font(.caption)
+                            }
+                            ForEach(hidden) { event in
+                                HStack {
+                                    Text(event.title).lineLimit(1)
+                                    Text(event.startDate.formatted(.dateTime.locale(MeetingListGrouping.spanish).weekday(.abbreviated).day().hour().minute()))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Mostrar") { model.showAgendaEvent(event) }.controlSize(.small)
+                                }
+                            }
+                            Button("Mostrar todas") { model.showAllAgendaEvents() }
+                        }
                     }
                 }
 

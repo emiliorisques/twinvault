@@ -47,7 +47,30 @@ final class AppModel {
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
     var granolaImportMessage: String?
-    private(set) var upcomingEvents: [UpcomingCalendarEvent] = []
+    /// Every event of the work agenda, hidden ones included.
+    private(set) var allUpcomingEvents: [UpcomingCalendarEvent] = []
+    /// Events the owner chose not to see (see `HiddenAgenda`).
+    private(set) var hiddenAgenda = HiddenAgendaPreferences.load()
+    /// The agenda as shown: without hidden events.
+    var upcomingEvents: [UpcomingCalendarEvent] { allUpcomingEvents.filter { !hiddenAgenda.hides($0) } }
+    var hiddenUpcomingEvents: [UpcomingCalendarEvent] { allUpcomingEvents.filter { hiddenAgenda.hides($0) } }
+
+    func hideAgendaEvent(_ event: UpcomingCalendarEvent, allWithSameTitle: Bool) {
+        if allWithSameTitle { hiddenAgenda.titles.insert(HiddenAgenda.key(for: event.title)) }
+        else { hiddenAgenda.eventIDs.insert(event.id) }
+        HiddenAgendaPreferences.save(hiddenAgenda)
+    }
+
+    func showAgendaEvent(_ event: UpcomingCalendarEvent) {
+        hiddenAgenda.eventIDs.remove(event.id)
+        hiddenAgenda.titles.remove(HiddenAgenda.key(for: event.title))
+        HiddenAgendaPreferences.save(hiddenAgenda)
+    }
+
+    func showAllAgendaEvents() {
+        hiddenAgenda = HiddenAgenda()
+        HiddenAgendaPreferences.save(hiddenAgenda)
+    }
     private(set) var availableCalendars: [CalendarSource] = []
     private(set) var upcomingSource: UpcomingSource = .none(reason: nil)
     /// Script chosen for the next recording (nil = no script).
@@ -311,7 +334,7 @@ final class AppModel {
             }.value
             switch result {
             case let .fresh(feed):
-                upcomingEvents = feed.events
+                allUpcomingEvents = feed.events
                 upcomingSource = .companyOS(updatedAt: feed.generatedAt)
                 return
             case .stale:
@@ -323,11 +346,11 @@ final class AppModel {
             }
         }
         guard !workCalendarIDs.isEmpty else {
-            upcomingEvents = []
+            allUpcomingEvents = []
             upcomingSource = .none(reason: fallbackReason)
             return
         }
-        upcomingEvents = await calendarContextProvider.upcomingEvents(
+        allUpcomingEvents = await calendarContextProvider.upcomingEvents(
             from: now, horizon: 7 * 24 * 60 * 60, calendarIDs: workCalendarIDs
         )
         upcomingSource = .macCalendars
@@ -587,7 +610,7 @@ final class AppModel {
     /// feed when it is in use, otherwise the Mac calendars marked as work.
     func calendarContext(at date: Date = .now) async -> CalendarMeetingContext? {
         if case .companyOS = upcomingSource {
-            let candidates = upcomingEvents.map {
+            let candidates = allUpcomingEvents.map {
                 CalendarEventSelector.Candidate(
                     title: $0.title, startDate: $0.startDate, endDate: $0.endDate,
                     isAllDay: false, attendeeNames: $0.attendeeNames, attendeeEmails: $0.attendeeEmails
@@ -861,6 +884,53 @@ final class AppModel {
             await load()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Whether a meeting can be deleted now: not while it records or is processed.
+    func canDeleteMeeting(_ meetingID: UUID) -> Bool {
+        activeSession?.meeting.id != meetingID
+            && transcribingMeetingID != meetingID
+            && processingMeetingID != meetingID
+    }
+
+    /// Deletes a meeting after the owner confirmed twice. Nothing is lost by
+    /// mistake: a folder with the meeting data (JSON) and a copy of its audio
+    /// goes to the macOS Trash first, and only if that works is the meeting
+    /// removed from the database and its audio files from the vault.
+    func deleteMeeting(meetingID: UUID) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard canDeleteMeeting(meetingID) else {
+            errorMessage = "No se puede borrar una reunión mientras se graba o se procesa."
+            return
+        }
+        let files = FileManager.default
+        do {
+            let staging = files.temporaryDirectory.appending(path: "TwinVault-\(UUID().uuidString)")
+            let safeTitle = String(meeting.title.map { "/:\\".contains($0) ? "-" : $0 }.prefix(80))
+            let day = meeting.startDate.formatted(.iso8601.year().month().day())
+            let folder = staging.appending(path: "TwinVault · \(safeTitle) · \(day)")
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(meeting).write(to: folder.appending(path: "reunion.json"))
+            if let source = meeting.importedSource {
+                try encoder.encode(source).write(to: folder.appending(path: "origen-importado.json"))
+            }
+            var audioFiles: [URL] = []
+            for recording in meeting.audioRecordings {
+                guard let url = try? validatedAudioURL(for: recording) else { continue }
+                try files.copyItem(at: url, to: folder.appending(path: url.lastPathComponent))
+                audioFiles.append(url)
+            }
+            try files.trashItem(at: folder, resultingItemURL: nil)
+            try? files.removeItem(at: staging)
+            try await repository.delete(id: meetingID)
+            for url in audioFiles { try? files.removeItem(at: url) }
+            await load()
+        } catch {
+            errorMessage = "No se ha borrado nada: \(error.localizedDescription)"
         }
     }
 
