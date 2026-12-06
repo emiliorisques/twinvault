@@ -891,14 +891,20 @@ final class AppModel {
     }
 
     /// «Dar por buena»: reviewed, transcript certified and queued for Core.
-    func approveMeeting(meetingID: UUID) async {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }), meeting.canBeApproved else { return }
-        meeting.approve()
+    /// Nothing is saved unless every publishable transcription version ends
+    /// up certified intact (see `Meeting.approve`). Returns whether the
+    /// approval was saved; the reason for a refusal goes to `errorMessage`.
+    @discardableResult
+    func approveMeeting(meetingID: UUID) async -> Bool {
+        guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
         do {
+            try meeting.approve()
             try await repository.save(meeting)
             await load()
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 

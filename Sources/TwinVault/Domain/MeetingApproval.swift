@@ -30,6 +30,34 @@ struct MeetingApproval: Codable, Equatable, Sendable {
     }
 }
 
+enum MeetingApprovalError: Error, Equatable, LocalizedError {
+    /// Not finished, nothing to review, already approved or still processing.
+    case notApprovable
+    /// A publishable transcription version could not be certified.
+    case transcriptNotCertifiable(versionID: UUID, reason: TranscriptReviewAttestationError)
+    /// The certification was created but does not verify against the content.
+    case attestationNotIntact(versionID: UUID)
+    /// A transcript segment on screen does not belong to a certified version.
+    case shownTranscriptNotCertified(segmentID: UUID)
+    /// Something else is changing the meeting right now (AppModel only).
+    case meetingBusy
+
+    var errorDescription: String? {
+        switch self {
+        case .notApprovable:
+            "Esta reunión no se puede dar por buena todavía."
+        case let .transcriptNotCertifiable(_, reason):
+            "No se ha dado por buena: la transcripción no se puede certificar. \(reason.localizedDescription)"
+        case .attestationNotIntact:
+            "No se ha dado por buena: la certificación de la transcripción no coincide con su contenido."
+        case .shownTranscriptNotCertified:
+            "No se ha dado por buena: parte de la transcripción visible no pertenece a una versión certificable. Vuelve a transcribir la reunión."
+        case .meetingBusy:
+            "Espera a que termine lo que se está haciendo con esta reunión antes de darla por buena."
+        }
+    }
+}
+
 enum MeetingApprovalState: Equatable, Sendable {
     case notApproved
     case approved(MeetingApproval)
@@ -59,22 +87,92 @@ extension Meeting {
         return !transcriptSegments.isEmpty || !notes.isEmpty
     }
 
-    /// Marks the meeting as given for good. Certifies the latest finished
-    /// version of each transcription that is not already certified intact
-    /// (an empty one is skipped), then records the approval, queued for Core.
+    /// The versions whose content the approval certifies: for each logical
+    /// transcription, the latest version that finished (`completed` or
+    /// `reviewed`). A later failed, cancelled or still-running attempt does
+    /// not hide the finished one the owner is actually reading.
+    var publishableTranscriptionVersions: [TranscriptionVersion] {
+        Dictionary(
+            grouping: transcriptionVersions.filter { $0.status == .completed || $0.status == .reviewed },
+            by: \.transcriptionID
+        )
+        .compactMap { $0.value.max { $0.version < $1.version } }
+        .sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    /// Marks the meeting as given for good. Certifies every publishable
+    /// transcription version that is not already certified intact, checks
+    /// that each one is intact afterwards and only then records the approval,
+    /// queued for Core.
+    ///
+    /// All or nothing: on any error the meeting is left exactly as it was, so
+    /// an approval never exists without a matching certification.
+    ///
+    /// An empty finished version (a channel with no speech) has nothing to
+    /// publish and is skipped, unless the meeting still shows transcript
+    /// segments of that recording (then the shown text would be uncertified
+    /// and approval fails). Transcript segments shown without any version
+    /// (data from before versioning) are first preserved as version 1 so they
+    /// can be certified too.
     @discardableResult
-    mutating func approve(at date: Date = .now) -> MeetingApproval {
-        let latest = Dictionary(grouping: transcriptionVersions, by: \.transcriptionID)
-            .compactMap { $0.value.max { $0.version < $1.version } }
-            .filter { $0.status == .completed || $0.status == .reviewed }
-        for version in latest {
-            if case .intact = transcriptReviewIntegrity(for: version) { continue }
-            _ = try? certifyTranscriptionReview(versionID: version.id, at: date)
+    mutating func approve(at date: Date = .now) throws -> MeetingApproval {
+        guard canBeApproved else { throw MeetingApprovalError.notApprovable }
+        var candidate = self
+        for recording in candidate.audioRecordings
+        where candidate.transcriptSegments.contains(where: { $0.sourceRecordingID == recording.id }) {
+            candidate.preserveLegacyTranscriptIfNeeded(for: recording.id)
         }
-        let approval = MeetingApproval(approvedAt: date, contentFingerprint: reviewableContentFingerprint)
-        self.approval = approval
-        updatedAt = date
+        var certified: [TranscriptionVersion] = []
+        for version in candidate.publishableTranscriptionVersions {
+            if version.segments.isEmpty {
+                let shown = candidate.transcriptSegments.contains {
+                    $0.sourceRecordingID == version.sourceRecordingID
+                        && ($0.transcriptionID == nil || $0.transcriptionID == version.transcriptionID)
+                }
+                if shown {
+                    throw MeetingApprovalError.transcriptNotCertifiable(
+                        versionID: version.id, reason: .emptyTranscript
+                    )
+                }
+                continue
+            }
+            if case .intact = candidate.transcriptReviewIntegrity(for: version) {
+                certified.append(version)
+                continue
+            }
+            do {
+                try candidate.certifyTranscriptionReview(versionID: version.id, at: date)
+            } catch let error as TranscriptReviewAttestationError {
+                throw MeetingApprovalError.transcriptNotCertifiable(versionID: version.id, reason: error)
+            }
+            guard let refreshed = candidate.transcriptionVersions.first(where: { $0.id == version.id }),
+                  case .intact = candidate.transcriptReviewIntegrity(for: refreshed) else {
+                throw MeetingApprovalError.attestationNotIntact(versionID: version.id)
+            }
+            certified.append(refreshed)
+        }
+        // Every segment the owner sees must come from a certified version.
+        let certifiedKeys = Set(certified.map { CertifiedKey(transcriptionID: $0.transcriptionID, version: $0.version) })
+        for segment in candidate.transcriptSegments {
+            guard let transcriptionID = segment.transcriptionID,
+                  let version = segment.transcriptionVersion,
+                  certifiedKeys.contains(CertifiedKey(transcriptionID: transcriptionID, version: version)) else {
+                throw MeetingApprovalError.shownTranscriptNotCertified(segmentID: segment.id)
+            }
+        }
+        let approval = MeetingApproval(
+            approvedAt: date,
+            contentFingerprint: candidate.reviewableContentFingerprint
+        )
+        candidate.approval = approval
+        candidate.updatedAt = date
+        self = candidate
         return approval
+    }
+
+    private struct CertifiedKey: Hashable {
+        let transcriptionID: UUID
+        let version: Int
     }
 
     /// Approved meetings whose content still matches and that Core has not
