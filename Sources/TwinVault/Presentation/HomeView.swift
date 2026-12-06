@@ -235,6 +235,17 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Tu semana").font(.largeTitle.weight(.semibold))
                 Text(subtitle).foregroundStyle(.secondary)
+                if model.hasIncompleteDeletion {
+                    HStack {
+                        Label(
+                            "Borrado incompleto: quedan \(model.pendingFileCleanupPaths.count) archivo(s) de reuniones borradas en el Mac.",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Reintentar") { model.retryPendingFileCleanup() }
+                    }
+                }
                 agenda
                 pending
             }

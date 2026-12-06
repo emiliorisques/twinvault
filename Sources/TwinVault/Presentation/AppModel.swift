@@ -92,6 +92,30 @@ final class AppModel {
     /// File-system operations used by deletion; tests replace them so nothing
     /// reaches the real Trash.
     var fileOperations = MeetingFileOperations.system
+    /// Files of deleted meetings that are still on disk (see
+    /// `PendingFileCleanup`). Non-empty means a deletion is not complete yet.
+    private(set) var pendingFileCleanupPaths: [String] = []
+    var hasIncompleteDeletion: Bool { !pendingFileCleanupPaths.isEmpty }
+
+    private var pendingFileCleanup: PendingFileCleanup {
+        let storeURL = vaultPaths.map { $0.root.appending(path: "pending-cleanup.json") }
+            ?? audioDirectory.appending(path: ".pending-cleanup.json")
+        var allowed = [audioDirectory]
+        if let vaultPaths { allowed.append(vaultPaths.root.appending(path: "scripts", directoryHint: .isDirectory)) }
+        return PendingFileCleanup(storeURL: storeURL, allowedDirectories: allowed)
+    }
+
+    /// Retries removing leftovers of earlier deletions. Silent: what still
+    /// fails stays listed and visible through `hasIncompleteDeletion`.
+    func retryPendingFileCleanup() {
+        let cleanup = pendingFileCleanup
+        guard !cleanup.load().isEmpty else {
+            pendingFileCleanupPaths = []
+            return
+        }
+        let remove = fileOperations.removeItem
+        pendingFileCleanupPaths = cleanup.retry(removeItem: remove)
+    }
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
     var granolaImportMessage: String?
@@ -331,6 +355,10 @@ final class AppModel {
         }
         catch { errorMessage = error.localizedDescription }
         reloadTemplates()
+        if !pendingCleanupRetried {
+            pendingCleanupRetried = true
+            retryPendingFileCleanup()
+        }
         await refreshUpcomingEvents()
         if !attendeeEmailBackfillDone {
             attendeeEmailBackfillDone = true
@@ -339,6 +367,7 @@ final class AppModel {
     }
 
     private var attendeeEmailBackfillDone = false
+    private var pendingCleanupRetried = false
 
     /// D4: fills in the attendee e-mails of past meetings (Granola imports and
     /// recordings made before 6 Dec) from the work calendar event they were
@@ -1081,8 +1110,17 @@ final class AppModel {
         }
         guard let meeting = stored ?? meetings.first(where: { $0.id == meetingID }) else { return }
         let files = FileManager.default
+        retryPendingFileCleanup()
+        // Everything personal that lives outside the database: audio files
+        // and the script notes sidecar (`scripts/<id>.json`).
+        var leftovers: [URL] = []
         do {
             let staging = files.temporaryDirectory.appending(path: "TwinVault-\(UUID().uuidString)")
+            defer {
+                // Only an empty temporary folder can be left here: the copy
+                // itself was moved to the Trash or nothing was deleted.
+                try? files.removeItem(at: staging)
+            }
             let safeTitle = String(meeting.title.map { "/:\\".contains($0) ? "-" : $0 }.prefix(80))
             let day = meeting.startDate.formatted(.iso8601.year().month().day())
             let folder = staging.appending(path: "TwinVault · \(safeTitle) · \(day)")
@@ -1094,21 +1132,51 @@ final class AppModel {
             if let source = meeting.importedSource {
                 try encoder.encode(source).write(to: folder.appending(path: "origen-importado.json"))
             }
-            var audioFiles: [URL] = []
             for recording in meeting.audioRecordings {
-                guard let url = try? validatedAudioURL(for: recording) else { continue }
+                let url: URL
+                do { url = try validatedAudioURL(for: recording) } catch {
+                    // Already gone, or a reference outside the audio folder
+                    // that is never touched: nothing to copy or remove.
+                    continue
+                }
                 try files.copyItem(at: url, to: folder.appending(path: url.lastPathComponent))
-                audioFiles.append(url)
+                leftovers.append(url)
+            }
+            if let paths = vaultPaths {
+                let script = MeetingScriptStore.progressURL(paths, meetingID: meeting.id)
+                if files.fileExists(atPath: script.path) {
+                    try files.copyItem(at: script, to: folder.appending(path: "guion.json"))
+                    leftovers.append(script)
+                }
             }
             try fileOperations.trashItem(folder)
-            try? files.removeItem(at: staging)
             try await repository.delete(id: meetingID)
             deletedMeetingIDs.insert(meetingID)
-            for url in audioFiles { try? fileOperations.removeItem(url) }
-            await load()
         } catch {
             errorMessage = "No se ha borrado nada: \(error.localizedDescription)"
+            return
         }
+
+        // The meeting is deleted and its copy is in the Trash. Remove the
+        // vault files one by one; whatever fails is recorded and retried.
+        var failed: [URL] = []
+        var failures: [String] = []
+        for url in leftovers {
+            do { try fileOperations.removeItem(url) } catch {
+                failed.append(url)
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        if !failed.isEmpty {
+            do { try pendingFileCleanup.record(failed) } catch {
+                failures.append("La lista de limpieza pendiente no se ha podido guardar: \(error.localizedDescription)")
+            }
+            pendingFileCleanupPaths = pendingFileCleanup.load()
+            errorMessage = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
+                + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. Se volverá a intentar al abrir TwinVault y en el próximo borrado. "
+                + failures.joined(separator: " ")
+        }
+        await load()
     }
 
     func runEvidenceHealthCheck(meetingID: UUID) async {

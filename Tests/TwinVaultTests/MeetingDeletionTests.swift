@@ -163,6 +163,117 @@ final class MeetingDeletionTests: XCTestCase {
     }
 }
 
+/// Codex P2-3: the script-notes sidecar goes to the Trash copy and is
+/// removed; files that cannot be removed are recorded, shown and retried.
+@MainActor
+final class MeetingDeletionCleanupTests: XCTestCase {
+    private var root: URL!
+    private var paths: VaultPaths { VaultPaths(root: root) }
+    private var trash: URL { root.appending(path: "trash") }
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appending(path: "tv-cleanup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: paths.audioDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func setUpModel(failingRemoval: Bool) async throws -> (AppModel, Meeting, URL, URL) {
+        let repository = DeletionTestRepository()
+        let model = AppModel(
+            repository: repository,
+            audio: DeletionMicrophone(),
+            systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(),
+            speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        let trash = self.trash
+        model.fileOperations = MeetingFileOperations(
+            trashItem: { url in
+                try FileManager.default.moveItem(at: url, to: trash.appending(path: url.lastPathComponent))
+            },
+            removeItem: { url in
+                if failingRemoval, url.pathExtension == "m4a" { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+        )
+        let id = UUID()
+        let recording = AudioRecordingReference(meetingID: id, relativePath: "\(id)-mic.m4a")
+        let audio = paths.audioDirectory.appending(path: recording.relativePath)
+        try Data("audio".utf8).write(to: audio)
+        let meeting = Meeting(id: id, title: "Con guion", audioRecordings: [recording], status: .completed)
+        let script = MeetingScriptStore.progressURL(paths, meetingID: id)
+        try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"notas": "privadas"}"#.utf8).write(to: script)
+        await repository.save(meeting)
+        await model.load()
+        return (model, meeting, audio, script)
+    }
+
+    func testScriptSidecarGoesToTheTrashCopyAndIsRemoved() async throws {
+        let (model, meeting, audio, script) = try await setUpModel(failingRemoval: false)
+
+        await model.deleteMeeting(meetingID: meeting.id)
+
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: script.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertNil(model.savedScriptProgress(for: meeting.id))
+        let folders = try FileManager.default.contentsOfDirectory(atPath: trash.path)
+        let copy = try FileManager.default.contentsOfDirectory(
+            atPath: trash.appending(path: try XCTUnwrap(folders.first)).path
+        )
+        XCTAssertEqual(Set(copy), ["reunion.json", "guion.json", audio.lastPathComponent])
+    }
+
+    func testFilesThatCannotBeRemovedAreRecordedShownAndRetried() async throws {
+        let (model, meeting, audio, script) = try await setUpModel(failingRemoval: true)
+
+        await model.deleteMeeting(meetingID: meeting.id)
+
+        XCTAssertFalse(model.meetings.contains { $0.id == meeting.id }, "the meeting itself is deleted")
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertEqual(model.pendingFileCleanupPaths, [audio.standardizedFileURL.path])
+        XCTAssertTrue(model.errorMessage?.contains("no está completo") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: script.path), "the sidecar was removed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+
+        // Next launch: a new model with working file operations cleans up.
+        let reopened = AppModel(
+            repository: DeletionTestRepository(),
+            audio: DeletionMicrophone(),
+            systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(),
+            speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        reopened.vaultPaths = paths
+        await reopened.load()
+        XCTAssertFalse(reopened.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(path: "pending-cleanup.json").path))
+    }
+
+    func testCleanupNeverRemovesFilesOutsideTheVaultFolders() throws {
+        let outside = root.appending(path: "outside.txt")
+        try Data("keep".utf8).write(to: outside)
+        let cleanup = PendingFileCleanup(
+            storeURL: root.appending(path: "pending-cleanup.json"),
+            allowedDirectories: [paths.audioDirectory]
+        )
+        try cleanup.record([outside])
+        let remaining = cleanup.retry { try FileManager.default.removeItem(at: $0) }
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    }
+}
+
 /// Codex P2-5: «Dar por buena» is refused while a manual diarization (or
 /// any other work) can still change what the owner reviews.
 @MainActor
