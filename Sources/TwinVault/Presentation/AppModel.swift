@@ -126,7 +126,8 @@ final class AppModel {
             pendingFileCleanupPaths = []
             return
         }
-        pendingFileCleanupPaths = cleanup.retry()
+        cleanup.retry()
+        pendingFileCleanupPaths = cleanup.displayPaths()
     }
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
@@ -1263,7 +1264,7 @@ final class AppModel {
             do { try pendingFileCleanup.record(failed) } catch {
                 failures.append("La lista de limpieza pendiente no se ha podido guardar: \(error.localizedDescription)")
             }
-            pendingFileCleanupPaths = pendingFileCleanup.load()
+            pendingFileCleanupPaths = pendingFileCleanup.displayPaths()
             errorMessage = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
                 + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. Se volverá a intentar al abrir TwinVault y en el próximo borrado. "
                 + failures.joined(separator: " ")

@@ -339,6 +339,31 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(PendingFileCleanup.removeRegularFile(named: "trampa.m4a", in: paths.audioDirectory), .refused)
     }
 
+    /// Codex r5: the allowed folder itself replaced by a link to an outside
+    /// folder. Nothing in that outside folder may be removed.
+    func testCleanupRefusesWhenTheAudioFolderItselfIsALink() throws {
+        let fm = FileManager.default
+        let vault = root.appending(path: "linked-vault")
+        let external = root.appending(path: "otra-carpeta")
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        let document = external.appending(path: "documento.m4a")
+        try Data("ajeno".utf8).write(to: document)
+        let audio = vault.appending(path: "audio")
+        try fm.createSymbolicLink(at: audio, withDestinationURL: external)
+
+        let store = vault.appending(path: "pending-cleanup.json")
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [audio])
+        try cleanup.record([audio.appending(path: "documento.m4a"), document])
+        XCTAssertEqual(cleanup.load(), ["audio/documento.m4a"], "only the relative entry; the outside path is not accepted")
+        try JSONEncoder().encode(["audio/documento.m4a", document.path]).write(to: store)
+
+        XCTAssertTrue(cleanup.retry().isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: document.path), "the outside file survives")
+        XCTAssertEqual(PendingFileCleanup.removeRegularFile(named: "documento.m4a", in: audio), .refused)
+        XCTAssertTrue(fm.fileExists(atPath: document.path))
+    }
+
     func testCleanupRemovesARegularFileInTheFolder() throws {
         let file = paths.audioDirectory.appending(path: "resto.m4a")
         try Data("x".utf8).write(to: file)
