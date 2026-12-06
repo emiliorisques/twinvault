@@ -90,9 +90,10 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
   nada.
 - Se ejecuta al abrir la app y después de cada «Dar por buena» que sale bien. Recorre la cola
   `Meeting.awaitingCoreDelivery`, de la más antigua a la más nueva.
-- Se salta las reuniones que se están borrando o ya se borraron, y lo vuelve a comprobar antes de cada una.
+- Se salta las reuniones que se están borrando, ya se borraron o tienen trabajo que no terminó al vencer el plazo de
+  un borrado (`lingeringWorkMeetingIDs`), y lo vuelve a comprobar antes de cada una.
 - Vuelve a leer cada reunión de la base antes de montar el paquete. Solo escribe los campos de entrega de la
-  aprobación, en una transacción, y solo si la aprobación guardada sigue siendo la misma (fecha y las dos huellas) y
+  aprobación, con `MeetingRepository.updateMeeting` (una transacción), y solo si la aprobación guardada sigue siendo la misma (fecha y las dos huellas) y
   sigue vigente. Si la reunión cambió o se volvió a dar por buena mientras esperaba a Core, no marca nada y la deja a
   la aprobación nueva. Un guardado de la interfaz con una copia anterior conserva lo que el emisor anotó para esa
   misma aprobación (`keepingCoreDelivery`).
