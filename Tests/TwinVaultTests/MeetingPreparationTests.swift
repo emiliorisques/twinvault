@@ -103,6 +103,54 @@ final class MeetingPreparationTests: XCTestCase {
         XCTAssertEqual(related.map(\.title), ["Clubee day zero", "Clubee pricing"])
     }
 
+    /// 6 Dec: «Mentoria 6 - Logistic WMS» showed the to-dos of another
+    /// startup's mentorship because «mentoria» and the mentor matched.
+    func testSeriesWordAndRecurringMentorDoNotStandInForTheStartup() {
+        let summary = "### Next Steps\n- Validar el fondo (David)"
+        let mentor = ["Miguel Catela", "Emilio Risques"]
+        var meetings = [
+            imported("Mentoria 5 - Packengers", daysAgo: 18, summary: "Con Miguel.\n" + summary),
+            imported("Mentoria 5 - Mettis", daysAgo: 18, summary: "Con Miguel."),
+            imported("Mentoria 4 - Nearconnect", daysAgo: 30, summary: "Con Miguel.")
+        ]
+        meetings += (0..<6).map { imported("Otra cosa \($0)", daysAgo: Double(40 + $0)) }
+        let first = MeetingPreparationBuilder.build(
+            for: event("Mentoria 6 - Logistic WMS", attendees: mentor), meetings: meetings, now: now
+        )
+        XCTAssertTrue(first.related.isEmpty)
+        XCTAssertNil(first.lastMeeting)
+        XCTAssertTrue(first.followUps.isEmpty)
+        XCTAssertEqual(first.counterpart, "Logistic WMS")
+        XCTAssertEqual(first.series.map(\.title), ["Mentoria 5 - Packengers", "Mentoria 5 - Mettis", "Mentoria 4 - Nearconnect"])
+
+        meetings.append(imported("Mentoria 3 - WMS", daysAgo: 45, summary: "### Next Steps\n- Probar el WMS con 2 clientes"))
+        let again = MeetingPreparationBuilder.build(
+            for: event("Mentoria 6 - Logistic WMS", attendees: mentor), meetings: meetings, now: now
+        )
+        XCTAssertEqual(again.lastMeeting?.title, "Mentoria 3 - WMS")
+        XCTAssertEqual(again.followUps, ["Probar el WMS con 2 clientes"])
+        XCTAssertFalse(again.series.contains { $0.title == "Mentoria 3 - WMS" })
+    }
+
+    func testCounterpartIsTheTextAfterTheSeparator() {
+        XCTAssertEqual(MeetingPreparationBuilder.counterpart(of: "Mentoria 6 - Logistic WMS"), "Logistic WMS")
+        XCTAssertEqual(MeetingPreparationBuilder.counterpart(of: "Emili <> Alex"), "Alex")
+        XCTAssertEqual(MeetingPreparationBuilder.counterpart(of: "Clubee | Integración"), "Integración")
+        XCTAssertNil(MeetingPreparationBuilder.counterpart(of: "Clubee kick-off"))
+        XCTAssertNil(MeetingPreparationBuilder.counterpart(of: "Clubee PMI"))
+    }
+
+    func testFindsOnlyTheVideoCallLinkOfAnInvitation() {
+        let notes = "Hola!\nÚnete: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0?context=x\nCódigo 123"
+        XCTAssertEqual(
+            VideoCallLink.find(in: [nil, "Sala 2", notes])?.absoluteString,
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0?context=x"
+        )
+        XCTAssertEqual(VideoCallLink.find(in: ["https://meet.google.com/abc-defg-hij", nil, nil])?.host(), "meet.google.com")
+        XCTAssertEqual(VideoCallLink.find(in: [nil, "<https://us02web.zoom.us/j/123?pwd=x>", nil])?.absoluteString, "https://us02web.zoom.us/j/123?pwd=x")
+        XCTAssertNil(VideoCallLink.find(in: [nil, "Oficina", "https://example.com/agenda"]))
+    }
+
     func testRecognisesMicrosoftCalendarAccounts() {
         XCTAssertTrue(CalendarSource.looksMicrosoft(accountTitle: "Personal", isExchange: true))
         XCTAssertTrue(CalendarSource.looksMicrosoft(accountTitle: "Outlook", isExchange: false))

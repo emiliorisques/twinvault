@@ -52,6 +52,8 @@ enum CalendarEventSelector {
         let endDate: Date
         let isAllDay: Bool
         let attendeeNames: [String]
+        /// Teams/Meet/Zoom link found in the invitation; nothing else of it is kept.
+        var callURL: URL? = nil
     }
 
     static let upcomingTolerance: TimeInterval = 10 * 60

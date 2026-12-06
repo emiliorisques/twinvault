@@ -73,7 +73,9 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
                     startDate: event.startDate,
                     endDate: event.endDate,
                     isAllDay: event.isAllDay,
-                    attendeeNames: Self.readableNames(event.attendees)
+                    attendeeNames: Self.readableNames(event.attendees),
+                    // Only the call link is extracted; location and notes are not kept.
+                    callURL: VideoCallLink.find(in: [event.url?.absoluteString, event.location, event.notes])
                 )
             )
         }

@@ -12,6 +12,7 @@ struct UpcomingEventRow: View {
 /// already in this vault. Everything is computed on this Mac.
 struct UpcomingMeetingView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
     let event: UpcomingCalendarEvent
     let meetings: [Meeting]
 
@@ -29,6 +30,7 @@ struct UpcomingMeetingView: View {
                     Text(event.attendeeNames.joined(separator: " · "))
                         .foregroundStyle(.secondary)
                 }
+                actions
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Para preparar").font(.headline)
@@ -53,6 +55,11 @@ struct UpcomingMeetingView: View {
                                 }
                             }
                         }
+                    } else if let counterpart = prep.counterpart {
+                        Text("Primera reunión con «\(counterpart)»")
+                            .fontWeight(.medium)
+                        Text("No hay reuniones anteriores que mencionen «\(counterpart)» ni a sus asistentes.")
+                            .font(.callout).foregroundStyle(.secondary)
                     } else {
                         Text("No hay reuniones anteriores que encajen. Se buscan por los nombres de los asistentes y las palabras del título.")
                             .font(.callout).foregroundStyle(.secondary)
@@ -72,23 +79,28 @@ struct UpcomingMeetingView: View {
                         Divider()
                     }
                 }
+                if !prep.series.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Otras reuniones de la misma serie").font(.headline)
+                        Text("Comparten el título o un asistente habitual, pero no «\(prep.counterpart ?? "")».")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 4)
+                    ForEach(prep.series) { meeting in
+                        NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
+                            MeetingRow(meeting: meeting)
+                        }
+                        .buttonStyle(.plain)
+                        Divider()
+                    }
+                }
                 if !prep.matchedTerms.isEmpty {
                     Text("Encontradas por: \(prep.matchedTerms.joined(separator: ", "))")
                         .font(.caption).foregroundStyle(.tertiary)
                 }
 
-                HStack {
-                    Button("Grabar ahora", systemImage: "record.circle") {
-                        let title = event.title
-                        let names = event.attendeeNames
-                        model.pendingTemplateID = model.suggestedTemplateID(for: title)
-                        Task { await model.startMeeting(title: title, contextTerms: names) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.activeSession != nil)
-                    Text("Preparado en este Mac, sin internet.").font(.caption).foregroundStyle(.secondary)
-                }
-                .padding(.top, 8)
+                Text("Preparado en este Mac, sin internet.").font(.caption).foregroundStyle(.tertiary)
+                    .padding(.top, 8)
             }
             .padding(.horizontal, 32)
             .padding(.vertical, 24)
@@ -96,6 +108,29 @@ struct UpcomingMeetingView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(event.title)
+    }
+
+    /// Join the call and start recording, right under the title.
+    private var actions: some View {
+        HStack(spacing: 10) {
+            if let url = event.callURL {
+                Button("Unirse", systemImage: "video") { openURL(url) }
+                    .help(url.host() ?? url.absoluteString)
+            }
+            Button("Grabar ahora", systemImage: "record.circle") {
+                let title = event.title
+                let names = event.attendeeNames
+                model.pendingTemplateID = model.suggestedTemplateID(for: title)
+                Task { await model.startMeeting(title: title, contextTerms: names) }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.activeSession != nil)
+            if event.callURL == nil {
+                Text("La invitación no trae enlace de videollamada.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private func inline(_ text: String) -> AttributedString {
