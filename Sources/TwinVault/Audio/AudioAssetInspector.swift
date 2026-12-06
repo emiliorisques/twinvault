@@ -44,10 +44,30 @@ actor LocalAudioAssetInspector: AudioAssetInspecting {
 
         return AudioAssetMetadata(
             sha256: try sha256(of: url),
-            mimeType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
+            mimeType: Self.mimeType(forExtension: url.pathExtension),
             byteSize: fileSize.int64Value,
             duration: duration
         )
+    }
+
+    /// MIME types of the audio formats TwinVault writes, fixed so the
+    /// stored metadata does not depend on which apps on this Mac claim an
+    /// extension in Launch Services (a test failed on another machine where
+    /// «wav» did not resolve to an audio type). Values equal what a standard
+    /// macOS reports, so metadata stored before stays identical. Other
+    /// extensions still ask UTType.
+    static let knownAudioMIMETypes: [String: String] = [
+        "m4a": "audio/x-m4a",
+        "wav": "audio/vnd.wave",
+        "aac": "audio/aac",
+        "mp3": "audio/mpeg",
+        "caf": "audio/x-caf"
+    ]
+
+    static func mimeType(forExtension pathExtension: String) -> String {
+        knownAudioMIMETypes[pathExtension.lowercased()]
+            ?? UTType(filenameExtension: pathExtension)?.preferredMIMEType
+            ?? "application/octet-stream"
     }
 
     private func sha256(of url: URL) throws -> String {

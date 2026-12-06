@@ -292,7 +292,14 @@ final class TranscriptionVersionTests: XCTestCase {
         XCTAssertEqual(metadata.sha256.count, 64)
         XCTAssertTrue(metadata.byteSize > 0)
         XCTAssertEqual(metadata.duration, 0.5, accuracy: 0.01)
-        XCTAssertTrue(metadata.mimeType.hasPrefix("audio/"))
+        XCTAssertEqual(metadata.mimeType, "audio/vnd.wave")
+    }
+
+    /// Deterministic whatever Launch Services says on the machine.
+    func testAudioMIMETypesDoNotDependOnTheMachine() {
+        XCTAssertEqual(LocalAudioAssetInspector.mimeType(forExtension: "m4a"), "audio/x-m4a")
+        XCTAssertEqual(LocalAudioAssetInspector.mimeType(forExtension: "WAV"), "audio/vnd.wave")
+        XCTAssertEqual(LocalAudioAssetInspector.mimeType(forExtension: "caf"), "audio/x-caf")
     }
 
     private func writeHalfSecondAudio(to url: URL) throws {
