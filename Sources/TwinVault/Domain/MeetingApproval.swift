@@ -14,12 +14,19 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         case pending
         /// Core confirmed it with a receipt for exactly this package.
         case sent
-        /// Core (or TwinVault's own copy of Core's checks) refused this package:
-        /// it will not be retried. The reason is in `coreRejection`.
+        /// Core (or TwinVault's own copy of Core's checks) refused the content of
+        /// this package: it is not sent again as it is. Changing the meeting and
+        /// approving it again sends a new one. The reason is in `coreRejection`.
         case rejected
+        /// Core holds another version of this meeting, or withdrew or replaced
+        /// this one (`stale_head`, `conversation_exists`, receipt `withdrawn`…):
+        /// the owner checks Company OS and sends it again. Reason in `coreRejection`.
+        case reconcile
     }
 
-    /// Why a package was refused, in Core's words (`code`), never its content.
+    /// Why a package was refused or held, in Core's words (`code`), never its
+    /// content. Also set on a `.pending` approval when TwinVault itself could
+    /// not send it (a client defect), so the reason is visible.
     struct CoreRejection: Codable, Equatable, Sendable {
         let status: Int
         let code: String

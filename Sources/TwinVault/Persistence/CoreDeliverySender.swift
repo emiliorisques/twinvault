@@ -14,8 +14,10 @@ struct CoreDeliverySettings: Equatable, Sendable {
     var ownerEmail: String?
     /// Opaque, created once per installation (Core pins it to the connection on the first package).
     var installationID: String?
-    /// The owner always tells attendees the meeting is recorded. Only then can the minutes go
-    /// (Core refuses a summary with `recording_notice = unknown`). Off until Emilio decides.
+    /// The owner always tells attendees the meeting is recorded: only the DEFAULT stored in each
+    /// new approval (`MeetingApproval.recordingNotified`). Changing it never changes what an
+    /// existing approval says. Only `notified` lets the minutes go (Core refuses a summary with
+    /// `recording_notice = unknown`). Off until Emilio decides.
     var recordingNoticeAlwaysGiven = false
 
     enum Key {
@@ -107,9 +109,21 @@ protocol CoreIntakeTransport: Sendable {
     func post(_ url: URL, body: Data, headers: [String: String]) async throws -> CoreIntakeResponse
 }
 
-/// Ephemeral session: no cookies, no cache, no credentials kept by URLSession.
+/// Refuses every redirection: the body (title, attendees, e-mails, minutes) must never be sent
+/// anywhere but the configured route, and neither must the key.
+final class CoreIntakeNoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        nil
+    }
+}
+
+/// Ephemeral session: no cookies, no cache, no credentials kept by URLSession, no redirections.
 struct URLSessionCoreIntakeTransport: CoreIntakeTransport {
     let session: URLSession
+    private let noRedirects = CoreIntakeNoRedirects()
 
     init(timeout: TimeInterval = 30) {
         let configuration = URLSessionConfiguration.ephemeral
@@ -119,7 +133,8 @@ struct URLSessionCoreIntakeTransport: CoreIntakeTransport {
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        session = URLSession(configuration: configuration)
+        configuration.urlCredentialStorage = nil
+        session = URLSession(configuration: configuration, delegate: noRedirects, delegateQueue: nil)
     }
 
     func post(_ url: URL, body: Data, headers: [String: String]) async throws -> CoreIntakeResponse {
@@ -127,8 +142,10 @@ struct URLSessionCoreIntakeTransport: CoreIntakeTransport {
         request.httpMethod = "POST"
         request.httpBody = body
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: noRedirects)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        // Belt and braces: the answer must come from exactly the configured URL.
+        guard http.url == url else { throw URLError(.redirectToNonExistentLocation) }
         var fields: [String: String] = [:]
         for (name, value) in http.allHeaderFields {
             if let name = name as? String, let value = value as? String { fields[name.lowercased()] = value }
@@ -155,26 +172,119 @@ struct CoreIntakeReceipt: Decodable, Equatable, Sendable {
     }
 }
 
+// MARK: - Where delivery state is kept
+
+/// The stored meetings, as the sender sees them. Only the delivery fields of an approval are ever
+/// written, and only while the stored approval is still the one the sender works on and the
+/// meeting's content still matches it, so an edit made while waiting for Core is never lost.
+protocol CoreDeliveryStore: Sendable {
+    /// The meeting as stored now; nil if it is gone or must not be touched (being deleted).
+    func current(_ id: UUID) async -> Meeting?
+    /// Applies `change` to the stored approval if it is still `.approved` with identity
+    /// `expected`; `change` may refuse by returning false. Returns whether it was saved.
+    func updateDelivery(
+        _ id: UUID, expected: MeetingApproval.CoreIdentity, _ change: @Sendable (inout MeetingApproval) -> Bool
+    ) async throws -> Bool
+}
+
+extension MeetingApproval {
+    /// What identifies one approval: a new «Dar por buena» or a content change gives another.
+    struct CoreIdentity: Equatable, Sendable {
+        let approvedAt: Date
+        let contentFingerprint: String
+        let payloadFingerprint: String?
+    }
+
+    var coreIdentity: CoreIdentity {
+        CoreIdentity(approvedAt: approvedAt, contentFingerprint: contentFingerprint, payloadFingerprint: payloadFingerprint)
+    }
+
+    /// This approval with the delivery fields of `stored` when both are the same approval. A save
+    /// from the interface made with an older copy must not undo what the sender recorded.
+    func keepingCoreDelivery(of stored: MeetingApproval?) -> MeetingApproval {
+        guard let stored, stored.coreIdentity == coreIdentity else { return self }
+        var merged = self
+        merged.coreDelivery = stored.coreDelivery
+        merged.sentToCoreAt = stored.sentToCoreAt
+        merged.corePackage = stored.corePackage
+        merged.corePublicationID = stored.corePublicationID
+        merged.supersedesCorePublicationID = stored.supersedesCorePublicationID
+        merged.coreRejection = stored.coreRejection
+        return merged
+    }
+}
+
+extension Meeting {
+    /// The approval, if it is current (`.approved`) and has `identity`.
+    func currentApproval(_ identity: MeetingApproval.CoreIdentity) -> MeetingApproval? {
+        guard case let .approved(approval) = approvalState, approval.coreIdentity == identity else { return nil }
+        return approval
+    }
+}
+
+/// The app's store: the repository's atomic update, never for a meeting being deleted (a row
+/// already deleted is never recreated either).
+struct RepositoryCoreDeliveryStore: CoreDeliveryStore {
+    let repository: any MeetingRepository
+    let isBlocked: @Sendable (UUID) async -> Bool
+
+    func current(_ id: UUID) async -> Meeting? {
+        guard !(await isBlocked(id)) else { return nil }
+        return try? await repository.meeting(id: id)
+    }
+
+    func updateDelivery(
+        _ id: UUID, expected: MeetingApproval.CoreIdentity, _ change: @Sendable (inout MeetingApproval) -> Bool
+    ) async throws -> Bool {
+        guard !(await isBlocked(id)) else { return false }
+        do {
+            // Refusing throws, so the transaction saves nothing.
+            _ = try await repository.updateMeeting(id: id) { meeting in
+                guard var approval = meeting.currentApproval(expected), change(&approval) else {
+                    throw CoreDeliveryUnchanged()
+                }
+                meeting.approval = approval
+            }
+            return true
+        } catch is CoreDeliveryUnchanged {
+            return false
+        } catch MeetingRepositoryError.meetingNotFound {
+            return false
+        }
+    }
+}
+
+/// Thrown inside `updateMeeting` to leave the stored meeting as it is.
+struct CoreDeliveryUnchanged: Error {}
+
 // MARK: - The sender
 
 /// Drains the queue of approved meetings to Core, oldest first.
 ///
 /// - Off unless configured (`CoreDeliverySettings`) and the key is in the Keychain.
-/// - Each meeting's package is built once, frozen in its approval and saved BEFORE the first
-///   attempt: retries send the same bytes and idempotency key, so Core answers 200 with the same
-///   receipt instead of creating a second version (idempotency by digest).
-/// - `.sent` only with Core's receipt for this exact digest and meeting.
-/// - No answer, timeouts and 5xx: retried with growing waits, then left pending for the next drain.
-/// - 4xx about the package: marked `.rejected` with Core's code, never retried.
-/// - 401 (key), 404 (intake switched off) and 429 (rate) stop the drain and leave the meeting pending.
+/// - Each meeting is read again from the store before anything is built or recorded; only the
+///   delivery fields of its approval are written, and only if the approval is still the same.
+/// - The package is built once, frozen in the approval and saved BEFORE the first attempt: retries
+///   send the same bytes and idempotency key, so Core answers 200 with the same receipt instead of
+///   creating a second version (idempotency by digest).
+/// - `.sent` only with Core's receipt for this digest and meeting in state `current`; `withdrawn`
+///   or `superseded` need the owner (`.reconcile`).
+/// - Core's answer is classified by its code (`CoreIntakeAnswer`): content refused → `.rejected`;
+///   key, installation or configuration → stop, still pending; head or state conflicts →
+///   `.reconcile` (the owner can send again); TwinVault's own defect → stop, still pending, with
+///   the reason shown; no answer, timeout and 5xx → retried with growing waits.
+/// - Redirections are refused: nothing is sent anywhere but the configured route.
 struct CoreDeliverySender: Sendable {
     enum StopReason: Equatable, Sendable {
         case finished
         case disabled
         case invalidCredentials
+        case configuration(code: String)
+        case clientDefect(code: String)
         case intakeUnavailable
         case rateLimited(retryAfter: TimeInterval?)
         case unreachable
+        case redirected
         case unexpectedReceipt
         case saveFailed
     }
@@ -182,6 +292,9 @@ struct CoreDeliverySender: Sendable {
     struct Report: Equatable, Sendable {
         var sent: [UUID] = []
         var rejected: [UUID: String] = [:]
+        var reconcile: [UUID: String] = [:]
+        /// Changed or re-approved while it was being sent: left to the new approval.
+        var changedMeanwhile: [UUID] = []
         var stop: StopReason = .finished
     }
 
@@ -219,79 +332,111 @@ struct CoreDeliverySender: Sendable {
                       identity: CorePackageIdentity(connectionID: connection, installationID: installation, ownerEmail: owner))
     }
 
-    /// - Parameter skipping: meetings that must not be sent now (for example, being deleted).
-    ///   `skipping` is read again before each meeting, so one marked mid-drain is left alone.
+    /// - Parameters:
+    ///   - meetings: where the queue comes from (order and candidates); every meeting is read again
+    ///     from `store` before it is used.
+    ///   - skipping: meetings that must not be sent now (being deleted), read before each one.
     func drain(
-        _ meetings: [Meeting], skipping: @Sendable () async -> Set<UUID> = { [] },
-        save: @Sendable (Meeting) async throws -> Void
+        _ meetings: [Meeting], store: any CoreDeliveryStore, skipping: @Sendable () async -> Set<UUID> = { [] }
     ) async -> Report {
         var report = Report()
         guard let active else { report.stop = .disabled; return report }
         let builder = CoreCommunicationPackageBuilder(identity: active.identity)
 
-        for original in Meeting.awaitingCoreDelivery(meetings) {
-            if await skipping().contains(original.id) { continue }
-            var meeting = original
-            guard var approval = meeting.approval else { continue }
+        for candidate in Meeting.awaitingCoreDelivery(meetings) {
+            if await skipping().contains(candidate.id) { continue }
+            guard let meeting = await store.current(candidate.id),
+                  case let .approved(approval) = meeting.approvalState, approval.coreDelivery == .pending else { continue }
+            let identity = approval.coreIdentity
 
             // 1. Freeze the package (once) and save it before anything leaves the Mac.
-            if approval.corePackage == nil {
+            let sealed: CoreSealedPackage
+            if let frozen = approval.corePackage {
+                sealed = frozen
+            } else {
+                let built: Result<CoreSealedPackage, CorePackageProblem>
                 do {
-                    let package = try builder.build(
-                        meeting: meeting, now: now(),
-                        recordingNotice: settings.recordingNoticeAlwaysGiven ? .notified : .unknown
-                    )
-                    approval.corePackage = try package.sealed()
+                    built = .success(try builder.build(meeting: meeting, now: now()).sealed())
                 } catch let error as CorePackageBuildError {
-                    approval.coreDelivery = .rejected
-                    approval.coreRejection = .init(status: 0, code: error.code, at: now())
+                    built = .failure(.init(status: 0, code: error.code))
                 } catch let rejection as CorePackageRejection {
-                    approval.coreDelivery = .rejected
-                    approval.coreRejection = .init(status: rejection.status, code: rejection.code, at: now())
+                    built = .failure(.init(status: rejection.status, code: rejection.code))
                 } catch {
-                    approval.coreDelivery = .rejected
-                    approval.coreRejection = .init(status: 0, code: "local_build_failed", at: now())
+                    built = .failure(.init(status: 0, code: "local_build_failed"))
                 }
-                meeting.approval = approval
-                do { try await save(meeting) } catch { report.stop = .saveFailed; return report }
-                if approval.coreDelivery == .rejected {
-                    report.rejected[meeting.id] = approval.coreRejection?.code
+                switch built {
+                case let .success(package):
+                    sealed = package
+                    let saved: Bool
+                    do {
+                        saved = try await store.updateDelivery(meeting.id, expected: identity) {
+                            guard $0.coreDelivery == .pending, $0.corePackage == nil else { return false }
+                            $0.corePackage = package
+                            return true
+                        }
+                    } catch { report.stop = .saveFailed; return report }
+                    guard saved else { report.changedMeanwhile.append(meeting.id); continue }
+                case let .failure(problem):
+                    guard await record(.rejected, problem, meeting.id, identity, store: store, report: &report) else { return report }
                     continue
                 }
             }
-            guard let sealed = approval.corePackage else { continue }
 
             // 2. TwinVault's copy of Core's checks: never send what Core must refuse.
             do {
                 _ = try CorePackageValidator.validate(body: sealed.body, idempotencyHeader: sealed.idempotencyKey)
             } catch {
                 let rejection = error as? CorePackageRejection ?? CorePackageRejection(400, "schema_invalid")
-                if let stop = await markRejected(&meeting, status: rejection.status, code: rejection.code, save: save, report: &report) {
-                    report.stop = stop
-                    return report
-                }
+                guard await record(.rejected, .init(status: rejection.status, code: rejection.code), meeting.id, identity,
+                                   store: store, report: &report) else { return report }
                 continue
             }
 
             // 3. Send, retrying only what may succeed later.
-            let outcome = await send(sealed, to: active)
-            switch outcome {
+            switch await send(sealed, to: active) {
             case let .accepted(receipt):
                 guard receipt.manifestSHA256 == sealed.manifestSHA256, receipt.conversationID == meeting.id else {
                     report.stop = .unexpectedReceipt
                     return report
                 }
-                approval = meeting.approval ?? approval
-                approval.coreDelivery = .sent
-                approval.sentToCoreAt = now()
-                approval.corePublicationID = receipt.publicationID
-                approval.coreRejection = nil
-                meeting.approval = approval
-                do { try await save(meeting) } catch { report.stop = .saveFailed; return report }
-                report.sent.append(meeting.id)
-            case let .rejected(status, code):
-                if let stop = await markRejected(&meeting, status: status, code: code, save: save, report: &report) {
-                    report.stop = stop
+                guard receipt.state == "current" else {
+                    // Core holds this package but it was withdrawn or replaced there: the owner decides.
+                    guard ["withdrawn", "superseded"].contains(receipt.state) else {
+                        report.stop = .unexpectedReceipt
+                        return report
+                    }
+                    guard await record(.reconcile, .init(status: 200, code: "receipt_" + receipt.state),
+                                       meeting.id, identity, store: store, report: &report, publication: receipt.publicationID)
+                    else { return report }
+                    continue
+                }
+                let sentAt = now()
+                let saved: Bool
+                do {
+                    saved = try await store.updateDelivery(meeting.id, expected: identity) {
+                        guard $0.coreDelivery == .pending, $0.corePackage == sealed else { return false }
+                        $0.coreDelivery = .sent
+                        $0.sentToCoreAt = sentAt
+                        $0.corePublicationID = receipt.publicationID
+                        $0.coreRejection = nil
+                        return true
+                    }
+                } catch { report.stop = .saveFailed; return report }
+                if saved { report.sent.append(meeting.id) } else { report.changedMeanwhile.append(meeting.id) }
+            case let .answer(status, code):
+                switch CoreIntakeAnswer.classify(status: status, code: code) {
+                case .contentRefused:
+                    guard await record(.rejected, .init(status: status, code: code), meeting.id, identity,
+                                       store: store, report: &report) else { return report }
+                case .reconcile:
+                    guard await record(.reconcile, .init(status: status, code: code), meeting.id, identity,
+                                       store: store, report: &report) else { return report }
+                case .clientDefect:
+                    _ = await record(.pending, .init(status: status, code: code), meeting.id, identity, store: store, report: &report)
+                    report.stop = .clientDefect(code: code)
+                    return report
+                case .configuration:
+                    report.stop = status == 401 ? .invalidCredentials : .configuration(code: code)
                     return report
                 }
             case let .stop(reason):
@@ -302,20 +447,44 @@ struct CoreDeliverySender: Sendable {
         return report
     }
 
-    private func markRejected(
-        _ meeting: inout Meeting, status: Int, code: String,
-        save: @Sendable (Meeting) async throws -> Void, report: inout Report
-    ) async -> StopReason? {
-        meeting.approval?.coreDelivery = .rejected
-        meeting.approval?.coreRejection = .init(status: status, code: code, at: now())
-        do { try await save(meeting) } catch { return .saveFailed }
-        report.rejected[meeting.id] = code
-        return nil
+    struct CorePackageProblem: Error, Sendable {
+        let status: Int
+        let code: String
+    }
+
+    /// Records a problem on the stored approval. Returns false (and sets the stop) only when the
+    /// store fails; an approval that changed meanwhile is just reported.
+    private func record(
+        _ state: MeetingApproval.CoreDelivery, _ problem: CorePackageProblem, _ id: UUID,
+        _ identity: MeetingApproval.CoreIdentity, store: any CoreDeliveryStore, report: inout Report,
+        publication: UUID? = nil
+    ) async -> Bool {
+        let at = now()
+        let saved: Bool
+        do {
+            saved = try await store.updateDelivery(id, expected: identity) {
+                guard $0.coreDelivery == .pending else { return false }
+                $0.coreDelivery = state
+                $0.coreRejection = .init(status: problem.status, code: problem.code, at: at)
+                if let publication { $0.corePublicationID = publication }
+                return true
+            }
+        } catch {
+            report.stop = .saveFailed
+            return false
+        }
+        guard saved else { report.changedMeanwhile.append(id); return true }
+        switch state {
+        case .rejected: report.rejected[id] = problem.code
+        case .reconcile: report.reconcile[id] = problem.code
+        case .pending, .sent: break
+        }
+        return true
     }
 
     enum Outcome: Equatable {
         case accepted(CoreIntakeReceipt)
-        case rejected(status: Int, code: String)
+        case answer(status: Int, code: String)
         case stop(StopReason)
     }
 
@@ -332,6 +501,8 @@ struct CoreDeliverySender: Sendable {
                 response = try await transport.post(active.url, body: sealed.body, headers: headers)
             } catch is CancellationError {
                 return .stop(.unreachable)
+            } catch let error as URLError where error.code == .redirectToNonExistentLocation {
+                return .stop(.redirected)
             } catch {
                 if attempt < retry.maxAttempts, (try? await sleep(retry.delay(afterAttempt: attempt))) != nil { continue }
                 return .stop(.unreachable)
@@ -342,8 +513,8 @@ struct CoreDeliverySender: Sendable {
                     return .stop(.unexpectedReceipt)
                 }
                 return .accepted(receipt)
-            case 401:
-                return .stop(.invalidCredentials)
+            case 300...399:
+                return .stop(.redirected)
             case 404:
                 return .stop(.intakeUnavailable)
             case 429:
@@ -352,7 +523,7 @@ struct CoreDeliverySender: Sendable {
                 if attempt < retry.maxAttempts, (try? await sleep(retry.delay(afterAttempt: attempt))) != nil { continue }
                 return .stop(.unreachable)
             case 400...499:
-                return .rejected(status: response.status, code: Self.code(in: response.body) ?? "http_\(response.status)")
+                return .answer(status: response.status, code: Self.code(in: response.body) ?? "http_\(response.status)")
             default:
                 return .stop(.unexpectedReceipt)
             }

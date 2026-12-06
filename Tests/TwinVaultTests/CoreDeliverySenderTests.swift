@@ -82,12 +82,12 @@ final class FakeCoreServer: @unchecked Sendable {
         }
     }
 
-    static func receipt(for result: CorePackageValidator.Result, digest: String? = nil) -> Data {
+    static func receipt(for result: CorePackageValidator.Result, digest: String? = nil, state: String = "current") -> Data {
         let conversation = result.document["origin"]?["conversation_id"]
         guard case let .string(conversationID)? = conversation else { return Data() }
         return try! JSONSerialization.data(withJSONObject: [
             "publication_id": UUID().uuidString.lowercased(), "conversation_id": conversationID, "version": 1,
-            "state": "current", "manifest_sha256": digest ?? result.manifestSHA256,
+            "state": state, "manifest_sha256": digest ?? result.manifestSHA256,
             "received_at": "2026-12-06T10:00:00Z", "replayed": false,
         ])
     }
@@ -150,13 +150,37 @@ struct MemoryKeyStore: CoreIntakeKeyStoring {
     func key(for connectionID: UUID) -> String? { keys[connectionID] }
 }
 
-/// Saved meetings, as the repository would keep them.
-actor SavedMeetings {
+/// Saved meetings, as the repository would keep them; the sender's store.
+actor SavedMeetings: CoreDeliveryStore {
     private(set) var byID: [UUID: Meeting] = [:]
+    /// Writes made by the sender.
     private(set) var saves = 0
-    func save(_ meeting: Meeting) { byID[meeting.id] = meeting; saves += 1 }
+    func put(_ meeting: Meeting) { byID[meeting.id] = meeting }
+    func putIfMissing(_ meetings: [Meeting]) { for meeting in meetings where byID[meeting.id] == nil { byID[meeting.id] = meeting } }
+    func edit(_ id: UUID, _ change: (inout Meeting) -> Void) { if var meeting = byID[id] { change(&meeting); byID[id] = meeting } }
     func all() -> [Meeting] { Array(byID.values) }
     func meeting(_ id: UUID) -> Meeting? { byID[id] }
+
+    func current(_ id: UUID) async -> Meeting? { byID[id] }
+    func updateDelivery(
+        _ id: UUID, expected: MeetingApproval.CoreIdentity, _ change: @Sendable (inout MeetingApproval) -> Bool
+    ) async throws -> Bool {
+        guard var meeting = byID[id], var approval = meeting.currentApproval(expected), change(&approval) else { return false }
+        meeting.approval = approval
+        byID[id] = meeting
+        saves += 1
+        return true
+    }
+}
+
+/// Runs `before` ahead of each request: what the owner does while the sender waits for Core.
+struct HookedTransport: CoreIntakeTransport {
+    let inner: any CoreIntakeTransport
+    let before: @Sendable () async -> Void
+    func post(_ url: URL, body: Data, headers: [String: String]) async throws -> CoreIntakeResponse {
+        await before()
+        return try await inner.post(url, body: body, headers: headers)
+    }
 }
 
 final class CoreDeliverySenderTests: XCTestCase {
@@ -189,11 +213,15 @@ final class CoreDeliverySenderTests: XCTestCase {
         )
     }
 
-    private func sender(_ settings: CoreDeliverySettings? = nil, keys: [UUID: String]? = nil) -> CoreDeliverySender {
+    private func sender(
+        _ settings: CoreDeliverySettings? = nil, keys: [UUID: String]? = nil,
+        before: (@Sendable () async -> Void)? = nil
+    ) -> CoreDeliverySender {
+        let transport: any CoreIntakeTransport = URLSessionCoreIntakeTransport(timeout: 5)
         var sender = CoreDeliverySender(
             settings: settings ?? self.settings(),
             keys: MemoryKeyStore(keys: keys ?? [Self.connection: Self.token]),
-            transport: URLSessionCoreIntakeTransport(timeout: 5)
+            transport: before.map { HookedTransport(inner: transport, before: $0) } ?? transport
         )
         let log = sleeps
         sender.sleep = { log.add($0) }
@@ -233,8 +261,13 @@ final class CoreDeliverySenderTests: XCTestCase {
         return try XCTUnwrap(meeting)
     }
 
-    private func drain(_ sender: CoreDeliverySender, _ meetings: [Meeting], into store: SavedMeetings) async -> CoreDeliverySender.Report {
-        await sender.drain(meetings) { await store.save($0) }
+    /// The meetings are in the store (as in the repository) and the sender reads them from there.
+    private func drain(
+        _ sender: CoreDeliverySender, _ meetings: [Meeting], into store: SavedMeetings,
+        skipping: @escaping @Sendable () async -> Set<UUID> = { [] }
+    ) async -> CoreDeliverySender.Report {
+        await store.putIfMissing(meetings)
+        return await sender.drain(meetings, store: store, skipping: skipping)
     }
 
     // MARK: Off by default
@@ -351,24 +384,24 @@ final class CoreDeliverySenderTests: XCTestCase {
     func testPackageRejectionsAreMarkedWithTheirReasonAndNotRetried() async throws {
         let store = SavedMeetings()
         let refused = meeting(start: 0), next = meeting(start: 5_000)
-        server.enqueue({ _ in FakeCoreServer.problem(422, "owner_not_participant") })
+        server.enqueue({ _ in FakeCoreServer.problem(422, "quote_invalid") })
         let report = await drain(sender(), [refused, next], into: store)
 
         XCTAssertEqual(report.stop, .finished)
-        XCTAssertEqual(report.rejected, [refused.id: "owner_not_participant"])
+        XCTAssertEqual(report.rejected, [refused.id: "quote_invalid"])
         XCTAssertEqual(report.sent, [next.id])
         XCTAssertEqual(server.requests.count, 2)
         let saved = try await unwrap(store, refused.id).approval!
         XCTAssertEqual(saved.coreDelivery, .rejected)
-        XCTAssertEqual(saved.coreRejection?.code, "owner_not_participant")
+        XCTAssertEqual(saved.coreRejection?.code, "quote_invalid")
         XCTAssertEqual(saved.coreRejection?.status, 422)
         let refusedMeeting = try await unwrap(store, refused.id)
         XCTAssertTrue(Meeting.awaitingCoreDelivery([refusedMeeting]).isEmpty)
 
         // A rejection whose body is not Core's shape keeps a neutral code, never the text.
-        server.enqueue({ _ in .init(status: 409, body: Data("<html>whatever</html>".utf8)) })
+        server.enqueue({ _ in .init(status: 422, body: Data("<html>whatever</html>".utf8)) })
         let other = await drain(sender(), [meeting(start: 9_000)], into: store)
-        XCTAssertEqual(other.rejected.values.first, "http_409")
+        XCTAssertEqual(other.rejected.values.first, "http_422")
     }
 
     func testKeyIntakeAndRateProblemsStopTheDrainAndLeaveMeetingsPending() async throws {
@@ -419,11 +452,11 @@ final class CoreDeliverySenderTests: XCTestCase {
     func testMeetingsBeingDeletedAreNotSent() async throws {
         let store = SavedMeetings()
         let deleting = meeting(start: 0), kept = meeting(start: 5_000)
-        let report = await sender().drain([deleting, kept], skipping: { [deleting.id] }) { await store.save($0) }
+        let report = await drain(sender(), [deleting, kept], into: store, skipping: { [deleting.id] })
         XCTAssertEqual(report.sent, [kept.id])
         XCTAssertEqual(server.requests.count, 1)
-        let untouched = await store.meeting(deleting.id)
-        XCTAssertNil(untouched)
+        let untouched = try await unwrap(store, deleting.id)
+        XCTAssertEqual(untouched, deleting)
     }
 
     func testTheKeyNeverReachesTheSavedMeeting() async throws {
@@ -446,5 +479,189 @@ final class CoreDeliverySenderTests: XCTestCase {
         XCTAssertFalse(CoreIntakeKeyFormat.isValid("coos_ci.0B7A5A2E-8A3E-4D7C-9F00-1E2D3C4B5A69." + String(repeating: "x", count: 40)))
         XCTAssertFalse(CoreIntakeKeyFormat.isValid("coos_ci.0b7a5a2e-8a3e-4d7c-9f00-1e2d3c4b5a69.short"))
         XCTAssertFalse(CoreIntakeKeyFormat.isValid("coos_svc.0b7a5a2e-8a3e-4d7c-9f00-1e2d3c4b5a69." + String(repeating: "x", count: 40)))
+    }
+
+    // MARK: Codex r1
+
+    func testAnEditMadeWhileWaitingForCoreIsKept() async throws {
+        let store = SavedMeetings()
+        let pending = meeting()
+        let edited = Date(timeIntervalSince1970: 1_900_000_000)
+        let report = await drain(sender(before: { await store.edit(pending.id) { $0.updatedAt = edited } }), [pending], into: store)
+        XCTAssertEqual(report.sent, [pending.id])
+        let saved = try await unwrap(store, pending.id)
+        XCTAssertEqual(saved.updatedAt, edited, "the sender writes only the delivery fields")
+        XCTAssertEqual(saved.approval?.coreDelivery, .sent)
+    }
+
+    func testAChangeOrNewApprovalWhileWaitingIsNotMarkedSent() async throws {
+        // A note added while waiting: the approval no longer holds, so nothing is recorded on it.
+        let store = SavedMeetings()
+        let changed = meeting()
+        let note = MeetingNote(meetingID: changed.id, text: "Añadida mientras se enviaba")
+        let report = await drain(sender(before: { await store.edit(changed.id) { $0.notes.append(note) } }), [changed], into: store)
+        XCTAssertEqual(report.changedMeanwhile, [changed.id])
+        XCTAssertTrue(report.sent.isEmpty)
+        let saved = try await unwrap(store, changed.id)
+        XCTAssertEqual(saved.notes.last, note)
+        XCTAssertEqual(saved.approval?.coreDelivery, .pending)
+        guard case .changedAfterApproval = saved.approvalState else { return XCTFail("still approved") }
+
+        // Approved again while waiting: the new approval is left pending, for the next drain.
+        let other = SavedMeetings()
+        let reapproved = meeting(start: 5_000)
+        let later = Date(timeIntervalSince1970: 30_000)
+        let second = await drain(sender(before: {
+            await other.edit(reapproved.id) { $0.approval = nil; _ = try? $0.approve(at: later) }
+        }), [reapproved], into: other)
+        XCTAssertEqual(second.changedMeanwhile, [reapproved.id])
+        let fresh = try await unwrap(other, reapproved.id)
+        XCTAssertEqual(fresh.approval?.approvedAt, later)
+        XCTAssertEqual(fresh.approval?.coreDelivery, .pending)
+        XCTAssertNil(fresh.approval?.corePackage)
+    }
+
+    func testAnOlderCopySavedLaterKeepsTheDeliveryOfTheSameApproval() throws {
+        var older = meeting()
+        var stored = older
+        stored.approval?.coreDelivery = .sent
+        stored.approval?.corePublicationID = UUID()
+        older.notes = []   // the interface saves its copy taken before the receipt
+        let merged = try XCTUnwrap(older.approval?.keepingCoreDelivery(of: stored.approval))
+        XCTAssertEqual(merged.coreDelivery, .sent)
+        XCTAssertEqual(merged.corePublicationID, stored.approval?.corePublicationID)
+
+        // A different approval keeps its own (pending) delivery.
+        var reapproved = older
+        reapproved.approval = nil
+        try reapproved.approve(at: Date(timeIntervalSince1970: 99_000))
+        XCTAssertEqual(reapproved.approval?.keepingCoreDelivery(of: stored.approval).coreDelivery, .pending)
+    }
+
+    func testRepositoryUpdatesOnlyWhatTheChangeAllows() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("core-delivery-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try SQLiteMeetingRepository(paths: VaultPaths(root: root))
+        let pending = meeting()
+        try await repository.save(pending)
+        let store = RepositoryCoreDeliveryStore(repository: repository, isBlocked: { _ in false })
+        let identity = try XCTUnwrap(pending.approval?.coreIdentity)
+        let saved = try await store.updateDelivery(pending.id, expected: identity) { $0.coreDelivery = .sent; return true }
+        XCTAssertTrue(saved)
+        let reread = try await repository.meeting(id: pending.id)
+        XCTAssertEqual(reread?.approval?.coreDelivery, .sent)
+        let wrong = MeetingApproval.CoreIdentity(approvedAt: .distantPast, contentFingerprint: "x", payloadFingerprint: nil)
+        let refused = try await store.updateDelivery(pending.id, expected: wrong) { $0.coreDelivery = .rejected; return true }
+        XCTAssertFalse(refused)
+        let blocked = RepositoryCoreDeliveryStore(repository: repository, isBlocked: { _ in true })
+        let none = await blocked.current(pending.id)
+        XCTAssertNil(none)
+        let blockedWrite = try await blocked.updateDelivery(pending.id, expected: identity) { _ in true }
+        XCTAssertFalse(blockedWrite)
+    }
+
+    func testRedirectionsAreRefusedAndTheOtherServerGetsNothing() async throws {
+        let elsewhere = try FakeCoreServer()
+        defer { elsewhere.stop() }
+        for status in [307, 308, 302] {
+            let store = SavedMeetings()
+            let target = elsewhere.url.absoluteString
+            server.enqueue({ _ in .init(status: status, headers: ["Location": target]) })
+            let report = await drain(sender(), [meeting()], into: store)
+            XCTAssertEqual(report.stop, .redirected, "\(status)")
+            let saved = await store.all()
+            XCTAssertTrue(saved.allSatisfy { $0.approval?.coreDelivery == .pending })
+        }
+        XCTAssertTrue(elsewhere.requests.isEmpty)
+    }
+
+    func testAReceiptForAWithdrawnOrReplacedVersionNeedsTheOwner() async throws {
+        for state in ["withdrawn", "superseded"] {
+            let store = SavedMeetings()
+            let pending = meeting(), next = meeting(start: 5_000)
+            server.enqueue({ request in
+                let result = try! CorePackageValidator.validate(body: request.body)
+                return .init(status: 200, body: FakeCoreServer.receipt(for: result, state: state))
+            })
+            let report = await drain(sender(), [pending, next], into: store)
+            XCTAssertEqual(report.reconcile, [pending.id: "receipt_" + state])
+            XCTAssertEqual(report.sent, [next.id])
+            let saved = try await unwrap(store, pending.id).approval!
+            XCTAssertEqual(saved.coreDelivery, .reconcile)
+            XCTAssertNotNil(saved.corePublicationID)
+            XCTAssertNil(saved.sentToCoreAt)
+            XCTAssertTrue(MeetingApprovalBar.canSendAgain(saved))
+        }
+        // Any other state is not understood: stop, nothing recorded.
+        let store = SavedMeetings()
+        let odd = meeting()
+        server.enqueue({ request in
+            .init(status: 201, body: FakeCoreServer.receipt(for: try! CorePackageValidator.validate(body: request.body), state: "draft"))
+        })
+        let report = await drain(sender(), [odd], into: store)
+        XCTAssertEqual(report.stop, .unexpectedReceipt)
+        let untouched = try await unwrap(store, odd.id)
+        XCTAssertEqual(untouched.approval?.coreDelivery, .pending)
+    }
+
+    func testCoreConflictsAreLeftToReconcileAndTheRestContinues() async throws {
+        for code in ["stale_head", "conversation_exists", "comms_state_changed"] {
+            let store = SavedMeetings()
+            let held = meeting(), next = meeting(start: 5_000)
+            server.enqueue({ _ in FakeCoreServer.problem(409, code) })
+            let report = await drain(sender(), [held, next], into: store)
+            XCTAssertEqual(report.reconcile, [held.id: code])
+            XCTAssertEqual(report.sent, [next.id])
+            let saved = try await unwrap(store, held.id).approval!
+            XCTAssertEqual(saved.coreDelivery, .reconcile)
+            XCTAssertFalse(MeetingApprovalBar.coreDeliveryText(saved).contains("No se reintentará"))
+        }
+    }
+
+    func testConfigurationProblemsStopAndKeepThePackagePending() async throws {
+        for (status, code) in [(403, "owner_not_participant"), (403, "installation_mismatch"), (403, "comms_forbidden"), (422, "approval_mismatch")] {
+            let store = SavedMeetings()
+            let before = server.requests.count
+            server.enqueue({ _ in FakeCoreServer.problem(status, code) })
+            let report = await drain(sender(), [meeting(), meeting(start: 5_000)], into: store)
+            XCTAssertEqual(report.stop, .configuration(code: code))
+            XCTAssertEqual(server.requests.count - before, 1)
+            let saved = await store.all()
+            XCTAssertTrue(saved.allSatisfy { $0.approval?.coreDelivery == .pending && $0.approval?.coreRejection == nil })
+        }
+    }
+
+    func testClientDefectsStopKeepPendingAndShowTheReason() async throws {
+        for (status, code) in [(413, "request_too_large"), (415, "unsupported_media_type"), (409, "manifest_reused")] {
+            let store = SavedMeetings()
+            let first = meeting()
+            server.enqueue({ _ in FakeCoreServer.problem(status, code) })
+            let report = await drain(sender(), [first, meeting(start: 5_000)], into: store)
+            XCTAssertEqual(report.stop, .clientDefect(code: code))
+            let saved = try await unwrap(store, first.id).approval!
+            XCTAssertEqual(saved.coreDelivery, .pending)
+            XCTAssertEqual(saved.coreRejection?.code, code)
+            XCTAssertTrue(MeetingApprovalBar.canSendAgain(saved))
+            XCTAssertTrue(MeetingApprovalBar.coreDeliveryText(saved).contains(code))
+        }
+    }
+
+    func testClassificationOfCoreAnswers() {
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 400, code: "schema_invalid"), .contentRefused)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 422, code: "summary_not_admitted"), .contentRefused)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 422, code: "something_new"), .contentRefused)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 401, code: "invalid_credentials"), .configuration)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 400, code: "ambiguous_credentials"), .configuration)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 503, code: "comms_not_installed"), .configuration)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 403, code: "policy_not_active"), .configuration)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 409, code: "idempotency_conflict"), .reconcile)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 409, code: "http_409"), .reconcile)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 400, code: "idempotency_header_mismatch"), .clientDefect)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 418, code: "http_418"), .clientDefect)
+        // The rejected text tells the owner what to do; it never says it will not be retried.
+        var approval = MeetingApproval(approvedAt: .now, contentFingerprint: "a", payloadFingerprint: "b", coreDelivery: .rejected)
+        approval.coreRejection = .init(status: 422, code: "quote_invalid", at: .now)
+        XCTAssertTrue(MeetingApprovalBar.coreDeliveryText(approval).contains("vuelve a darla por buena"))
+        XCTAssertFalse(MeetingApprovalBar.canSendAgain(approval))
     }
 }

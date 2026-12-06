@@ -327,6 +327,63 @@ extension CoreJSON {
     }
 }
 
+// MARK: - What Core's refusals mean for TwinVault
+
+/// How the sender treats a 4xx answer from Core, by its `code` (§5 and `STATE_CODES`).
+enum CoreIntakeAnswer: Equatable, Sendable {
+    /// The package's content is refused (layers 1–3): not sent again as it is.
+    case contentRefused
+    /// The key, the installation or the configuration on either side is wrong: stop, keep the
+    /// meeting pending; it goes once it is fixed.
+    case configuration
+    /// Core holds another version or changed state meanwhile: the owner checks and sends again.
+    case reconcile
+    /// TwinVault built the request wrongly (size, media type, header, reused manifest) or Core
+    /// answered something unknown: stop, keep pending, show the reason.
+    case clientDefect
+
+    static let configurationCodes: Set<String> = [
+        "invalid_credentials", "ambiguous_credentials", "owner_not_participant", "installation_mismatch",
+        "source_mismatch", "approval_mismatch", "approval_mode_mismatch", "comms_forbidden", "comms_not_found",
+        "comms_not_installed", "policy_not_active", "policy_superseded", "policy_mismatch",
+    ]
+    static let reconcileCodes: Set<String> = [
+        "stale_head", "conversation_exists", "idempotency_conflict", "comms_state_changed",
+    ]
+    static let clientDefectCodes: Set<String> = [
+        "request_too_large", "unsupported_media_type", "idempotency_header_mismatch", "manifest_reused",
+    ]
+    /// Content codes from Core's validator (layers 1–3) and TwinVault's own build checks.
+    static func isContent(_ code: String) -> Bool {
+        code == "schema_invalid" || code == "package_invalid" || code == "comms_invalid"
+            || code.hasPrefix("local_") || code.hasPrefix("manifest_") && code != "manifest_reused"
+            || contentCodes.contains(code)
+    }
+
+    static let contentCodes: Set<String> = [
+        "digest_mismatch", "approval_digest_mismatch", "subject_mismatch", "reviewed_after_approval",
+        "approved_after_creation", "summary_not_admitted", "summary_too_long", "quote_invalid",
+        "fact_not_in_catalog", "participant_ref_unknown", "commitment_owner_unknown", "duplicate_ref",
+        "category_not_declared", "category_missing", "meeting_times_invalid", "language_invalid",
+        "stamp_invalid", "text_invalid", "evidence_invalid", "health_invalid", "unknown_owner",
+        "no_certified_transcript", "not_approved", "invalid_owner_email", "invalid_installation_id",
+        "invalid_meeting_times",
+    ]
+
+    static func classify(status: Int, code: String) -> CoreIntakeAnswer {
+        if status == 401 || configurationCodes.contains(code) { return .configuration }
+        if reconcileCodes.contains(code) { return .reconcile }
+        if status == 413 || status == 415 || clientDefectCodes.contains(code) { return .clientDefect }
+        if isContent(code) { return .contentRefused }
+        if status == 409 { return .reconcile }
+        if status == 403 { return .configuration }
+        // 400 and 422 carry content errors from layers 1–3; Core's codes there are not all listed
+        // in §5, so an unknown 400/422 is still treated as content.
+        if status == 400 || status == 422 { return .contentRefused }
+        return .clientDefect
+    }
+}
+
 // MARK: - Digest
 
 enum CoreCommunicationDigest {

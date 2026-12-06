@@ -52,16 +52,16 @@ struct CoreCommunicationPackageBuilder: Sendable {
     let identity: CorePackageIdentity
 
     /// - Parameters:
-    ///   - recordingNotice: whether the attendees were told the meeting was recorded. TwinVault
-    ///     does not record it per meeting yet, so it is `unknown` unless the owner says otherwise,
-    ///     and with `unknown` Core does not admit a summary: it is left out.
+    ///   - recordingNotice: whether the attendees were told the meeting was recorded. Nil (the
+    ///     normal case) uses what the owner stated in this approval (`recordingNotified`); an
+    ///     approval without it is `unknown`, and with `unknown` Core does not admit a summary.
     ///   - commitments: tasks from the meeting. TwinVault has no task list of its own yet.
     func build(
         meeting: Meeting,
         now: Date,
         manifestID: UUID = UUID(),
         idempotencyKey: UUID = UUID(),
-        recordingNotice: RecordingNotice = .unknown,
+        recordingNotice: RecordingNotice? = nil,
         commitments: [CoreCommitmentDraft] = []
     ) throws -> CoreCommunicationPackage {
         guard case let .approved(approval) = meeting.approvalState else { throw CorePackageBuildError.notApproved }
@@ -76,6 +76,7 @@ struct CoreCommunicationPackageBuilder: Sendable {
             throw CorePackageBuildError.invalidMeetingTimes
         }
 
+        let recordingNotice = recordingNotice ?? (approval.recordingNotified == true ? .notified : .unknown)
         let participants = Self.participants(meeting: meeting, ownerEmail: ownerEmail)
         var summary = recordingNotice == .notified ? CoreSummaryDraft.fromNotes(meeting.notes).map {
             CoreCommunicationPackage.Summary(text: $0.text, lineCount: Int64($0.lineCount))

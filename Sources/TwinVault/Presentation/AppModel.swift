@@ -1833,14 +1833,51 @@ final class AppModel {
         settings.installationID = CoreDeliverySettings.installationID()
         let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport())
         let all = (try? await repository.meetings()) ?? meetings
-        // A meeting being deleted is neither sent nor written (persistMeeting refuses it too).
-        let report = await sender.drain(
-            all,
-            skipping: { await MainActor.run { self.deletingMeetingIDs.union(self.deletedMeetingIDs) } },
-            save: { try await self.persistMeeting($0) }
-        )
+        // A meeting being deleted is neither sent nor written; only the delivery fields of a
+        // still-current approval are written, atomically, so edits made meanwhile survive.
+        let blocked: @Sendable () async -> Set<UUID> = {
+            await MainActor.run {
+                self.deletingMeetingIDs.union(self.deletedMeetingIDs).union(self.lingeringWorkMeetingIDs)
+            }
+        }
+        let store = RepositoryCoreDeliveryStore(repository: repository, isBlocked: { await blocked().contains($0) })
+        let report = await sender.drain(all, store: store, skipping: blocked)
         coreDeliveryStop = report.stop
-        if !report.sent.isEmpty || !report.rejected.isEmpty { await load() }
+        if !report.sent.isEmpty || !report.rejected.isEmpty || !report.reconcile.isEmpty || report.stop != .finished {
+            await load()
+        }
+    }
+
+    /// «Volver a enviar»: a meeting Core held for reconciliation, or one TwinVault could not
+    /// send, goes again with a newly built package. A content refusal is not sent again as it
+    /// is: the owner changes the meeting and approves it again.
+    func retryCoreDelivery(meetingID: UUID) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
+              case let .approved(approval) = meeting.approvalState,
+              approval.coreDelivery == .reconcile || (approval.coreDelivery == .pending && approval.coreRejection != nil),
+              !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID),
+              !lingeringWorkMeetingIDs.contains(meetingID) else { return }
+        let identity = approval.coreIdentity
+        do {
+            try await updateMeeting(meetingID) { stored in
+                guard var current = stored.currentApproval(identity),
+                      current.coreDelivery == .reconcile || current.coreDelivery == .pending else {
+                    throw CoreDeliveryUnchanged()
+                }
+                current.coreDelivery = .pending
+                current.corePackage = nil
+                current.coreRejection = nil
+                stored.approval = current
+            }
+            await load()
+        } catch is CoreDeliveryUnchanged {
+            await load()
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        await sendApprovedMeetingsToCore()
     }
 
     /// Whether «Dar por buena» is available now: the meeting itself can be
@@ -1988,9 +2025,24 @@ final class AppModel {
             throw MeetingDeletionError.meetingDeleted
         }
         if let person {
-            try await repository.save(person, and: meeting)
+            // What the Core sender recorded for the same approval is kept (see below).
+            var merged = meeting
+            if let stored = try await repository.meeting(id: meeting.id) {
+                merged.approval = meeting.approval?.keepingCoreDelivery(of: stored.approval)
+            }
+            try await repository.save(person, and: merged)
         } else {
-            try await repository.save(meeting)
+            // Atomic: a copy taken before the Core sender recorded a receipt (or a refusal) for
+            // this same approval must not undo it.
+            do {
+                _ = try await repository.updateMeeting(id: meeting.id) { stored in
+                    let approval = meeting.approval?.keepingCoreDelivery(of: stored.approval)
+                    stored = meeting
+                    stored.approval = approval
+                }
+            } catch MeetingRepositoryError.meetingNotFound {
+                try await repository.save(meeting)   // a new meeting: nothing recorded to keep
+            }
         }
     }
 

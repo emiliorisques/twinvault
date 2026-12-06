@@ -740,11 +740,18 @@ struct MeetingApprovalBar: View {
                     .foregroundStyle(.green)
                 Text(Self.coreDeliveryText(approval))
                     .font(.caption)
-                    .foregroundStyle(approval.coreDelivery == .rejected ? .orange : .secondary)
+                    .foregroundStyle(Self.needsAttention(approval) ? .orange : .secondary)
                 if approval.recordingNotified == true {
                     Label("Avisaste de que se grababa", systemImage: "checkmark.square")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                if Self.canSendAgain(approval) {
+                    Button("Volver a enviar", systemImage: "arrow.clockwise") {
+                        Task { await model.retryCoreDelivery(meetingID: meeting.id) }
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isDeletingMeeting(meeting.id))
                 }
             }
         case .changedAfterApproval:
@@ -769,10 +776,24 @@ struct MeetingApprovalBar: View {
         case .sent:
             return "Enviada a Company OS. Si hay algo que revisar, lo verás en Hoy"
         case .rejected:
-            return "Company OS no la aceptó (\(approval.coreRejection?.code ?? "sin motivo")). No se reintentará"
+            return "Company OS no aceptó su contenido (\(approval.coreRejection?.code ?? "sin motivo")). Corrige la reunión y vuelve a darla por buena"
+        case .reconcile:
+            return "Company OS tiene otra versión de esta reunión (\(approval.coreRejection?.code ?? "sin motivo")). Revísala en Company OS y vuelve a enviarla"
         case .pending:
+            if let problem = approval.coreRejection {
+                return "Pendiente: TwinVault no pudo enviarla (\(problem.code)). Puedes volver a enviarla"
+            }
             return "Lista para Company OS: se enviará sola cuando la conexión con Core esté activa"
         }
+    }
+
+    static func needsAttention(_ approval: MeetingApproval) -> Bool {
+        approval.coreDelivery == .rejected || approval.coreDelivery == .reconcile || approval.coreRejection != nil
+    }
+
+    /// Matches `AppModel.retryCoreDelivery`: held for reconciliation, or not sent by TwinVault.
+    static func canSendAgain(_ approval: MeetingApproval) -> Bool {
+        approval.coreDelivery == .reconcile || (approval.coreDelivery == .pending && approval.coreRejection != nil)
     }
 
     private func row(title: String, detail: String, color: Color) -> some View {

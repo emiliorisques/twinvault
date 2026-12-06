@@ -225,6 +225,27 @@ final class CoreCommunicationPackageBuilderTests: XCTestCase {
         XCTAssertNil(try builder.build(meeting: long, now: now, recordingNotice: .notified).payload.summary)
     }
 
+    func testTheRecordingNoticeIsTheOneStoredInTheApproval() throws {
+        let builder = CoreCommunicationPackageBuilder(identity: identity)
+        var meeting = Self.approvedMeeting(notes: ["Acuerdo: piloto en enero"])
+        meeting.approval = nil
+        try meeting.approve(at: Date(timeIntervalSince1970: 1_000), recordingNotified: true)
+        XCTAssertEqual(meeting.approval?.recordingNotified, true)
+        let package = try builder.build(meeting: meeting, now: now)
+        XCTAssertEqual(package.payload.meeting.recordingNotice, "notified")
+        XCTAssertNotNil(package.payload.summary)
+
+        // Not stated in the approval (or stated as not notified): unknown, and no minutes.
+        for stated in [false, nil] as [Bool?] {
+            var other = Self.approvedMeeting(notes: ["Acuerdo: piloto en enero"])
+            other.approval = nil
+            try other.approve(at: Date(timeIntervalSince1970: 1_000), recordingNotified: stated)
+            let built = try builder.build(meeting: other, now: now)
+            XCTAssertEqual(built.payload.meeting.recordingNotice, "unknown")
+            XCTAssertNil(built.payload.summary)
+        }
+    }
+
     func testCommitmentsNeedTheirCounterpart() throws {
         let meeting = Self.approvedMeeting(emails: ["ana@cliente-tv.test"])
         let package = try CoreCommunicationPackageBuilder(identity: identity).build(
