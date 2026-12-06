@@ -224,6 +224,9 @@ enum MeetingPreparationBuilder {
     /// D4 (6 Dec): the same external e-mail address is the strongest link,
     /// then the same company domain. The team's own domain and personal mail
     /// providers never count, nor an address present in most meetings.
+    /// Different company domains on both sides rule a meeting out unless a
+    /// full name or a counterpart named in that meeting's own domain says
+    /// otherwise; different personal addresses are neutral.
     static func build(
         for event: UpcomingCalendarEvent,
         index: MeetingPreparationIndex,
@@ -283,22 +286,28 @@ enum MeetingPreparationBuilder {
             var score = 0
             var anchored = false
             var terms = Set<String>()
+            // E-mails veto only on reliable, contradictory evidence: both sides
+            // have company domains (not personal mail, not the team, not a
+            // domain in most meetings) and none is shared. Different personal
+            // addresses (gmail on one side, the startup on the other) say
+            // nothing. A full name or a strong counterpart lifts the veto.
+            let entryCompanies = entry.companies.filter { !common($0, \.companies) }
+            var contradictedByDomains = false
+            var fullNameFound = false
             if !eventEmails.isDisjoint(with: entry.emails) {
                 score += 6; anchored = true; terms.insert("correo en común")
-            } else if !eventCompanies.isDisjoint(with: entry.companies) {
-                score += 4; anchored = true; terms.formUnion(eventCompanies.intersection(entry.companies))
-            } else if !eventEmails.isEmpty && !entry.emails.isEmpty {
-                // Both have outside attendees and none is shared: the e-mails
-                // say it is someone else, whatever the title words say.
-                continue
+            } else if !eventCompanies.isDisjoint(with: entryCompanies) {
+                score += 4; anchored = true; terms.formUnion(eventCompanies.intersection(entryCompanies))
+            } else if !eventCompanies.isEmpty && !entryCompanies.isEmpty {
+                contradictedByDomains = true
             }
             for person in people {
                 if person.count >= 2, let first = person.first {
                     // Full name: two of its words, exactly, in the same place.
                     if let pair = fullNameMatch(person, in: entry.titlePairs) {
-                        score += 4; anchored = true; terms.formUnion(pair)
+                        score += 4; anchored = true; fullNameFound = true; terms.formUnion(pair)
                     } else if let pair = fullNameMatch(person, in: entry.bodyPairs) {
-                        score += 3; anchored = true; terms.formUnion(pair)
+                        score += 3; anchored = true; fullNameFound = true; terms.formUnion(pair)
                     } else if entry.title.contains(first), personDistinctive(first) {
                         // First name alone in a title: a hint, never enough
                         // when the title names a counterpart.
@@ -310,12 +319,25 @@ enum MeetingPreparationBuilder {
                     if personHits(only) <= 2 { anchored = true }
                 }
             }
+            var strongCounterpart = false
             if !counterpartTerms.isEmpty {
                 let found = counterpartTerms.filter { has($0, in: entry.title) || has($0, in: entry.body) }
                 let aboutIt = rareCounterpart.isEmpty
                     ? found == counterpartTerms
                     : !found.isDisjoint(with: rareCounterpart)
-                if aboutIt { score += 3; anchored = true; terms.formUnion(found) }
+                if aboutIt {
+                    score += 3; anchored = true; terms.formUnion(found)
+                    // Strong: the past meeting's own company e-mail names the
+                    // counterpart too (a new domain of the same startup).
+                    strongCounterpart = entryCompanies.contains { domain in
+                        found.contains { $0.count >= 3 && domain.contains($0) }
+                    }
+                }
+            }
+            if contradictedByDomains && !fullNameFound && !strongCounterpart {
+                // Both sides have company e-mails and none is shared: it is
+                // someone else, whatever the title words say.
+                continue
             }
             for term in titleTerms.subtracting(counterpartTerms) {
                 if has(term, in: entry.title) { score += 2; terms.insert(term) }

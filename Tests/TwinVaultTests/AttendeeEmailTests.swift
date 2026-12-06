@@ -91,6 +91,47 @@ final class AttendeeEmailTests: XCTestCase {
         XCTAssertEqual(prep.related.map(\.title), ["Mentoria 5 - Startup X"])
     }
 
+    // MARK: E-mail veto (Codex P2-6)
+
+    /// Codex's case: the founder wrote from gmail first and from the startup
+    /// later. Same title and full name: the history must not be lost.
+    func testPersonalAndCompanyAddressesOfTheSameFounderAreNeutral() {
+        let first = meeting("Mentoria 5 - Startup", daysAgo: 30, emails: ["fundador@gmail.com"],
+                            summary: "Juan Pérez explicó la ronda")
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Mentoria 6 - Startup", emails: ["fundador@startup.com"], attendees: ["Juan Pérez"]),
+            meetings: [first], now: now, ownerName: nil
+        )
+        XCTAssertEqual(prep.related.map(\.title), ["Mentoria 5 - Startup"])
+    }
+
+    func testFullNameLiftsTheVetoOfDifferentCompanyDomains() {
+        let before = meeting("Llamada", daysAgo: 40, emails: ["juan@oldco.com"], summary: "Juan Pérez presentó el plan")
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Seguimiento", emails: ["juan@newco.com"], attendees: ["Juan Pérez"]),
+            meetings: [before], now: now, ownerName: nil
+        )
+        XCTAssertEqual(prep.related.map(\.title), ["Llamada"])
+    }
+
+    func testCounterpartNamedInThePastDomainLiftsTheVeto() {
+        let before = meeting("Mentoria 5 - Acme", daysAgo: 40, emails: ["ana@acme-labs.io"])
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Mentoria 6 - Acme", emails: ["ana@acme.com"]),
+            meetings: [before], now: now, ownerName: nil
+        )
+        XCTAssertEqual(prep.related.map(\.title), ["Mentoria 5 - Acme"])
+    }
+
+    func testDifferentCompanyDomainsStillVetoWithoutFullNameOrStrongCounterpart() {
+        let other = meeting("Mentoria 5 - Acme", daysAgo: 40, emails: ["luis@otra.com"], summary: "Juan habló")
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Mentoria 6 - Acme", emails: ["ana@acme.com"], attendees: ["Juan Pérez"]),
+            meetings: [other], now: now, ownerName: nil
+        )
+        XCTAssertTrue(prep.related.isEmpty)
+    }
+
     func testAnAddressInMostMeetingsRelatesNothing() {
         // The owner's personal address is in every meeting: it is not a link.
         let meetings = (0..<6).map { meeting("Reunión \($0)", daysAgo: Double($0 + 1), emails: ["owner@gmail.com", "p\($0)@c\($0).com"]) }
