@@ -103,33 +103,48 @@ final class MeetingPreparationTests: XCTestCase {
         XCTAssertEqual(related.map(\.title), ["Clubee day zero", "Clubee pricing"])
     }
 
-    /// 6 Dec: «Mentoria 6 - Logistic WMS» showed the to-dos of another
-    /// startup's mentorship because «mentoria» and the mentor matched.
-    func testSeriesWordAndRecurringMentorDoNotStandInForTheStartup() {
-        let summary = "### Next Steps\n- Validar el fondo (David)"
-        let mentor = ["Miguel Catela", "Emilio Risques"]
+    /// 6 Dec: a «Mentoria 6 - <startup>» event showed another startup's
+    /// to-dos and history matched through the owner's own name, lone first
+    /// names and the word «Mentoria». Anonymised copy of that screen.
+    func testOnlyMeetingsAboutTheStartupOrItsContactAreRelated() {
+        let owner = "Ana Owner"
+        let event = event("Mentoria 6 - Acme WMS", attendees: ["Pere Contact", owner])
         var meetings = [
-            imported("Mentoria 5 - Packengers", daysAgo: 18, summary: "Con Miguel.\n" + summary),
-            imported("Mentoria 5 - Mettis", daysAgo: 18, summary: "Con Miguel."),
-            imported("Mentoria 4 - Nearconnect", daysAgo: 30, summary: "Con Miguel.")
+            imported("Grup Ourteam: innovació i talent", daysAgo: 26, summary: "Pere va parlar de talent. Ana Owner modera."),
+            imported("30 min with Gilles (Ana Owner)", daysAgo: 41),
+            imported("Veribot", daysAgo: 44, summary: "Logística de última milla con Pere."),
+            imported("Reunión de 1 h - Pere Contact (acme wms)", daysAgo: 58,
+                     summary: "### Próximos pasos\n- Enviar la demo del WMS"),
+            imported("Reunión de 1 h - Pere Contact", daysAgo: 73),
+            imported("Mentoria 5 - Otherco", daysAgo: 18, summary: "### Next Steps\n- Validar el fondo"),
+            imported("Mentoria 5 - Thirdco", daysAgo: 18)
         ]
-        meetings += (0..<6).map { imported("Otra cosa \($0)", daysAgo: Double(40 + $0)) }
-        let first = MeetingPreparationBuilder.build(
-            for: event("Mentoria 6 - Logistic WMS", attendees: mentor), meetings: meetings, now: now
-        )
-        XCTAssertTrue(first.related.isEmpty)
-        XCTAssertNil(first.lastMeeting)
-        XCTAssertTrue(first.followUps.isEmpty)
-        XCTAssertEqual(first.counterpart, "Logistic WMS")
-        XCTAssertEqual(first.series.map(\.title), ["Mentoria 5 - Packengers", "Mentoria 5 - Mettis", "Mentoria 4 - Nearconnect"])
+        meetings += (0..<5).map { imported("Logistics fair \($0)", daysAgo: Double(80 + $0)) }
+        let prep = MeetingPreparationBuilder.build(for: event, meetings: meetings, now: now, ownerName: owner)
+        XCTAssertEqual(prep.related.map(\.title), ["Reunión de 1 h - Pere Contact (acme wms)", "Reunión de 1 h - Pere Contact"])
+        XCTAssertEqual(prep.followUps, ["Enviar la demo del WMS"])
+        XCTAssertFalse(prep.matchedTerms.contains("owner"))
+    }
 
-        meetings.append(imported("Mentoria 3 - WMS", daysAgo: 45, summary: "### Next Steps\n- Probar el WMS con 2 clientes"))
-        let again = MeetingPreparationBuilder.build(
-            for: event("Mentoria 6 - Logistic WMS", attendees: mentor), meetings: meetings, now: now
+    func testNothingReliableMeansNothingShown() {
+        let meetings = [
+            imported("Mentoria 5 - Otherco", daysAgo: 18, summary: "### Next Steps\n- Validar el fondo"),
+            imported("Mentoria 4 - Thirdco", daysAgo: 30)
+        ]
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Mentoria 6 - Acme WMS", attendees: ["Pere Contact", "Ana Owner"]),
+            meetings: meetings, now: now, ownerName: "Ana Owner"
         )
-        XCTAssertEqual(again.lastMeeting?.title, "Mentoria 3 - WMS")
-        XCTAssertEqual(again.followUps, ["Probar el WMS con 2 clientes"])
-        XCTAssertFalse(again.series.contains { $0.title == "Mentoria 3 - WMS" })
+        XCTAssertTrue(prep.related.isEmpty)
+        XCTAssertTrue(prep.followUps.isEmpty)
+        XCTAssertEqual(prep.counterpart, "Acme WMS")
+    }
+
+    func testNearVariantsMatchButShortWordsMustBeExact() {
+        XCTAssertTrue(MeetingPreparationBuilder.has("logistic", in: ["logistics"]))
+        XCTAssertTrue(MeetingPreparationBuilder.has("logistica", in: ["logistic"]))
+        XCTAssertFalse(MeetingPreparationBuilder.has("wms", in: ["wmss"]))
+        XCTAssertFalse(MeetingPreparationBuilder.has("pere", in: ["peres"]))
     }
 
     func testCounterpartIsTheTextAfterTheSeparator() {

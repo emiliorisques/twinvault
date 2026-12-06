@@ -76,10 +76,6 @@ struct MeetingPreparation: Equatable {
     /// The part of the title after « - », « | », «: » or «<>» (the startup,
     /// client or person) when the title has one.
     var counterpart: String? = nil
-    /// Meetings that only share the series word or a recurring attendee
-    /// («Mentoria», the mentor) but not the counterpart. Shown apart, never
-    /// as «última vez», so another startup's to-dos are not presented as these.
-    var series: [Meeting] = []
 
     var lastMeeting: Meeting? { related.first }
 }
@@ -137,91 +133,133 @@ enum MeetingPreparationBuilder {
         return words(tail).isEmpty ? nil : tail
     }
 
-    fileprivate static func searchableText(_ meeting: Meeting) -> (title: String, body: String) {
+    fileprivate static func searchableText(_ meeting: Meeting) -> (title: Set<String>, body: Set<String>) {
         var body = meeting.notes.map(\.text).joined(separator: "\n")
         if let source = meeting.importedSource {
             body += "\n" + source.summaryMarkdown + "\n" + source.ownNotes
         }
-        // Three-letter words are indexed too so acronyms like «wms» can match.
-        return (" " + tokens(meeting.title, minLength: 3).joined(separator: " ") + " ",
-                " " + tokens(body, minLength: 3).joined(separator: " ") + " ")
+        // Three-letter words are indexed too so acronyms like «wms» and short
+        // names can match.
+        return (Set(tokens(meeting.title, minLength: 3)), Set(tokens(body, minLength: 3)))
+    }
+
+    /// The Mac owner's full name. Its words never count as a shared attendee:
+    /// the owner is in every meeting, so matching on them links everything.
+    static let ownerName: String? = {
+        let name = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }()
+
+    /// `term` or a near variant (plural, -a/-o ending) is in `words`, so
+    /// «logistic» finds «logistics». Short terms must match exactly.
+    static func has(_ term: String, in words: Set<String>) -> Bool {
+        if words.contains(term) { return true }
+        guard term.count >= 5 else { return false }
+        var variants = [term + "s", term + "es", term + "a", term + "o"]
+        if let last = term.last, "sao".contains(last) { variants.append(String(term.dropLast())) }
+        return variants.contains(where: words.contains)
     }
 
     static func build(
         for event: UpcomingCalendarEvent,
         meetings: [Meeting],
-        now: Date = .now
+        now: Date = .now,
+        ownerName: String? = MeetingPreparationBuilder.ownerName
     ) -> MeetingPreparation {
-        build(for: event, index: MeetingPreparationIndex(meetings: meetings), now: now)
+        build(for: event, index: MeetingPreparationIndex(meetings: meetings), now: now, ownerName: ownerName)
     }
 
     /// Same as `build(for:meetings:now:)`, reusing normalised texts so several
     /// events can be prepared without re-reading every summary each time.
+    ///
+    /// Rules (6 Dec, after the owner saw unrelated history):
+    /// - the owner's own name never matches;
+    /// - an attendee matches by first and last name together, never by a
+    ///   lone first name in a summary;
+    /// - when the title names a counterpart («Mentoria 6 - Startup»), only
+    ///   meetings about that counterpart or with those attendees count;
+    /// - nothing reliable → nothing shown. No «same series» list.
     static func build(
         for event: UpcomingCalendarEvent,
         index: MeetingPreparationIndex,
-        now: Date = .now
+        now: Date = .now,
+        ownerName: String? = MeetingPreparationBuilder.ownerName
     ) -> MeetingPreparation {
         let cutoff = min(now, event.startDate)
         let entries = index.entries.filter { $0.meeting.startDate < cutoff }
-        let past = entries.map(\.meeting)
-        guard !past.isEmpty else {
-            return MeetingPreparation(related: [], followUps: [], matchedTerms: [], counterpart: counterpart(of: event.title))
-        }
-        let texts = entries.map { (title: $0.title, body: $0.body) }
-
-        func frequency(_ term: String) -> Double {
-            let needle = " \(term) "
-            let hits = texts.filter { $0.title.contains(needle) || $0.body.contains(needle) }.count
-            return Double(hits) / Double(past.count)
-        }
-        // A term that appears in a large share of all meetings (the owner's own
-        // name, a company-wide word) says nothing about this meeting.
-        func distinctive(_ term: String) -> Bool { past.count < 5 || frequency(term) <= 0.4 }
-
-        let nameTerms = Array(Set(event.attendeeNames.flatMap(words))).filter(distinctive).sorted()
-        let titleTerms = Set(words(event.title)).subtracting(nameTerms).filter(distinctive).sorted()
         let counterpart = counterpart(of: event.title)
-        let counterpartTerms = Set(counterpart.map(words) ?? []).subtracting(nameTerms)
-        func hits(_ term: String) -> Int {
-            let needle = " \(term) "
-            return texts.filter { $0.title.contains(needle) || $0.body.contains(needle) }.count
+        guard !entries.isEmpty else {
+            return MeetingPreparation(related: [], followUps: [], matchedTerms: [], counterpart: counterpart)
         }
-        // With a counterpart, a match must be about it: its own words, or an
-        // attendee seen in very few meetings (the founder, not the mentor who
-        // joins every session of the programme).
-        let anchorTerms = counterpartTerms.union(nameTerms.filter { hits($0) <= 2 })
+        func hits(_ term: String) -> Int {
+            entries.filter { has(term, in: $0.title) || has(term, in: $0.body) }.count
+        }
+        // A term that appears in a large share of all meetings (a company-wide
+        // word) says nothing about this meeting.
+        func distinctive(_ term: String) -> Bool {
+            entries.count < 5 || Double(hits(term)) / Double(entries.count) <= 0.4
+        }
+
+        let ownerTerms = Set(ownerName.map { tokens($0, minLength: 3) } ?? [])
+        let people: [[String]] = event.attendeeNames
+            .map { tokens($0, minLength: 3) }
+            .filter { !$0.isEmpty && !Set($0).isSubset(of: ownerTerms) }
+        let personTerms = Set(people.flatMap { $0 })
+        let titleTerms = Set(words(event.title)).subtracting(personTerms).subtracting(ownerTerms)
+            .filter(distinctive)
+        let counterpartTerms = Set(counterpart.map(words) ?? []).subtracting(ownerTerms)
+        // The rare words of the counterpart identify it; if none is rare, all
+        // of them must appear together.
+        let rareCounterpart = counterpartTerms.filter { hits($0) <= 3 }
 
         var scored: [(meeting: Meeting, score: Int, anchored: Bool)] = []
         var used = Set<String>()
-        for (meeting, text) in zip(past, texts) {
+        for entry in entries {
             var score = 0
             var anchored = false
             var terms = Set<String>()
-            for term in nameTerms {
-                let needle = " \(term) "
-                if text.title.contains(needle) { score += 3; terms.insert(term) }
-                else if text.body.contains(needle) { score += 2; terms.insert(term) }
+            for person in people {
+                if person.count >= 2, let first = person.first, let last = person.last {
+                    // Full name: first and last in the same place.
+                    if has(first, in: entry.title) && has(last, in: entry.title) {
+                        score += 4; anchored = true; terms.formUnion([first, last])
+                    } else if has(first, in: entry.body) && has(last, in: entry.body) {
+                        score += 3; anchored = true; terms.formUnion([first, last])
+                    } else if has(first, in: entry.title), distinctive(first) {
+                        // First name alone in a title: a hint, never enough
+                        // when the title names a counterpart.
+                        score += 2; terms.insert(first)
+                    }
+                } else if let only = person.first, has(only, in: entry.title), distinctive(only) {
+                    // A single-word name only counts in a title.
+                    score += 2; terms.insert(only)
+                    if hits(only) <= 2 { anchored = true }
+                }
             }
-            for term in titleTerms {
-                let needle = " \(term) "
-                if text.title.contains(needle) { score += 2; terms.insert(term) }
-                else if text.body.contains(needle) { score += 1; terms.insert(term) }
+            if !counterpartTerms.isEmpty {
+                let found = counterpartTerms.filter { has($0, in: entry.title) || has($0, in: entry.body) }
+                let aboutIt = rareCounterpart.isEmpty
+                    ? found == counterpartTerms
+                    : !found.isDisjoint(with: rareCounterpart)
+                if aboutIt { score += 3; anchored = true; terms.formUnion(found) }
             }
-            if !terms.isDisjoint(with: anchorTerms) { anchored = true }
-            if score >= 2 || anchored {
-                scored.append((meeting, max(score, 2), anchored))
+            for term in titleTerms.subtracting(counterpartTerms) {
+                if has(term, in: entry.title) { score += 2; terms.insert(term) }
+                else if has(term, in: entry.body) { score += 1; terms.insert(term) }
+            }
+            let keep = counterpart == nil ? (score >= 2 || anchored) : anchored
+            if keep {
+                scored.append((entry.meeting, score, anchored))
                 used.formUnion(terms)
             }
         }
-        let newestFirst = scored.sorted { $0.meeting.startDate > $1.meeting.startDate }
-        let strong = counterpart == nil ? newestFirst : newestFirst.filter(\.anchored)
-        let related = strong.prefix(maxRelated).map(\.meeting)
-        let series = counterpart == nil ? [] : newestFirst.filter { !$0.anchored }.prefix(maxRelated).map(\.meeting)
+        let related = scored
+            .sorted { $0.meeting.startDate > $1.meeting.startDate }
+            .prefix(maxRelated)
+            .map(\.meeting)
         let followUps = related.first.map(followUps(in:)) ?? []
         return MeetingPreparation(
-            related: Array(related), followUps: followUps, matchedTerms: used.sorted(),
-            counterpart: counterpart, series: Array(series)
+            related: Array(related), followUps: followUps, matchedTerms: used.sorted(), counterpart: counterpart
         )
     }
 
@@ -264,8 +302,8 @@ enum MeetingPreparationBuilder {
 struct MeetingPreparationIndex {
     struct Entry {
         let meeting: Meeting
-        let title: String
-        let body: String
+        let title: Set<String>
+        let body: Set<String>
     }
 
     let entries: [Entry]

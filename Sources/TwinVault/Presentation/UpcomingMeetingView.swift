@@ -58,7 +58,7 @@ struct UpcomingMeetingView: View {
                     } else if let counterpart = prep.counterpart {
                         Text("Primera reunión con «\(counterpart)»")
                             .fontWeight(.medium)
-                        Text("No hay reuniones anteriores que mencionen «\(counterpart)» ni a sus asistentes.")
+                        Text("Ninguna reunión anterior menciona «\(counterpart)» ni tiene a sus asistentes por nombre y apellido.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else {
                         Text("No hay reuniones anteriores que encajen. Se buscan por los nombres de los asistentes y las palabras del título.")
@@ -72,21 +72,6 @@ struct UpcomingMeetingView: View {
                 if prep.related.count > 1 {
                     Text("Historial · \(prep.related.count) reuniones").font(.headline).padding(.top, 4)
                     ForEach(prep.related) { meeting in
-                        NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
-                            MeetingRow(meeting: meeting)
-                        }
-                        .buttonStyle(.plain)
-                        Divider()
-                    }
-                }
-                if !prep.series.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Otras reuniones de la misma serie").font(.headline)
-                        Text("Comparten el título o un asistente habitual, pero no «\(prep.counterpart ?? "")».")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 4)
-                    ForEach(prep.series) { meeting in
                         NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
                             MeetingRow(meeting: meeting)
                         }
