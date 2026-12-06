@@ -123,6 +123,26 @@ final class AttendeeEmailTests: XCTestCase {
         XCTAssertTrue(prep.related.isEmpty)
     }
 
+    /// Codex r5: a later attendee matched only by surnames must not undo the
+    /// full name with a given name found for an earlier one, in either order.
+    func testFullNameLiftsTheVetoWhateverTheAttendeeOrder() {
+        let before = meeting("Llamada", daysAgo: 40, emails: ["juan@oldco.com"],
+                             summary: "Juan Pérez y García López presentaron el plan")
+        let orders = [
+            ["Juan Pérez", "Carlos García López"],
+            ["Carlos García López", "Juan Pérez"],
+            ["Ana Ruiz", "Juan Pérez", "Carlos García López"],
+            ["Carlos García López", "Ana Ruiz", "Juan Pérez"],
+        ]
+        for attendees in orders {
+            let prep = MeetingPreparationBuilder.build(
+                for: event("Seguimiento", emails: ["juan@newco.com"], attendees: attendees),
+                meetings: [before], now: now, ownerName: nil
+            )
+            XCTAssertEqual(prep.related.map(\.title), ["Llamada"], "attendees: \(attendees)")
+        }
+    }
+
     func testCounterpartNamedInThePastDomainLiftsTheVeto() {
         let before = meeting("Mentoria 5 - Acme", daysAgo: 40, emails: ["ana@acme-labs.io"])
         let prep = MeetingPreparationBuilder.build(

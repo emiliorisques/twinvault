@@ -315,10 +315,10 @@ enum MeetingPreparationBuilder {
                     // Full name: two of its words, exactly, in the same place.
                     if let pair = fullNameMatch(person, in: entry.titlePairs) {
                         score += 4; anchored = true; terms.formUnion(pair)
-                        fullNameWithGivenName = hasGivenName(pair, of: person)
+                        fullNameWithGivenName = fullNameWithGivenName || hasGivenName(pair, of: person)
                     } else if let pair = fullNameMatch(person, in: entry.bodyPairs) {
                         score += 3; anchored = true; terms.formUnion(pair)
-                        fullNameWithGivenName = hasGivenName(pair, of: person)
+                        fullNameWithGivenName = fullNameWithGivenName || hasGivenName(pair, of: person)
                     } else if entry.title.contains(first), personDistinctive(first) {
                         // First name alone in a title: a hint, never enough
                         // when the title names a counterpart.
