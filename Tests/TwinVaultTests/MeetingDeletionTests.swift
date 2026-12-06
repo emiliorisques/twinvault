@@ -261,16 +261,54 @@ final class MeetingDeletionCleanupTests: XCTestCase {
     }
 
     func testCleanupNeverRemovesFilesOutsideTheVaultFolders() throws {
-        let outside = root.appending(path: "outside.txt")
+        let outside = root.appending(path: "outside.m4a")
         try Data("keep".utf8).write(to: outside)
         let cleanup = PendingFileCleanup(
             storeURL: root.appending(path: "pending-cleanup.json"),
             allowedDirectories: [paths.audioDirectory]
         )
         try cleanup.record([outside])
-        let remaining = cleanup.retry { try FileManager.default.removeItem(at: $0) }
-        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertTrue(cleanup.load().isEmpty, "never even recorded")
+        try Data(#"["\#(outside.path)"]"#.utf8).write(to: root.appending(path: "pending-cleanup.json"))
+        XCTAssertTrue(cleanup.retry().isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    }
+
+    /// Codex r4: `audio/link` → an outside folder, entry `audio/link/documento.txt`.
+    func testCleanupNeverFollowsSymbolicLinks() throws {
+        let fm = FileManager.default
+        let external = root.appending(path: "external")
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        let document = external.appending(path: "documento.m4a")
+        try Data("ajeno".utf8).write(to: document)
+        let linkFolder = paths.audioDirectory.appending(path: "link")
+        try fm.createSymbolicLink(at: linkFolder, withDestinationURL: external)
+        // A link that looks like an audio file directly in the folder.
+        let linkFile = paths.audioDirectory.appending(path: "trampa.m4a")
+        try fm.createSymbolicLink(at: linkFile, withDestinationURL: document)
+
+        let store = root.appending(path: "pending-cleanup.json")
+        let entries = [linkFolder.appending(path: "documento.m4a").path, linkFile.path,
+                       paths.audioDirectory.appending(path: "../external/documento.m4a").path]
+        try JSONEncoder().encode(entries).write(to: store)
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
+
+        XCTAssertTrue(cleanup.retry().isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: document.path), "the outside file survives")
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: linkFile.path), "a link is refused, not removed")
+        XCTAssertEqual(PendingFileCleanup.removeRegularFile(named: "trampa.m4a", in: paths.audioDirectory), .refused)
+    }
+
+    func testCleanupRemovesARegularFileInTheFolder() throws {
+        let file = paths.audioDirectory.appending(path: "resto.m4a")
+        try Data("x".utf8).write(to: file)
+        let cleanup = PendingFileCleanup(
+            storeURL: root.appending(path: "pending-cleanup.json"), allowedDirectories: [paths.audioDirectory]
+        )
+        try cleanup.record([file])
+        XCTAssertEqual(cleanup.load().count, 1)
+        XCTAssertTrue(cleanup.retry().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 }
 

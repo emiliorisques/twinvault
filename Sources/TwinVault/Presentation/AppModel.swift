@@ -113,8 +113,7 @@ final class AppModel {
             pendingFileCleanupPaths = []
             return
         }
-        let remove = fileOperations.removeItem
-        pendingFileCleanupPaths = cleanup.retry(removeItem: remove)
+        pendingFileCleanupPaths = cleanup.retry()
     }
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
