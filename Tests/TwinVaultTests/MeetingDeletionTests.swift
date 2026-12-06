@@ -452,6 +452,113 @@ final class ConcurrentEditTests: XCTestCase {
     }
 }
 
+/// Codex r5: hashing audio for evidence metadata takes long; a correction
+/// made meanwhile must survive the metadata backfill and the safe repair.
+@MainActor
+final class EvidenceConcurrentEditTests: XCTestCase {
+    private func meetingWithoutMetadata() -> Meeting {
+        var meeting = reviewFixture()
+        meeting.audioRecordings[0].assetMetadata = nil
+        return meeting
+    }
+
+    private static let metadata = AudioAssetMetadata(
+        sha256: String(repeating: "b", count: 64), mimeType: "audio/x-m4a", byteSize: 10, duration: 1
+    )
+
+    func testCorrectionDuringMetadataBackfillSurvives() async throws {
+        let gate = DeletionGate()
+        let repository = DeletionTestRepository()
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: FileManager.default.temporaryDirectory,
+            audioAssetInspector: GatedInspector(gate: gate, metadata: Self.metadata)
+        )
+        let meeting = meetingWithoutMetadata()
+        await repository.save(meeting)
+        await model.load()
+
+        let backfill = Task { await model.completeLocalEvidence(meetingID: meeting.id) }
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        await model.correctTranscriptSegment(
+            meetingID: meeting.id, segmentID: meeting.transcriptSegments[0].id, correctedText: "Editada"
+        )
+        await gate.open()
+        await backfill.value
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.transcriptCorrections.map(\.correctedText), ["Editada"])
+        XCTAssertEqual(stored.audioRecordings[0].assetMetadata, Self.metadata)
+        XCTAssertEqual(stored.evidenceRepairRecords.map(\.action), [.rebuiltAudioMetadata])
+    }
+
+    func testCorrectionDuringSafeRepairSurvives() async throws {
+        let gate = DeletionGate()
+        let repository = DeletionTestRepository()
+        let meeting = meetingWithoutMetadata()
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: FileManager.default.temporaryDirectory,
+            evidenceHealthAuditor: EmptyAuditor(),
+            evidenceRepairer: GatedRepairer(gate: gate, metadata: Self.metadata)
+        )
+        await repository.save(meeting)
+        await model.load()
+        await model.runEvidenceHealthCheck(meetingID: meeting.id)
+
+        let repair = Task { await model.repairSafeEvidenceIssues(meetingID: meeting.id) }
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        await model.correctTranscriptSegment(
+            meetingID: meeting.id, segmentID: meeting.transcriptSegments[0].id, correctedText: "Editada"
+        )
+        await gate.open()
+        await repair.value
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.transcriptCorrections.map(\.correctedText), ["Editada"])
+        XCTAssertEqual(stored.audioRecordings[0].assetMetadata, Self.metadata)
+        XCTAssertEqual(stored.evidenceRepairRecords.count, 1)
+    }
+}
+
+private struct GatedInspector: AudioAssetInspecting {
+    let gate: DeletionGate
+    let metadata: AudioAssetMetadata
+    func metadata(for recording: AudioRecordingReference, in audioDirectory: URL) async throws -> AudioAssetMetadata {
+        await gate.wait()
+        return metadata
+    }
+}
+
+private struct EmptyAuditor: EvidenceHealthAuditing {
+    func audit(meeting: Meeting, audioDirectory: URL, now: Date) async -> EvidenceHealthReport {
+        EvidenceHealthReport(meetingID: meeting.id, checkedAt: now, findings: [])
+    }
+}
+
+/// Repairs the first recording's missing metadata on the copy it receives,
+/// like `LocalEvidenceRepairer`, after the test opens the gate.
+private struct GatedRepairer: EvidenceRepairing {
+    let gate: DeletionGate
+    let metadata: AudioAssetMetadata
+    func repairSafeIssues(
+        in meeting: Meeting, identifiedBy report: EvidenceHealthReport, audioDirectory: URL, now: Date
+    ) async -> EvidenceRepairOutcome {
+        await gate.wait()
+        var repaired = meeting
+        repaired.audioRecordings[0].assetMetadata = metadata
+        repaired.evidenceRepairRecords.append(EvidenceRepairRecord(
+            meetingID: meeting.id, recordingID: meeting.audioRecordings[0].id,
+            action: .rebuiltAudioMetadata, previousMetadata: nil, resultingMetadata: metadata
+        ))
+        return EvidenceRepairOutcome(meeting: repaired, repairedRecordingIDs: [meeting.audioRecordings[0].id], failures: [])
+    }
+}
+
 /// Codex P2-5: «Dar por buena» is refused while a manual diarization (or
 /// any other work) can still change what the owner reviews.
 @MainActor

@@ -930,45 +930,50 @@ final class AppModel {
     /// even when another historical file is no longer available.
     func completeLocalEvidence(meetingID: UUID) async {
         guard evidenceBackfillMeetingID == nil,
-              var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
         evidenceBackfillMeetingID = meetingID
         defer { evidenceBackfillMeetingID = nil }
 
-        var changed = false
+        // Hashing an hour of audio takes a while: compute the metadata first,
+        // then apply only those deltas (per recording) to the meeting as
+        // stored then, so edits made meanwhile are kept.
+        var rebuilt: [UUID: AudioAssetMetadata] = [:]
         var failures: [String] = []
-        for recording in meeting.audioRecordings {
-            let versionCount = meeting.transcriptionVersions.count
-            meeting.preserveLegacyTranscriptIfNeeded(for: recording.id)
-            changed = changed || meeting.transcriptionVersions.count != versionCount
-
-            guard recording.assetMetadata == nil else { continue }
+        for recording in meeting.audioRecordings where recording.assetMetadata == nil {
             do {
-                let metadata = try await audioAssetInspector.metadata(
-                    for: recording,
-                    in: audioDirectory
-                )
-                if let index = meeting.audioRecordings.firstIndex(where: { $0.id == recording.id }) {
-                    meeting.audioRecordings[index].assetMetadata = metadata
-                    meeting.evidenceRepairRecords.append(EvidenceRepairRecord(
-                        meetingID: meeting.id,
-                        recordingID: recording.id,
-                        action: .rebuiltAudioMetadata,
-                        previousMetadata: nil,
-                        resultingMetadata: metadata
-                    ))
-                    changed = true
-                }
+                rebuilt[recording.id] = try await audioAssetInspector.metadata(for: recording, in: audioDirectory)
             } catch {
                 failures.append("\(recording.channel.displayName): \(error.localizedDescription)")
             }
         }
+        let metadataByRecording = rebuilt
+        let recordingIDs = meeting.audioRecordings.map(\.id)
 
         do {
-            if changed {
-                meeting.updatedAt = .now
-                try await persistMeeting(meeting)
-                await load()
+            let changed = SendableFlag()
+            try await updateMeeting(meetingID) { stored in
+                for recordingID in recordingIDs {
+                    let versionCount = stored.transcriptionVersions.count
+                    stored.preserveLegacyTranscriptIfNeeded(for: recordingID)
+                    if stored.transcriptionVersions.count != versionCount { changed.set() }
+                }
+                for (recordingID, metadata) in metadataByRecording {
+                    // Only fills metadata that is still missing.
+                    guard let index = stored.audioRecordings.firstIndex(where: { $0.id == recordingID }),
+                          stored.audioRecordings[index].assetMetadata == nil else { continue }
+                    stored.audioRecordings[index].assetMetadata = metadata
+                    stored.evidenceRepairRecords.append(EvidenceRepairRecord(
+                        meetingID: stored.id,
+                        recordingID: recordingID,
+                        action: .rebuiltAudioMetadata,
+                        previousMetadata: nil,
+                        resultingMetadata: metadata
+                    ))
+                    changed.set()
+                }
+                if changed.value { stored.updatedAt = .now }
             }
+            if changed.value { await load() }
             if !failures.isEmpty {
                 errorMessage = "Some historical audio metadata could not be recovered. "
                     + failures.joined(separator: " ")
@@ -1301,7 +1306,31 @@ final class AppModel {
         )
         do {
             if !outcome.repairedRecordingIDs.isEmpty {
-                try await persistMeeting(outcome.meeting)
+                // Apply only the repair's deltas (metadata of the repaired
+                // recordings and their new repair records) to the meeting as
+                // stored now, never the copy the repairer worked on.
+                let repaired = Set(outcome.repairedRecordingIDs)
+                let originalRecordIDs = Set(meeting.evidenceRepairRecords.map(\.id))
+                let metadata = Dictionary(
+                    outcome.meeting.audioRecordings.compactMap { recording in
+                        repaired.contains(recording.id) ? recording.assetMetadata.map { (recording.id, $0) } : nil
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let records = outcome.meeting.evidenceRepairRecords.filter {
+                    !originalRecordIDs.contains($0.id) && repaired.contains($0.recordingID)
+                }
+                try await updateMeeting(meetingID) { stored in
+                    for (recordingID, value) in metadata {
+                        guard let index = stored.audioRecordings.firstIndex(where: { $0.id == recordingID }),
+                              stored.audioRecordings[index].assetMetadata == nil else { continue }
+                        stored.audioRecordings[index].assetMetadata = value
+                        stored.evidenceRepairRecords.append(
+                            contentsOf: records.filter { $0.recordingID == recordingID }
+                        )
+                    }
+                    stored.updatedAt = .now
+                }
                 await load()
             }
             if !outcome.failures.isEmpty {
