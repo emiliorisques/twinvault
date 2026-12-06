@@ -498,6 +498,7 @@ enum MeetingProcessingText {
         case .transcribingMicrophone: "Transcribiendo el micrófono"
         case .transcribingSystemAudio: "Transcribiendo a los demás participantes"
         case .diarizingSystemAudio: "Separando hablantes"
+        case .diarizingMicrophone: "Separando hablantes del micrófono"
         }
     }
 }
@@ -568,16 +569,20 @@ struct SpeakerNameProposalsView: View {
 
     var body: some View {
         let proposals = model.speakerNameProposals(meetingID: meeting.id)
-            .filter { !dismissed.contains($0.canonicalTemporarySpeakerID) }
+            .filter { !dismissed.contains($0.id) }
         if !proposals.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Suggested names").font(.headline)
                 Text("Suggestions come only from the attendees you selected. They are not voice recognition and nothing is saved until you confirm.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                ForEach(proposals, id: \.canonicalTemporarySpeakerID) { proposal in
+                ForEach(proposals) { proposal in
                     HStack {
-                        Text(speakerLabel(proposal.canonicalTemporarySpeakerID)).fontWeight(.medium)
+                        Text(TemporarySpeakerDisplayName.label(
+                            for: proposal.canonicalTemporarySpeakerID,
+                            recordingID: proposal.sourceRecordingID,
+                            in: meeting
+                        )).fontWeight(.medium)
                         Spacer()
                         ForEach(proposal.candidatePersonIDs, id: \.self) { personID in
                             if let person = model.persons.first(where: { $0.id == personID }) {
@@ -593,17 +598,13 @@ struct SpeakerNameProposalsView: View {
                                 }
                             }
                         }
-                        Button("Not now") { dismissed.insert(proposal.canonicalTemporarySpeakerID) }
+                        Button("Not now") { dismissed.insert(proposal.id) }
                     }
                 }
             }
             .padding(12)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
         }
-    }
-
-    private func speakerLabel(_ identifier: String) -> String {
-        identifier.replacingOccurrences(of: "speaker-", with: "Speaker ")
     }
 }
 
@@ -801,10 +802,6 @@ struct MeetingDetailView: View {
             && channelsWithTranscript.contains(.systemAudio)
     }
 
-    private var systemAudioRecording: AudioRecordingReference? {
-        meeting.audioRecordings.first { $0.channel == .systemAudio }
-    }
-
     private var needsEvidenceBackfill: Bool {
         if meeting.audioRecordings.contains(where: { $0.assetMetadata == nil }) { return true }
         return meeting.audioRecordings.contains { recording in
@@ -825,28 +822,28 @@ struct MeetingDetailView: View {
             ?? "Unknown channel"
     }
 
-    private var temporarySpeakerCount: Int {
-        guard let recordingID = systemAudioRecording?.id else { return 0 }
-        return Set(rawTemporarySpeakerIDs.map {
-            resolvedTemporarySpeakerID($0, recordingID: recordingID)
-        }).count
+    /// Channels whose speakers are separated (call audio, and the microphone
+    /// when people share the room). Microphone first, as in the transcript.
+    private var speakerRecordingIDs: [UUID] {
+        TemporarySpeakerDisplayName.diarizedRecordings(in: meeting).map(\.id)
     }
 
-    private var rawTemporarySpeakerIDs: [String] {
-        guard let recordingID = systemAudioRecording?.id else { return [] }
-        return Set(meeting.diarizationTurns.compactMap { turn in
+    private var temporarySpeakerCount: Int {
+        speakerRecordingIDs.reduce(0) { $0 + canonicalTemporarySpeakerIDs($1).count }
+    }
+
+    private func rawTemporarySpeakerIDs(_ recordingID: UUID) -> [String] {
+        Set(meeting.diarizationTurns.compactMap { turn in
             turn.sourceRecordingID == recordingID ? turn.temporarySpeakerID : nil
         }).sorted()
     }
 
-    private var hasSpeakerCorrections: Bool {
-        guard let recordingID = systemAudioRecording?.id else { return false }
-        return meeting.speakerClusterCorrections.contains { $0.sourceRecordingID == recordingID }
+    private func hasSpeakerCorrections(_ recordingID: UUID) -> Bool {
+        meeting.speakerClusterCorrections.contains { $0.sourceRecordingID == recordingID }
     }
 
-    private var canonicalTemporarySpeakerIDs: [String] {
-        guard let recordingID = systemAudioRecording?.id else { return [] }
-        return Set(rawTemporarySpeakerIDs.map {
+    private func canonicalTemporarySpeakerIDs(_ recordingID: UUID) -> [String] {
+        Set(rawTemporarySpeakerIDs(recordingID).map {
             resolvedTemporarySpeakerID($0, recordingID: recordingID)
         }).sorted()
     }
@@ -860,12 +857,8 @@ struct MeetingDetailView: View {
         )
     }
 
-    private func speakerLabel(_ identifier: String) -> String {
-        if identifier.hasPrefix("speaker-"),
-           let number = identifier.split(separator: "-").last {
-            return "Speaker \(number)"
-        }
-        return identifier
+    private func speakerLabel(_ identifier: String, recordingID: UUID?) -> String {
+        TemporarySpeakerDisplayName.label(for: identifier, recordingID: recordingID, in: meeting)
     }
 
     private func confirmedSpeakerName(_ identifier: String, recordingID: UUID) -> String? {
@@ -890,12 +883,12 @@ struct MeetingDetailView: View {
 
     private func reviewedSpeakerLabel(_ identifier: String, recordingID: UUID) -> String {
         if let person = linkedPerson(identifier, recordingID: recordingID) {
-            return "\(person.displayName) · \(speakerLabel(identifier))"
+            return "\(person.displayName) · \(speakerLabel(identifier, recordingID: recordingID))"
         }
         guard let name = confirmedSpeakerName(identifier, recordingID: recordingID) else {
-            return speakerLabel(identifier)
+            return speakerLabel(identifier, recordingID: recordingID)
         }
-        return "\(name) · \(speakerLabel(identifier))"
+        return "\(name) · \(speakerLabel(identifier, recordingID: recordingID))"
     }
 
     private func temporarySpeakerLabel(for segment: TranscriptSegment) -> String? {
@@ -904,7 +897,7 @@ struct MeetingDetailView: View {
             turns: meeting.diarizationTurns,
             corrections: meeting.speakerClusterCorrections
         ) else { return nil }
-        guard let recordingID = segment.sourceRecordingID else { return speakerLabel(identifier) }
+        guard let recordingID = segment.sourceRecordingID else { return speakerLabel(identifier, recordingID: nil) }
         return reviewedSpeakerLabel(identifier, recordingID: recordingID)
     }
 
@@ -1161,7 +1154,8 @@ struct MeetingDetailView: View {
                                 }
                             }
                         }
-                        if systemAudioRecording != nil, model.canDiarizeLocally {
+                        if model.canDiarizeLocally,
+                           !AppModel.diarizableRecordings(in: meeting).isEmpty || !meeting.diarizationTurns.isEmpty {
                             Divider()
                             Text("Temporary Speakers").font(.title2.bold())
                             if let activity = model.diarizationActivity,
@@ -1184,7 +1178,7 @@ struct MeetingDetailView: View {
                                             ? "Detect Speakers" : "Detect Speakers Again",
                                         systemImage: "person.2.wave.2"
                                     ) {
-                                        model.startSystemAudioDiarization(meetingID: meeting.id)
+                                        model.startDiarization(meetingID: meeting.id)
                                     }
                                     .disabled(
                                         model.transcriptionActivity != nil
@@ -1195,8 +1189,13 @@ struct MeetingDetailView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 }
-                                if let recordingID = systemAudioRecording?.id {
-                                    ForEach(canonicalTemporarySpeakerIDs, id: \.self) { identifier in
+                                ForEach(speakerRecordingIDs, id: \.self) { recordingID in
+                                    if speakerRecordingIDs.count > 1 {
+                                        Text(recordingLabel(recordingID))
+                                            .font(.headline)
+                                            .padding(.top, 4)
+                                    }
+                                    ForEach(canonicalTemporarySpeakerIDs(recordingID), id: \.self) { identifier in
                                         HStack {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(reviewedSpeakerLabel(identifier, recordingID: recordingID))
@@ -1263,21 +1262,21 @@ struct MeetingDetailView: View {
                                             }
                                         }
                                     }
-                                    if rawTemporarySpeakerIDs.count > 1 {
+                                    if rawTemporarySpeakerIDs(recordingID).count > 1 {
                                         Text("Cluster corrections")
                                             .font(.headline)
                                             .padding(.top, 4)
                                     }
-                                    ForEach(rawTemporarySpeakerIDs, id: \.self) { identifier in
+                                    ForEach(rawTemporarySpeakerIDs(recordingID), id: \.self) { identifier in
                                         let resolved = resolvedTemporarySpeakerID(
                                             identifier,
                                             recordingID: recordingID
                                         )
                                         HStack {
-                                            Text(speakerLabel(identifier))
+                                            Text(speakerLabel(identifier, recordingID: recordingID))
                                             if resolved != identifier {
                                                 Label(
-                                                    "Same as \(speakerLabel(resolved))",
+                                                    "Same as \(speakerLabel(resolved, recordingID: recordingID))",
                                                     systemImage: "person.2.fill"
                                                 )
                                                 .font(.caption)
@@ -1286,10 +1285,10 @@ struct MeetingDetailView: View {
                                             Spacer()
                                             Menu("Merge with…") {
                                                 ForEach(
-                                                    rawTemporarySpeakerIDs.filter { $0 != identifier },
+                                                    rawTemporarySpeakerIDs(recordingID).filter { $0 != identifier },
                                                     id: \.self
                                                 ) { target in
-                                                    Button("Same as \(speakerLabel(target))") {
+                                                    Button("Same as \(speakerLabel(target, recordingID: recordingID))") {
                                                         Task {
                                                             await model.mergeTemporarySpeaker(
                                                                 meetingID: meeting.id,
@@ -1301,10 +1300,10 @@ struct MeetingDetailView: View {
                                                     }
                                                 }
                                             }
-                                            .disabled(rawTemporarySpeakerIDs.count < 2)
+                                            .disabled(rawTemporarySpeakerIDs(recordingID).count < 2)
                                         }
                                     }
-                                    if hasSpeakerCorrections {
+                                    if hasSpeakerCorrections(recordingID) {
                                         Button("Reset Speaker Corrections", role: .destructive) {
                                             Task {
                                                 await model.resetSpeakerCorrections(
@@ -1315,10 +1314,10 @@ struct MeetingDetailView: View {
                                         }
                                     }
                                 }
-                                Text("Runs locally on system audio. Labels are valid only inside this meeting and are not person identities. The first run downloads the local model.")
+                                Text("Runs locally on the call audio and, when people share the room, on the microphone. Labels are valid only inside this meeting and are not person identities. The first run downloads the local model.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                if !rawTemporarySpeakerIDs.isEmpty {
+                                if !meeting.diarizationTurns.isEmpty {
                                     Text("Names and merges are explicit user-confirmed labels for this meeting. Original model turns are preserved, and no biometric identity is created.")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -1622,7 +1621,7 @@ struct MeetingDetailView: View {
         .navigationTitle(meeting.title)
         .sheet(item: $speakerNamingTarget) { target in
             SpeakerNameEditor(
-                speakerLabel: speakerLabel(target.identifier),
+                speakerLabel: speakerLabel(target.identifier, recordingID: target.recordingID),
                 initialName: target.currentName
             ) { name in
                 Task {
@@ -1651,7 +1650,7 @@ struct MeetingDetailView: View {
         }
         .sheet(item: $speakerPersonLinkTarget) { target in
             SpeakerPersonLinkEditor(
-                speakerLabel: speakerLabel(target.identifier),
+                speakerLabel: speakerLabel(target.identifier, recordingID: target.recordingID),
                 persons: model.persons,
                 suggestedName: target.suggestedName,
                 onSelect: { personID in

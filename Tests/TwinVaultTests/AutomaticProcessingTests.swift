@@ -129,7 +129,8 @@ final class AutomaticProcessingTests: XCTestCase {
         XCTAssertTrue(warnings.isEmpty, "\(warnings)")
         XCTAssertEqual(Set(stored.transcriptSegments.map(\.sourceRecordingID)).count, 2)
         XCTAssertEqual(stored.transcriptionVersions.filter { $0.status == .completed }.count, 2)
-        XCTAssertEqual(stored.diarizationTurns.count, 1)
+        // Both channels have speech, so both are diarized: room and call.
+        XCTAssertEqual(Set(stored.diarizationTurns.map(\.sourceRecordingID)).count, 2)
         XCTAssertTrue(stored.speakerLabels.isEmpty)
         XCTAssertTrue(stored.speakerPersonAssignments.isEmpty)
         // The only alert is the pre-existing Stop-time metadata warning for the
@@ -137,7 +138,7 @@ final class AutomaticProcessingTests: XCTestCase {
         XCTAssertTrue(model.errorMessage?.hasPrefix("The meeting was saved, but some audio metadata") ?? true)
     }
 
-    func testSilentSystemChannelIsSkippedWithWarningAndNoDiarization() async throws {
+    func testSilentSystemChannelIsSkippedWithWarningAndOnlyTheMicrophoneIsDiarized() async throws {
         let directory = testDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let (repository, meetingID) = try await seededMeeting(in: directory)
@@ -160,9 +161,12 @@ final class AutomaticProcessingTests: XCTestCase {
         }
         XCTAssertEqual(warnings.map(\.kind), [.channelSkippedSilent])
         XCTAssertEqual(warnings.first?.stage, .transcribingSystemAudio)
-        XCTAssertTrue(stored.diarizationTurns.isEmpty)
-        let calls = await diarizer.callCount()
-        XCTAssertEqual(calls, 0)
+        let system = try XCTUnwrap(stored.audioRecordings.first { $0.channel == .systemAudio })
+        let microphone = try XCTUnwrap(stored.audioRecordings.first { $0.channel == .microphone })
+        XCTAssertFalse(stored.diarizationTurns.contains { $0.sourceRecordingID == system.id })
+        XCTAssertTrue(stored.diarizationTurns.allSatisfy { $0.sourceRecordingID == microphone.id })
+        let channels = await diarizer.receivedChannels()
+        XCTAssertEqual(channels, [.microphone])
         XCTAssertNil(model.errorMessage)
     }
 
@@ -279,6 +283,164 @@ final class AutomaticProcessingTests: XCTestCase {
         XCTAssertEqual(stored.processingState, .cancelled(stage: .transcribingSystemAudio))
         XCTAssertEqual(stored.transcriptionVersions.filter { $0.status == .completed }.count, 1)
         XCTAssertTrue(AppModel.isEligibleForAutomaticProcessing(stored))
+    }
+
+    // MARK: Microphone diarization
+
+    func testMicrophoneOnlyMeetingSeparatesTwoPeopleInTheRoom() async throws {
+        let directory = testDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = StepARepository()
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a", meetingTimelineOffset: 0)
+        try Data([0]).write(to: directory.appending(path: microphone.relativePath))
+        await repository.save(Meeting(
+            id: meetingID, title: "Sala", audioRecordings: [microphone], processingState: .queued, status: .completed
+        ))
+        let diarizer = TwoVoiceRoomDiarizer()
+        let model = makeModel(directory: directory, repository: repository, diarizer: diarizer)
+        await model.load()
+
+        await model.runAutomaticProcessing(meetingID: meetingID)
+
+        let storedOptional = await repository.meeting(id: meetingID)
+        let stored = try XCTUnwrap(storedOptional)
+        guard case let .readyForReview(warnings) = stored.processingState else {
+            return XCTFail("Unexpected state \(String(describing: stored.processingState))")
+        }
+        XCTAssertTrue(warnings.isEmpty, "\(warnings)")
+        let channels = await diarizer.receivedChannels()
+        XCTAssertEqual(channels, [.microphone])
+        XCTAssertEqual(stored.diarizationTurns.count, 4)
+        XCTAssertTrue(stored.diarizationTurns.allSatisfy { $0.sourceRecordingID == microphone.id })
+    }
+
+    func testMicrophoneTurnsAreAttributedToMicrophoneSegmentsAsHablantes() async throws {
+        let directory = testDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = StepARepository()
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a", meetingTimelineOffset: 0)
+        try Data([0]).write(to: directory.appending(path: microphone.relativePath))
+        await repository.save(Meeting(
+            id: meetingID, title: "Sala", audioRecordings: [microphone], processingState: .queued, status: .completed
+        ))
+        let model = AppModel(
+            repository: repository,
+            audio: StepAMicrophone(),
+            systemAudio: CapturingSystemAudio(),
+            playback: StepAPlayback(),
+            speechToText: FourTurnSpeechProvider(),
+            audioDirectory: directory,
+            speechTurnDetector: SilentFileDetector(silentFilename: ""),
+            channelAlignmentAnalyzer: NoAlignment(),
+            acousticLeakageAnalyzer: NoLeakage(),
+            diarizationProvider: TwoVoiceRoomDiarizer()
+        )
+        await model.load()
+
+        await model.runAutomaticProcessing(meetingID: meetingID)
+
+        let storedOptional = await repository.meeting(id: meetingID)
+        let stored = try XCTUnwrap(storedOptional)
+        let segments = stored.transcriptSegments.sorted { $0.startTime < $1.startTime }
+        XCTAssertEqual(segments.count, 4)
+        let attribution = TranscriptSpeakerAttribution()
+        let labels = segments.map { segment in
+            attribution.temporarySpeakerID(for: segment, turns: stored.diarizationTurns).map {
+                TemporarySpeakerDisplayName.label(for: $0, recordingID: segment.sourceRecordingID, in: stored)
+            }
+        }
+        XCTAssertEqual(labels, ["Hablante 1", "Hablante 2", "Hablante 1", "Hablante 2"])
+    }
+
+    func testMicrophoneSpeakerCanBeLinkedToAPersonAndIsProposed() async throws {
+        let directory = testDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = StepARepository()
+        let laura = Person(displayName: "Laura")
+        await repository.save(laura)
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a", meetingTimelineOffset: 0)
+        await repository.save(Meeting(
+            id: meetingID,
+            title: "Sala",
+            audioRecordings: [microphone],
+            diarizationTurns: [
+                turn(meetingID, microphone.id, "speaker-1"),
+                DiarizationTurn(
+                    meetingID: meetingID, startTime: 3, endTime: 4, sourceRecordingID: microphone.id,
+                    providerIdentifier: "test", temporarySpeakerID: "speaker-2"
+                )
+            ],
+            plannedAttendeePersonIDs: [laura.id],
+            status: .completed
+        ))
+        let model = makeModel(directory: directory, repository: repository)
+        await model.load()
+
+        let proposals = model.speakerNameProposals(meetingID: meetingID)
+        XCTAssertEqual(proposals.map(\.canonicalTemporarySpeakerID), ["speaker-1", "speaker-2"])
+        XCTAssertTrue(proposals.allSatisfy { $0.sourceRecordingID == microphone.id })
+
+        await model.linkSpeakerToPerson(
+            meetingID: meetingID, sourceRecordingID: microphone.id,
+            temporarySpeakerID: "speaker-2", personID: laura.id
+        )
+
+        let storedOptional = await repository.meeting(id: meetingID)
+        let stored = try XCTUnwrap(storedOptional)
+        XCTAssertNil(model.errorMessage)
+        let assignment = try XCTUnwrap(stored.speakerPersonAssignments.first)
+        XCTAssertEqual(assignment.sourceRecordingID, microphone.id)
+        XCTAssertEqual(assignment.canonicalTemporarySpeakerID, "speaker-2")
+        XCTAssertEqual(stored.participants.first { $0.id == assignment.meetingParticipantID }?.personID, laura.id)
+        XCTAssertTrue(model.speakerNameProposals(meetingID: meetingID).isEmpty, "Laura is assigned now")
+    }
+
+    func testManualDetectSpeakersCoversMicrophoneWithoutSystemAudio() async throws {
+        let directory = testDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = StepARepository()
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a")
+        await repository.save(Meeting(
+            id: meetingID,
+            title: "Sala",
+            audioRecordings: [microphone],
+            transcriptSegments: [TranscriptSegment(
+                meetingID: meetingID, startTime: 0, endTime: 2, text: "Hola", sourceRecordingID: microphone.id
+            )],
+            status: .completed
+        ))
+        let diarizer = TwoVoiceRoomDiarizer()
+        let model = makeModel(directory: directory, repository: repository, diarizer: diarizer)
+        await model.load()
+
+        await model.diarizeMeeting(meetingID: meetingID)
+
+        let channels = await diarizer.receivedChannels()
+        XCTAssertEqual(channels, [.microphone])
+        let storedOptional = await repository.meeting(id: meetingID)
+        XCTAssertEqual(storedOptional?.diarizationTurns.count, 4)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testSpeakerLabelsNameTheChannelWhenBothAreDiarized() {
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "m.m4a")
+        let system = AudioRecordingReference(meetingID: meetingID, relativePath: "s.m4a", channel: .systemAudio)
+        var meeting = Meeting(
+            id: meetingID,
+            title: "Mixta",
+            audioRecordings: [microphone, system],
+            diarizationTurns: [turn(meetingID, microphone.id, "speaker-1")],
+            status: .completed
+        )
+        XCTAssertEqual(TemporarySpeakerDisplayName.label(for: "speaker-1", recordingID: microphone.id, in: meeting), "Hablante 1")
+        meeting.diarizationTurns.append(turn(meetingID, system.id, "speaker-1"))
+        XCTAssertEqual(TemporarySpeakerDisplayName.label(for: "speaker-1", recordingID: microphone.id, in: meeting), "Hablante 1 · sala")
+        XCTAssertEqual(TemporarySpeakerDisplayName.label(for: "speaker-1", recordingID: system.id, in: meeting), "Hablante 1 · llamada")
     }
 
     // MARK: Name proposals
@@ -519,9 +681,11 @@ private enum StepAError: LocalizedError {
 private actor StepADiarizer: DiarizationProvider {
     nonisolated let identifier = "test.step-a.diarizer"
     private var calls = 0
+    private var channels: [AudioRecordingReference.Channel] = []
 
     func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
         calls += 1
+        channels.append(request.recording.channel)
         return [DiarizationTurn(
             meetingID: request.meetingID,
             startTime: 1,
@@ -533,6 +697,50 @@ private actor StepADiarizer: DiarizationProvider {
     }
 
     func callCount() -> Int { calls }
+    func receivedChannels() -> [AudioRecordingReference.Channel] { channels }
+}
+
+/// The measured room case: two people on one microphone, four turns.
+private actor TwoVoiceRoomDiarizer: DiarizationProvider {
+    nonisolated let identifier = "test.room.diarizer"
+    private var channels: [AudioRecordingReference.Channel] = []
+
+    func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
+        channels.append(request.recording.channel)
+        return [(0.0, 2.5, "speaker-1"), (2.5, 5.0, "speaker-2"), (5.0, 7.5, "speaker-1"), (7.5, 10.0, "speaker-2")]
+            .map { start, end, speaker in
+                DiarizationTurn(
+                    meetingID: request.meetingID,
+                    startTime: start,
+                    endTime: end,
+                    sourceRecordingID: request.recording.id,
+                    providerIdentifier: identifier,
+                    temporarySpeakerID: speaker
+                )
+            }
+    }
+
+    func receivedChannels() -> [AudioRecordingReference.Channel] { channels }
+}
+
+/// Four microphone segments, one per spoken turn.
+private actor FourTurnSpeechProvider: SpeechToTextProvider {
+    nonisolated let identifier = "test.room.speech"
+
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: (0..<4).map { index in
+            TranscriptSegment(
+                meetingID: request.meetingID,
+                startTime: Double(index) * 2.5 + 0.2,
+                endTime: Double(index) * 2.5 + 2.3,
+                text: "Turno \(index + 1)",
+                sourceRecordingID: recording.id,
+                providerIdentifier: identifier,
+                localeIdentifier: request.localeIdentifiers.first
+            )
+        })
+    }
 }
 
 private struct SilentFileDetector: SpeechTurnDetecting {

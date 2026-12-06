@@ -6,6 +6,7 @@ enum MeetingProcessingStage: String, Codable, Equatable, Sendable, CaseIterable 
     case transcribingMicrophone
     case transcribingSystemAudio
     case diarizingSystemAudio
+    case diarizingMicrophone
 }
 
 /// A non-blocking outcome collected while the chain runs. These are the same
@@ -98,10 +99,12 @@ enum ContextualVocabularyBuilder {
     }
 }
 
-/// A display-only suggestion that a temporary system-audio speaker may be one
-/// of the meeting's planned attendees. It is never persisted; only an explicit
+/// A display-only suggestion that a temporary speaker (call audio or a shared-room
+/// microphone) may be one of the meeting's planned attendees. It is never persisted; only an explicit
 /// user confirmation through the existing assignment path creates evidence.
-struct SpeakerNameProposal: Equatable, Sendable {
+struct SpeakerNameProposal: Equatable, Sendable, Identifiable {
+    /// Unique across channels: «speaker-1» of the room is not «speaker-1» of the call.
+    var id: String { "\(sourceRecordingID.uuidString)-\(canonicalTemporarySpeakerID)" }
     let sourceRecordingID: UUID
     let canonicalTemporarySpeakerID: String
     let candidatePersonIDs: [UUID]
@@ -114,24 +117,35 @@ enum SpeakerNameProposer {
         for meeting: Meeting,
         persons: [Person]
     ) -> [SpeakerNameProposal] {
-        guard !meeting.plannedAttendeePersonIDs.isEmpty,
-              let system = meeting.audioRecordings.first(where: { $0.channel == .systemAudio }) else {
-            return []
-        }
+        guard !meeting.plannedAttendeePersonIDs.isEmpty else { return [] }
         let resolver = SpeakerClusterResolver()
-        let canonicalSpeakers = Array(Set(meeting.diarizationTurns.compactMap { turn -> String? in
-            guard turn.sourceRecordingID == system.id else { return nil }
-            return resolver.canonicalTemporarySpeakerID(
-                for: turn.temporarySpeakerID,
-                meetingID: meeting.id,
-                sourceRecordingID: system.id,
-                corrections: meeting.speakerClusterCorrections
-            )
-        })).sorted()
-        let namedSpeakers = Set(meeting.speakerLabels.filter { $0.sourceRecordingID == system.id }
-            .map(\.canonicalTemporarySpeakerID))
-            .union(meeting.speakerPersonAssignments.filter { $0.sourceRecordingID == system.id }
+        // Every diarized channel: the call audio and, when people share the
+        // room, the microphone. Microphone speakers are listed first.
+        let recordings = meeting.audioRecordings
+            .filter { recording in
+                meeting.diarizationTurns.contains { $0.sourceRecordingID == recording.id }
+            }
+            .sorted {
+                if $0.channel == $1.channel { return $0.createdAt < $1.createdAt }
+                return $0.channel == .microphone
+            }
+        let unnamed: [(recordingID: UUID, speaker: String)] = recordings.flatMap { recording in
+            let canonicalSpeakers = Set(meeting.diarizationTurns.compactMap { turn -> String? in
+                guard turn.sourceRecordingID == recording.id else { return nil }
+                return resolver.canonicalTemporarySpeakerID(
+                    for: turn.temporarySpeakerID,
+                    meetingID: meeting.id,
+                    sourceRecordingID: recording.id,
+                    corrections: meeting.speakerClusterCorrections
+                )
+            })
+            let namedSpeakers = Set(meeting.speakerLabels.filter { $0.sourceRecordingID == recording.id }
                 .map(\.canonicalTemporarySpeakerID))
+                .union(meeting.speakerPersonAssignments.filter { $0.sourceRecordingID == recording.id }
+                    .map(\.canonicalTemporarySpeakerID))
+            return canonicalSpeakers.subtracting(namedSpeakers).sorted()
+                .map { (recordingID: recording.id, speaker: $0) }
+        }
         let assignedPersonIDs = Set(meeting.speakerPersonAssignments.compactMap { assignment in
             meeting.participants.first(where: { $0.id == assignment.meetingParticipantID })?.personID
         })
@@ -139,7 +153,6 @@ enum SpeakerNameProposer {
         let candidates = meeting.plannedAttendeePersonIDs.filter {
             knownPersonIDs.contains($0) && !assignedPersonIDs.contains($0)
         }
-        let unnamed = canonicalSpeakers.filter { !namedSpeakers.contains($0) }
         guard !candidates.isEmpty, !unnamed.isEmpty else { return [] }
         let names = Dictionary(uniqueKeysWithValues: persons.map { ($0.id, $0.displayName) })
         let ordered = candidates.sorted {
@@ -148,11 +161,45 @@ enum SpeakerNameProposer {
         let single = candidates.count == 1 && unnamed.count == 1
         return unnamed.map {
             SpeakerNameProposal(
-                sourceRecordingID: system.id,
-                canonicalTemporarySpeakerID: $0,
+                sourceRecordingID: $0.recordingID,
+                canonicalTemporarySpeakerID: $0.speaker,
                 candidatePersonIDs: ordered,
                 isSingleMatch: single
             )
+        }
+    }
+}
+
+/// How a temporary speaker cluster is shown: «Hablante N». When more than one
+/// channel was diarized the clusters are independent per channel, so the
+/// channel is added to keep «Hablante 1» of the room apart from the call's.
+enum TemporarySpeakerDisplayName {
+    static func diarizedRecordings(in meeting: Meeting) -> [AudioRecordingReference] {
+        let diarized = Set(meeting.diarizationTurns.map(\.sourceRecordingID))
+        return meeting.audioRecordings
+            .filter { diarized.contains($0.id) }
+            .sorted {
+                if $0.channel == $1.channel { return $0.createdAt < $1.createdAt }
+                return $0.channel == .microphone
+            }
+    }
+
+    static func label(for identifier: String, recordingID: UUID?, in meeting: Meeting) -> String {
+        let base: String
+        if identifier.hasPrefix("speaker-"),
+           let number = identifier.split(separator: "-").last {
+            base = "Hablante \(number)"
+        } else {
+            base = identifier
+        }
+        guard let recordingID,
+              diarizedRecordings(in: meeting).count > 1,
+              let channel = meeting.audioRecordings.first(where: { $0.id == recordingID })?.channel else {
+            return base
+        }
+        switch channel {
+        case .microphone: return "\(base) · sala"
+        case .systemAudio: return "\(base) · llamada"
         }
     }
 }

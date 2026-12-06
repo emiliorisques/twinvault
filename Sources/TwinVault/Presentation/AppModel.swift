@@ -1383,6 +1383,55 @@ final class AppModel {
     }
 
     func diarizeSystemAudio(meetingID: UUID) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard let recording = meeting.audioRecordings.first(where: { $0.channel == .systemAudio }) else {
+            if diarizationProvider == nil {
+                report("Local speaker diarization is unavailable.", kind: .diarizationUnavailable)
+            } else {
+                report("System audio is required for this first speaker-diarization phase.")
+            }
+            return
+        }
+        await diarizeRecording(meetingID: meetingID, recordingID: recording.id)
+    }
+
+    /// Recordings whose speakers are separated: system audio (when present)
+    /// and the microphone whenever it holds transcribed speech, so two people
+    /// sharing one room are not collapsed into a single «Micrófono» speaker.
+    static func diarizableRecordings(in meeting: Meeting) -> [AudioRecordingReference] {
+        meeting.audioRecordings
+            .filter { recording in
+                switch recording.channel {
+                case .systemAudio: true
+                case .microphone:
+                    meeting.transcriptSegments.contains { $0.sourceRecordingID == recording.id }
+                }
+            }
+            .sorted {
+                if $0.channel == $1.channel { return $0.createdAt < $1.createdAt }
+                return $0.channel == .microphone
+            }
+    }
+
+    /// Manual «Detect speakers»: every diarizable channel, one after another.
+    func diarizeMeeting(meetingID: UUID) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard diarizationProvider != nil else {
+            report("Local speaker diarization is unavailable.", kind: .diarizationUnavailable)
+            return
+        }
+        let recordings = Self.diarizableRecordings(in: meeting)
+        guard !recordings.isEmpty else {
+            report("Transcribe the meeting first: speakers are separated on channels with speech.")
+            return
+        }
+        for recording in recordings {
+            if Task.isCancelled { return }
+            await diarizeRecording(meetingID: meetingID, recordingID: recording.id)
+        }
+    }
+
+    func diarizeRecording(meetingID: UUID, recordingID: UUID) async {
         guard diarizationActivity == nil,
               let provider = diarizationProvider,
               var meeting = meetings.first(where: { $0.id == meetingID }) else {
@@ -1391,8 +1440,7 @@ final class AppModel {
             }
             return
         }
-        guard let recording = meeting.audioRecordings.first(where: { $0.channel == .systemAudio }) else {
-            report("System audio is required for this first speaker-diarization phase.")
+        guard let recording = meeting.audioRecordings.first(where: { $0.id == recordingID }) else {
             return
         }
 
@@ -1440,6 +1488,8 @@ final class AppModel {
             await load()
         } catch is CancellationError {
             // Existing turns remain untouched until a complete run is persisted.
+        } catch LocalDiarizationError.noSpeechDetected where recording.channel == .microphone {
+            // The microphone transcript keeps its single-channel attribution.
         } catch {
             if Task.isCancelled { return }
             report(error.localizedDescription, kind: .stageFailed)
@@ -1447,13 +1497,17 @@ final class AppModel {
     }
 
     func startSystemAudioDiarization(meetingID: UUID) {
+        startDiarization(meetingID: meetingID)
+    }
+
+    func startDiarization(meetingID: UUID) {
         guard diarizationTask == nil, diarizationActivity == nil,
               transcriptionTask == nil, transcriptionActivity == nil,
               transcribingMeetingID == nil else { return }
         errorMessage = nil
         diarizationTask = Task { @MainActor [weak self] in
             defer { self?.diarizationTask = nil }
-            await self?.diarizeSystemAudio(meetingID: meetingID)
+            await self?.diarizeMeeting(meetingID: meetingID)
         }
     }
 
@@ -1734,7 +1788,7 @@ final class AppModel {
         processingMeetingID = meetingID
         processingWarnings = []
         if let diarizer = diarizationProvider as? any ModelPreparing,
-           meeting.audioRecordings.contains(where: { $0.channel == .systemAudio }) {
+           !meeting.audioRecordings.isEmpty {
             // Loaded while the microphone is transcribed; used a minute later.
             Task(priority: .utility) { _ = await diarizer.prepareLocalModels() }
         }
@@ -1786,17 +1840,28 @@ final class AppModel {
             }
         }
 
-        if let system = recordings.first(where: { $0.channel == .systemAudio }),
-           !silentRecordingIDs.contains(system.id),
-           meetings.first(where: { $0.id == meetingID })?.diarizationTurns
-            .contains(where: { $0.sourceRecordingID == system.id }) != true {
-            processingStage = .diarizingSystemAudio
-            await setProcessingState(.running(stage: .diarizingSystemAudio), meetingID: meetingID)
-            await diarizeSystemAudio(meetingID: meetingID)
-            if Task.isCancelled {
-                await setProcessingState(.cancelled(stage: .diarizingSystemAudio), meetingID: meetingID)
-                return
+        // Speakers are separated on every channel that still has speech: the
+        // microphone too, so people sharing one room become Hablante 1 / 2.
+        if diarizationProvider != nil,
+           let current = meetings.first(where: { $0.id == meetingID }) {
+            for recording in Self.diarizableRecordings(in: current)
+            where !silentRecordingIDs.contains(recording.id)
+                && !current.diarizationTurns.contains(where: { $0.sourceRecordingID == recording.id }) {
+                let stage: MeetingProcessingStage = recording.channel == .microphone
+                    ? .diarizingMicrophone : .diarizingSystemAudio
+                processingStage = stage
+                await setProcessingState(.running(stage: stage), meetingID: meetingID)
+                await diarizeRecording(meetingID: meetingID, recordingID: recording.id)
+                if Task.isCancelled {
+                    await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
+                    return
+                }
             }
+        } else if diarizationProvider == nil,
+                  let system = recordings.first(where: { $0.channel == .systemAudio }),
+                  !silentRecordingIDs.contains(system.id) {
+            processingStage = .diarizingSystemAudio
+            report("Local speaker diarization is unavailable.", kind: .diarizationUnavailable)
         }
 
         await setProcessingState(

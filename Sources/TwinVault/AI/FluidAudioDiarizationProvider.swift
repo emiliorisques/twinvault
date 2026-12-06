@@ -23,7 +23,7 @@ enum LocalDiarizationError: LocalizedError, Equatable {
         case .unreadableRecording:
             "This audio recording is incomplete or damaged and cannot be analyzed. Choose another meeting or make a new recording."
         case .noSpeechDetected:
-            "No speaker turns were detected in the system audio."
+            "No speaker turns were detected in this recording."
         }
     }
 }
@@ -289,14 +289,17 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
 
     private let audioDirectory: URL
     private let engine: any LocalDiarizationEngine
+    private let levelsMicrophoneGain: Bool
 
     init(
         audioDirectory: URL,
         modelsDirectory: URL,
-        engine: (any LocalDiarizationEngine)? = nil
+        engine: (any LocalDiarizationEngine)? = nil,
+        levelsMicrophoneGain: Bool = true
     ) {
         self.audioDirectory = audioDirectory.standardizedFileURL
         self.engine = engine ?? FluidAudioOfflineDiarizationEngine(modelsDirectory: modelsDirectory)
+        self.levelsMicrophoneGain = levelsMicrophoneGain
     }
 
     func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
@@ -322,8 +325,34 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
         } catch {
             throw LocalDiarizationError.unreadableRecording
         }
+        // A shared-room microphone carries voices at very different levels;
+        // a levelled temporary copy keeps the quieter person from being
+        // missed. It never leaves this Mac and is deleted right after.
+        var analysisURL = fileURL
+        var levelledCopyDirectory: URL?
+        if recording.channel == .microphone, levelsMicrophoneGain {
+            let directory = FileManager.default.temporaryDirectory
+                .appending(path: "TwinVault-diarization-\(UUID().uuidString)", directoryHint: .isDirectory)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let copy = directory.appending(path: "levelled.caf")
+                try LocalSpeechGainLevelingWriter().writeLevelledCopy(of: fileURL, to: copy)
+                analysisURL = copy
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: directory)
+                throw CancellationError()
+            } catch {
+                // Levelling is an aid, not a requirement: use the original.
+            }
+            levelledCopyDirectory = directory
+        }
+        defer {
+            if let levelledCopyDirectory {
+                try? FileManager.default.removeItem(at: levelledCopyDirectory)
+            }
+        }
         let rawTurns = DiarizationStabilityReconciler().reconcile(try await engine.diarize(
-            fileURL: fileURL,
+            fileURL: analysisURL,
             progressHandler: request.progressHandler
         )).filter { $0.endTime > $0.startTime }
         guard !rawTurns.isEmpty else { throw LocalDiarizationError.noSpeechDetected }
