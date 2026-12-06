@@ -452,6 +452,112 @@ final class ConcurrentEditTests: XCTestCase {
     }
 }
 
+/// Codex r5: while one channel is transcribed again, its segments are about
+/// to be replaced, so corrections on that same channel must wait, and if one
+/// slips in anyway the new transcript must not silently orphan it.
+@MainActor
+final class SameChannelRetranscriptionTests: XCTestCase {
+    private func setUp(gate: DeletionGate) async throws -> (AppModel, DeletionTestRepository, Meeting, URL) {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "tv-same-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let repository = DeletionTestRepository()
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: GatedSpeechToText(gate: gate), audioDirectory: directory,
+            speechTurnDetector: DeletionSpeechDetector()
+        )
+        var meeting = reviewFixture()
+        meeting.audioRecordings.append(
+            AudioRecordingReference(meetingID: meeting.id, relativePath: "system.m4a", channel: .systemAudio)
+        )
+        for recording in meeting.audioRecordings {
+            try Data("audio".utf8).write(to: directory.appending(path: recording.relativePath))
+        }
+        await repository.save(meeting)
+        await model.load()
+        return (model, repository, meeting, directory)
+    }
+
+    func testCorrectionOnTheChannelBeingTranscribedIsRejected() async throws {
+        let gate = DeletionGate()
+        let (model, repository, meeting, directory) = try await setUp(gate: gate)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let segment = meeting.transcriptSegments[0]
+        let recordingID = try XCTUnwrap(segment.sourceRecordingID)
+        let other = try XCTUnwrap(meeting.audioRecordings.first { $0.id != recordingID })
+
+        model.startTranscription(meetingID: meeting.id, recordingID: recordingID)
+        XCTAssertTrue(model.isSegmentEditingBlocked(meetingID: meeting.id, recordingID: recordingID))
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        XCTAssertTrue(model.isSegmentEditingBlocked(meetingID: meeting.id, recordingID: recordingID))
+        XCTAssertFalse(model.isSegmentEditingBlocked(meetingID: meeting.id, recordingID: other.id))
+
+        await model.correctTranscriptSegment(meetingID: meeting.id, segmentID: segment.id, correctedText: "Editada")
+        XCTAssertNotNil(model.errorMessage)
+        let during = await repository.meeting(id: meeting.id)
+        XCTAssertEqual(try XCTUnwrap(during).transcriptCorrections, [])
+
+        await gate.open()
+        for _ in 0..<2_000 where model.activeWork(for: meeting.id) != nil { await Task.yield() }
+
+        XCTAssertFalse(model.isSegmentEditingBlocked(meetingID: meeting.id, recordingID: recordingID))
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.transcriptCorrections, [])
+        XCTAssertEqual(stored.transcriptSegments.filter { $0.sourceRecordingID == recordingID }.map(\.text), ["tarde"])
+        XCTAssertEqual(stored.latestTranscriptionVersion(for: recordingID)?.status, .completed)
+    }
+
+    func testResetOnTheChannelBeingTranscribedIsRejected() async throws {
+        let gate = DeletionGate()
+        let (model, repository, meeting, directory) = try await setUp(gate: gate)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let segment = meeting.transcriptSegments[0]
+        let recordingID = try XCTUnwrap(segment.sourceRecordingID)
+        await model.correctTranscriptSegment(meetingID: meeting.id, segmentID: segment.id, correctedText: "Editada")
+
+        model.startTranscription(meetingID: meeting.id, recordingID: recordingID)
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        await model.resetTranscriptCorrection(meetingID: meeting.id, segmentID: segment.id)
+        XCTAssertNotNil(model.errorMessage)
+
+        let during = await repository.meeting(id: meeting.id)
+        XCTAssertEqual(try XCTUnwrap(during).transcriptCorrections.map(\.correctedText), ["Editada"])
+        await gate.open()
+        for _ in 0..<2_000 where model.activeWork(for: meeting.id) != nil { await Task.yield() }
+    }
+
+    func testCorrectionWrittenDuringTheRunKeepsTheOldTranscript() async throws {
+        let gate = DeletionGate()
+        let (model, repository, meeting, directory) = try await setUp(gate: gate)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let segment = meeting.transcriptSegments[0]
+        let recordingID = try XCTUnwrap(segment.sourceRecordingID)
+        let oldTexts = meeting.transcriptSegments.filter { $0.sourceRecordingID == recordingID }.map(\.text)
+
+        model.startTranscription(meetingID: meeting.id, recordingID: recordingID)
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        // A writer that bypasses the model's guard (another window, a sync).
+        let correction = TranscriptSegmentCorrection(
+            meetingID: meeting.id, transcriptSegmentID: segment.id,
+            originalText: segment.text, correctedText: "Editada"
+        )
+        _ = try await repository.updateMeeting(id: meeting.id) { $0.transcriptCorrections.append(correction) }
+
+        await gate.open()
+        for _ in 0..<2_000 where model.activeWork(for: meeting.id) != nil { await Task.yield() }
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.transcriptCorrections, [correction])
+        XCTAssertEqual(stored.transcriptSegments.filter { $0.sourceRecordingID == recordingID }.map(\.text), oldTexts)
+        XCTAssertTrue(stored.transcriptSegments.contains { $0.id == segment.id })
+        let version = try XCTUnwrap(stored.latestTranscriptionVersion(for: recordingID))
+        XCTAssertEqual(version.status, .failed)
+        XCTAssertNotNil(version.failureDescription)
+    }
+}
+
 /// Codex r5: hashing audio for evidence metadata takes long; a correction
 /// made meanwhile must survive the metadata backfill and the safe repair.
 @MainActor

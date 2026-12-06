@@ -1652,7 +1652,12 @@ struct MeetingDetailView: View {
                                     )
                                 }
                                 .labelStyle(.iconOnly)
-                                .help("Revisar o corregir este fragmento")
+                                .disabled(model.isSegmentEditingBlocked(
+                                    meetingID: meeting.id, recordingID: segment.sourceRecordingID
+                                ))
+                                .help(model.isSegmentEditingBlocked(meetingID: meeting.id, recordingID: segment.sourceRecordingID)
+                                      ? "Este canal se está transcribiendo de nuevo"
+                                      : "Revisar o corregir este fragmento")
                             }
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1674,6 +1679,9 @@ struct MeetingDetailView: View {
                                     }
                                 }
                                 .font(.caption)
+                                .disabled(model.isSegmentEditingBlocked(
+                                    meetingID: meeting.id, recordingID: segment.sourceRecordingID
+                                ))
                             }
                         }
                         .padding(.vertical, 4)

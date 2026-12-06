@@ -27,6 +27,23 @@ enum MeetingActiveWork: Equatable {
     case evidenceMaintenance
 }
 
+enum TranscriptionCommitError: Error, LocalizedError {
+    /// A correction was attempted on a channel being transcribed again.
+    case channelBeingTranscribed
+    /// The channel's corrections changed while it was transcribed again; the
+    /// new transcript was not swapped in so they are not orphaned.
+    case correctionsChangedDuringRun
+
+    var errorDescription: String? {
+        switch self {
+        case .channelBeingTranscribed:
+            "Este canal se está transcribiendo de nuevo. Corrige el fragmento cuando termine."
+        case .correctionsChangedDuringRun:
+            "Las correcciones de este canal cambiaron mientras se transcribía de nuevo: se conserva la transcripción anterior con sus correcciones. Vuelve a transcribir si quieres sustituirla."
+        }
+    }
+}
+
 enum MeetingDeletionError: Error, LocalizedError {
     case meetingDeleted
 
@@ -100,6 +117,10 @@ final class AppModel {
     /// Meetings whose cancelled work outlived a deletion attempt: writes stay
     /// refused until that work ends.
     private(set) var lingeringWorkMeetingIDs: Set<UUID> = []
+    /// Single channel queued for «Transcribe Again» (before its activity
+    /// starts) and meeting whose channels are all being transcribed again.
+    private var queuedRetranscriptionRecordingID: UUID?
+    private var wholeMeetingRetranscriptionID: UUID?
     /// How long a deletion waits for cancelled work before giving up.
     var deletionWorkTimeout: Duration = .seconds(20)
     /// File-system operations used by deletion; tests replace them so nothing
@@ -1031,6 +1052,19 @@ final class AppModel {
         return meeting.canBeApproved && activeWork(for: meetingID) == nil
     }
 
+    /// Whether transcript corrections on `recordingID` must wait: that
+    /// channel is being transcribed again (manually, as part of the whole
+    /// meeting, or by the automatic chain), and its segments are about to be
+    /// replaced by new ones with new ids, which would orphan a correction.
+    func isSegmentEditingBlocked(meetingID: UUID, recordingID: UUID?) -> Bool {
+        if processingMeetingID == meetingID || wholeMeetingRetranscriptionID == meetingID { return true }
+        guard let recordingID else { return false }
+        if let activity = transcriptionActivity, activity.meetingID == meetingID, activity.recordingID == recordingID {
+            return true
+        }
+        return transcriptionTaskMeetingID == meetingID && queuedRetranscriptionRecordingID == recordingID
+    }
+
     /// Whether a meeting is being deleted right now. While it is, nothing
     /// may start or be saved for it (see `deleteMeeting`).
     func isDeletingMeeting(_ meetingID: UUID) -> Bool {
@@ -1417,6 +1451,10 @@ final class AppModel {
             errorMessage = "That transcript segment no longer exists."
             return
         }
+        guard !isSegmentEditingBlocked(meetingID: meetingID, recordingID: segment.sourceRecordingID) else {
+            errorMessage = TranscriptionCommitError.channelBeingTranscribed.localizedDescription
+            return
+        }
         let normalizedText = correctedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedText.isEmpty, normalizedText.count <= 10_000 else {
             errorMessage = "Enter corrected text between 1 and 10,000 characters."
@@ -1456,6 +1494,10 @@ final class AppModel {
             return
         }
         guard meeting.transcriptCorrections.contains(where: { $0.transcriptSegmentID == segmentID }) else { return }
+        guard !isSegmentEditingBlocked(meetingID: meetingID, recordingID: segment.sourceRecordingID) else {
+            errorMessage = TranscriptionCommitError.channelBeingTranscribed.localizedDescription
+            return
+        }
         do {
             try await updateMeeting(meetingID) { meeting in
                 meeting.transcriptCorrections.removeAll { $0.transcriptSegmentID == segmentID }
@@ -1517,11 +1559,14 @@ final class AppModel {
             // Start and end are applied to the meeting as stored at that
             // moment, never by saving the copy taken here: edits made while
             // the model runs (notes, title, other channels) are kept.
-            try await updateMeeting(meetingID) { stored in
+            let started = try await updateMeeting(meetingID) { stored in
                 stored.preserveLegacyTranscriptIfNeeded(for: recordingID)
                 stored.transcriptionVersions.append(run)
                 stored.updatedAt = .now
             }
+            // Corrections of this channel when the run started: if they change
+            // meanwhile, the new segments are not swapped in silently.
+            let correctionsAtStart = started.map { Self.corrections(of: recordingID, in: $0) } ?? []
             await load()
             let output = try await speechToText.transcribe(TranscriptionRequest(
                 meetingID: meetingID,
@@ -1556,6 +1601,9 @@ final class AppModel {
             let reviewIntervals = output.reviewIntervals
             let localeIdentifiers = profile.localeIdentifiers
             try await updateMeeting(meetingID) { meeting in
+                guard Self.corrections(of: recordingID, in: meeting) == correctionsAtStart else {
+                    throw TranscriptionCommitError.correctionsChangedDuringRun
+                }
                 if let runIndex = meeting.transcriptionVersions.firstIndex(where: { $0.id == run.id }) {
                     meeting.transcriptionVersions[runIndex].status = .completed
                     meeting.transcriptionVersions[runIndex].engines = engines
@@ -1608,6 +1656,12 @@ final class AppModel {
                 status: .cancelled,
                 failureDescription: nil
             )
+        } catch TranscriptionCommitError.correctionsChangedDuringRun {
+            let message = TranscriptionCommitError.correctionsChangedDuringRun.localizedDescription
+            await finishTranscriptionVersion(
+                meetingID: meetingID, versionID: run.id, status: .failed, failureDescription: message
+            )
+            report(message, kind: .stageFailed)
         } catch {
             if Task.isCancelled {
                 await finishTranscriptionVersion(
@@ -1626,6 +1680,14 @@ final class AppModel {
             )
             report(error.localizedDescription, kind: .stageFailed)
         }
+    }
+
+    /// The corrections attached to segments of `recordingID`, by id.
+    nonisolated private static func corrections(of recordingID: UUID, in meeting: Meeting) -> [TranscriptSegmentCorrection] {
+        let segmentIDs = Set(meeting.transcriptSegments.filter { $0.sourceRecordingID == recordingID }.map(\.id))
+        return meeting.transcriptCorrections
+            .filter { segmentIDs.contains($0.transcriptSegmentID) }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
     private func finishTranscriptionVersion(
@@ -1659,10 +1721,12 @@ final class AppModel {
               diarizationTask == nil, diarizationActivity == nil,
               !deletingMeetingIDs.contains(meetingID) else { return }
         transcriptionTaskMeetingID = meetingID
+        queuedRetranscriptionRecordingID = recordingID
         transcriptionTask = Task { @MainActor [weak self] in
             defer {
                 self?.transcriptionTask = nil
                 self?.transcriptionTaskMeetingID = nil
+                self?.queuedRetranscriptionRecordingID = nil
             }
             await self?.transcribe(
                 meetingID: meetingID,
@@ -1681,7 +1745,11 @@ final class AppModel {
         }
 
         transcribingMeetingID = meetingID
-        defer { transcribingMeetingID = nil }
+        wholeMeetingRetranscriptionID = meetingID
+        defer {
+            transcribingMeetingID = nil
+            wholeMeetingRetranscriptionID = nil
+        }
         var skippedChannels: [String] = []
         let recordings = meeting.audioRecordings.sorted {
             if $0.channel == $1.channel { return $0.createdAt < $1.createdAt }
