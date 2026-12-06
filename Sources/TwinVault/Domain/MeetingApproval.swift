@@ -170,12 +170,27 @@ extension Meeting {
             }
             certified.append(refreshed)
         }
-        // Every segment the owner sees must come from a certified version.
-        let certifiedKeys = Set(certified.map { CertifiedKey(transcriptionID: $0.transcriptionID, version: $0.version) })
+        // Every segment the owner sees must be a segment of a certified
+        // version, identical to it (identity, recording, times, speaker,
+        // text) and with the same effective text once corrections apply.
+        // Matching transcription id and version number is not enough.
+        var certifiedSegments: [CertifiedKey: [UUID: TranscriptSegment]] = [:]
+        for version in certified {
+            certifiedSegments[CertifiedKey(transcriptionID: version.transcriptionID, version: version.version)] =
+                Dictionary(version.segments.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        let resolver = TranscriptTextResolver()
+        var seen = Set<UUID>()
         for segment in candidate.transcriptSegments {
-            guard let transcriptionID = segment.transcriptionID,
+            guard seen.insert(segment.id).inserted,
+                  let transcriptionID = segment.transcriptionID,
                   let version = segment.transcriptionVersion,
-                  certifiedKeys.contains(CertifiedKey(transcriptionID: transcriptionID, version: version)) else {
+                  let certifiedSegment = certifiedSegments[
+                      CertifiedKey(transcriptionID: transcriptionID, version: version)
+                  ]?[segment.id],
+                  certifiedSegment == segment,
+                  resolver.text(for: segment, corrections: candidate.transcriptCorrections)
+                      == resolver.text(for: certifiedSegment, corrections: candidate.transcriptCorrections) else {
                 throw MeetingApprovalError.shownTranscriptNotCertified(segmentID: segment.id)
             }
         }

@@ -263,4 +263,56 @@ final class MeetingApprovalTests: XCTestCase {
         try meeting.approve()
         XCTAssertTrue(meeting.isApproved)
     }
+
+    // MARK: Shown text must be the certified text (Codex r4 P1)
+
+    /// Codex's reproduction: a visible segment with another text but the
+    /// keys of a valid version.
+    func testShownSegmentWithOtherTextAndValidKeysIsRejected() {
+        var meeting = readyMeeting()
+        let real = meeting.transcriptSegments[0]
+        meeting.transcriptSegments.append(TranscriptSegment(
+            meetingID: meeting.id, transcriptionID: real.transcriptionID, transcriptionVersion: real.transcriptionVersion,
+            sequenceNumber: 9, startTime: 4, endTime: 5, text: "Texto nunca certificado",
+            sourceRecordingID: real.sourceRecordingID
+        ))
+        XCTAssertThrowsError(try meeting.approve()) { error in
+            guard case .shownTranscriptNotCertified = error as? MeetingApprovalError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+        }
+        XCTAssertFalse(meeting.isApproved)
+    }
+
+    func testShownSegmentWhoseTextDiffersFromItsCertifiedTwinIsRejected() {
+        var meeting = readyMeeting()
+        let real = meeting.transcriptSegments[0]
+        meeting.transcriptSegments[0] = TranscriptSegment(
+            id: real.id, meetingID: real.meetingID, transcriptionID: real.transcriptionID,
+            transcriptionVersion: real.transcriptionVersion, sequenceNumber: real.sequenceNumber,
+            startTime: real.startTime, endTime: real.endTime, temporarySpeakerID: real.temporarySpeakerID,
+            text: "Otra cosa", confidence: real.confidence, sourceRecordingID: real.sourceRecordingID,
+            providerIdentifier: real.providerIdentifier, localeIdentifier: real.localeIdentifier
+        )
+        XCTAssertThrowsError(try meeting.approve())
+        XCTAssertNil(meeting.approval)
+    }
+
+    func testDuplicatedShownSegmentIsRejected() {
+        var meeting = readyMeeting()
+        meeting.transcriptSegments.append(meeting.transcriptSegments[0])
+        XCTAssertThrowsError(try meeting.approve())
+    }
+
+    func testCorrectedShownTextIsCertifiedWithItsCorrection() throws {
+        var meeting = readyMeeting()
+        let segment = meeting.transcriptSegments[0]
+        meeting.transcriptCorrections.append(TranscriptSegmentCorrection(
+            meetingID: meeting.id, transcriptSegmentID: segment.id, transcriptionID: segment.transcriptionID,
+            transcriptionVersion: segment.transcriptionVersion, originalText: segment.text, correctedText: "Corregida"
+        ))
+        try meeting.approve()
+        let content = try XCTUnwrap(meeting.transcriptReviewAttestations.last?.canonicalContent)
+        XCTAssertTrue(String(decoding: content, as: UTF8.self).contains("Corregida"))
+    }
 }
