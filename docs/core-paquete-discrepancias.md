@@ -35,6 +35,7 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 | D11 | **`calendar_uid_sha256` e idioma.** TwinVault no guarda el id del evento de calendario. | Sin `calendar_uid_sha256`. El idioma es el más frecuente en los fragmentos revisados (`es`, `en`…). | Guardar el UID del evento al grabar, si F1 lo quiere para deduplicar. **F1** |
 | D12 | **Volver a dar por buena tras un cambio.** No hay `GET` del recibo (§5). | Si Core ya tiene la reunión, el paquete nuevo hace `supersede` del `publication_id` guardado. Si el recibo anterior se perdió y se cambió la reunión antes de repetir, Core responde 409 `conversation_exists` y queda rechazada, con el motivo visible. | Aceptable en v1. Otra opción es que el 409 de Core diga cuál es la cabeza. **F1** |
 | D13 | **Cloudflare Access.** El §5 lleva también `CF-Access-Client-Id/Secret`, que se configuran «en la ventana, no ahora» (§6.5). | No se envían. | Añadirlas en el Llavero y en el emisor cuando exista el service token. **Emilio** |
+| D15 | **Qué cubre la aprobación.** La aprobación guarda dos huellas: la del contenido revisado y la del contenido publicable (correos normalizados, participantes y personas). | El paquete solo sale de lo que cubren esas huellas: título, notas, la transcripción certificada, los avisos y los correos, más la configuración de la conexión. Si alguno cambia, la reunión vuelve a revisión y no se envía. Fuera de las huellas quedan las fechas de inicio y fin y el canal de cada grabación: son técnicos y no cambian tras grabar. Una aprobación antigua, sin la huella publicable, no se envía hasta volver a darla por buena. | Nada que decidir, salvo que F1 quiera las fechas dentro de la huella. **—** |
 | D14 | **Estado `rejected`.** Es nuevo en `MeetingApproval.CoreDelivery`. | Una versión anterior de TwinVault no sabría leer una reunión rechazada. | Solo importa si se vuelve a una versión anterior. Nada que hacer. |
 
 ## Qué falta para encender (con OK de Emilio)
@@ -85,8 +86,10 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 - Está apagado salvo que `CoreDelivery.enabled` sea verdadero y existan URL (https, o loopback en pruebas), conexión,
   correo del dueño, instalación y una llave con el formato `coos_ci`. Apagado no lee la base ni el Llavero, y no escribe
   nada.
-- Se ejecuta al abrir la app y después de cada «Dar por buena». Recorre la cola `Meeting.awaitingCoreDelivery`, de la
-  más antigua a la más nueva.
+- Se ejecuta al abrir la app y después de cada «Dar por buena» que sale bien. Recorre la cola
+  `Meeting.awaitingCoreDelivery`, de la más antigua a la más nueva.
+- Se salta las reuniones que se están borrando o ya se borraron, y lo vuelve a comprobar antes de cada una. Todo lo
+  que escribe pasa por `AppModel.persistMeeting`, que rechaza esas reuniones.
 - Monta el paquete una sola vez y lo guarda congelado en la aprobación antes del primer envío. Los reintentos mandan
   los mismos bytes con la misma `Idempotency-Key`, así que Core responde 200 con el mismo recibo (idempotencia por
   huella).
