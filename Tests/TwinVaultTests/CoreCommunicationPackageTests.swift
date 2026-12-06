@@ -155,6 +155,87 @@ final class CoreCommunicationPackageParityTests: XCTestCase {
         ))
     }
 
+    /// Python's ints are unbounded: Core parses, digests and compares them exactly (Codex r1 P3).
+    func testIntegersBeyondInt64AreKeptExactly() throws {
+        let big = "100000000000000000000"
+        XCTAssertEqual(try CoreJSON.parse(Data("[\(big),-\(big)]".utf8)), .array([.bigInteger(big), .bigInteger("-" + big)]))
+        XCTAssertEqual(try CoreJSON.parse(Data("[\(big)]".utf8)).canonicalBytes(), Data("[\(big)]".utf8))
+        XCTAssertNoThrow(try CoreJSON.parse(Data(String(repeating: "9", count: 4300).utf8)))
+        XCTAssertThrowsError(try CoreJSON.parse(Data(String(repeating: "9", count: 4301).utf8)))   // Python's digit limit
+
+        // Digests from Python (json.dumps sort_keys, zeroed fields) for the valid fixture with a huge locator.
+        let valid = try CoreJSON.parse(Self.fixture("valid.json"))
+        func setting(_ node: CoreJSON, _ path: ArraySlice<String>, _ value: CoreJSON) -> CoreJSON {
+            guard let key = path.first else { return value }
+            switch node {
+            case var .object(members):
+                members[key] = setting(members[key] ?? .null, path.dropFirst(), value)
+                return .object(members)
+            case var .array(items):
+                let i = Int(key)!
+                items[i] = setting(items[i], path.dropFirst(), value)
+                return .array(items)
+            default:
+                return node
+            }
+        }
+        func withLocator(_ start: String, _ end: String, digest: String) -> CoreJSON {
+            var document = setting(valid, ["payload", "facts", "0", "locator", "start_ms"], .bigInteger(start))
+            document = setting(document, ["payload", "facts", "0", "locator", "end_ms"], .bigInteger(end))
+            document = setting(document, ["integrity", "manifest_sha256"], .string(digest))
+            return setting(document, ["approval", "approved_manifest_sha256"], .string(digest))
+        }
+        let ascending = "7776feb22a22fc624ba04b33a6919dc3f164a1b3749e95fa5e28b1189f50304b"
+        let descending = "51dcbb4c7d2d10343442b7de505a79d86661e6384aedd35acde37fe411fed390"
+        let accepted = withLocator(big, "100000000000000000001", digest: ascending)
+        XCTAssertEqual(try CoreCommunicationDigest.manifestSHA256(of: accepted), ascending)
+        XCTAssertNoThrow(try CorePackageValidator.validate(body: accepted.canonicalBytes()))
+        // end < start, both beyond Int64: clamping would hide it; the exact comparison does not.
+        let refused = withLocator("100000000000000000001", big, digest: descending)
+        XCTAssertEqual(try CoreCommunicationDigest.manifestSHA256(of: refused), descending)
+        XCTAssertThrowsError(try CorePackageValidator.validate(body: refused.canonicalBytes())) {
+            XCTAssertEqual(($0 as? CorePackageRejection)?.code, "fact_invalid")
+        }
+        // Where the schema has a maximum (or a constant), a huge value is refused.
+        XCTAssertThrowsError(try CorePackageValidator.Structure.integer(.bigInteger(big), min: 1, max: 6, "/x"))
+        XCTAssertThrowsError(try CorePackageValidator.Structure.integer(.bigInteger("-" + big), min: 0, "/x"))
+        XCTAssertEqual(CoreJSON.compareIntegers(.integer(-1), .bigInteger("-" + big)), .orderedDescending)
+        XCTAssertEqual(CoreJSON.compareIntegers(.integer(0), .integer(0)), .orderedSame)
+    }
+
+    /// `approval.subject` is checked with Python's `uuid.UUID(text)`; expectations from Python 3.14.
+    func testConnectionSubjectIsParsedAsPythonDoes() {
+        let cases: [(String, Bool)] = [
+            ("3737a5892d2c4517bce4a3cc31f5b419", true),
+            ("3737A5892D2C4517BCE4A3CC31F5B419", true),
+            ("{3737a5892d2c4517bce4a3cc31f5b419}", true),
+            ("urn:uuid:3737a5892d2c4517bce4a3cc31f5b419", true),
+            ("uuid:{3737a5892d2c4517bce4a3cc31f5b419}", true),
+            ("0x37a5892d2c4517bce4a3cc31f5b419", true),
+            ("+737a5892d2c4517bce4a3cc31f5b419", true),
+            (" 737a5892d2c4517bce4a3cc31f5b41 ", true),
+            ("37_7a5892d2c4517bce4a3cc31f5b419", true),
+            ("3__7a5892d2c4517bce4a3cc31f5b419", false),
+            ("_737a5892d2c4517bce4a3cc31f5b419", false),
+            ("3737a5892d2c4517bce4a3cc31f5b41_", false),
+            ("0x_7a5892d2c4517bce4a3cc31f5b419", true),
+            ("{{3737a5892d2c4517bce4a3cc31f5b419}}", true),
+            ("3737a5892d2c4517bce4a3cc31f5b419urn:", true),
+            ("٣737a5892d2c4517bce4a3cc31f5b419", true),
+            ("3737a5892d2c4517bce4a3cc31f5b41g", false),
+            ("3737a5892d2c4517bce4a3cc31f5b41", false),
+            ("+-37a5892d2c4517bce4a3cc31f5b419", false),
+            ("0X37a5892d2c4517bce4a3cc31f5b419", true),
+            ("\t737a5892d2c4517bce4a3cc31f5b419", true),
+            ("ur-n:3737a5892d2c4517bce4a3cc31f5b419", false),
+            ("37a5-892d2d2c4517bce4a3cc31f5b419", true),
+            ("3737a589-2d2c-4517-bce4-a3cc31f5b419", true),
+        ]
+        for (subject, python) in cases {
+            XCTAssertEqual(CoreText.isPythonUUID(subject), python, subject)
+        }
+    }
+
     func testIdempotencyHeaderIsComparedAsAUUID() throws {
         let body = try Self.fixture("valid.json")
         XCTAssertNoThrow(try CorePackageValidator.validate(body: body, idempotencyHeader: "ACB4437F-CEA4-4040-A093-FE690CB1BBE5"))

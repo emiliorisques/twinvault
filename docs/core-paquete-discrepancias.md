@@ -23,7 +23,7 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 | # | Qué | Qué hace TwinVault ahora | Propuesta (decide) |
 |---|---|---|---|
 | D1 | **Acta / resumen.** El contrato pide un resumen de 1 a 6 líneas y como mucho 1200 caracteres. TwinVault no genera acta propia. El resumen de Granola de las importadas es largo y no lo escribió el dueño. | Solo se envían las notas del dueño, y solo si ya caben (1 a 6 líneas, ≤ 1200). No se recortan ni se reescriben. Si no caben, el paquete va sin resumen. | Un campo «Resumen para Core» en la reunión, que el dueño escribe o corrige al darla por buena. Otra opción es un resumen local que el dueño revisa. Nada va a una IA externa. **Emilio** |
-| D2 | **Aviso de grabación.** Si `recording_notice` es `unknown`, Core no admite el resumen (`summary_not_admitted`). TwinVault no guarda si se avisó. | Envía `unknown` y omite el resumen. Hay un ajuste global `CoreDelivery.recordingNoticeAlwaysGiven`, apagado: si Emilio siempre avisa, lo enciende y el resumen viaja con `notified`. | Una casilla «Avisé de que se grababa» por reunión en la barra de «Dar por buena», o el ajuste global. **Emilio** |
+| D2 | **Aviso de grabación.** Si `recording_notice` es `unknown`, Core no admite el resumen (`summary_not_admitted`). | Cada aprobación guarda si se avisó (`MeetingApproval.recordingNotified`) y el paquete usa ese valor. El ajuste global `CoreDelivery.recordingNoticeAlwaysGiven` (apagado) solo es el valor por defecto de las aprobaciones nuevas: cambiarlo no toca las ya hechas. Las aprobaciones antiguas, sin el campo, van como `unknown` y sin resumen. | Una casilla «Avisé de que se grababa» en la barra de «Dar por buena», que hoy toma el ajuste global. **Emilio** |
 | D3 | **Empresa.** Emilio decidió que vaya la empresa. El contrato no tiene ese campo (§3.1: `relationships` no entra en v1). Core la deduce de los asistentes enlazados (§9.4). | No envía empresa ni dominio. | Dejarlo así: Core decide con sus vínculos persona-empresa. Si hace falta una pista, añadir `company_domain_hint` en una 1.1. **F1 / Emilio** |
 | D4 | **Tareas.** TwinVault no tiene lista de tareas. Los «próximos pasos» de Granola no dicen de quién es cada tarea, y un compromiso `theirs` necesita el asistente que lo debe. | El constructor acepta compromisos (`CoreCommitmentDraft`), pero la app aún no le pasa ninguno. Un `theirs` sin asistente conocido no se envía. | Lista de tareas en la reunión, de quién y para cuándo, revisada al darla por buena. **Emilio** |
 | D5 | **Un solo `transcript_ref` con dos canales.** Una reunión con micrófono y audio del sistema tiene dos transcripciones, y cada una tiene su certificación. | Referencia compuesta y estable. Huella = SHA-256 de `twinvault-composite-transcript-v1` más las huellas certificadas por canal, en orden. Los ids se derivan de los reales. Versión = la mayor. Revisión = la suma. Con un solo canal se envía la certificación tal cual. | Aceptar la compuesta documentada en el contrato, o `transcript_refs[]` en una 1.1. **F1** |
@@ -33,10 +33,12 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 | D9 | **Nulo frente a ausente.** Dan huellas distintas. Los fixtures escriben `due_on: null` y omiten los demás opcionales. | La misma política que los fixtures: un opcional sin valor se omite, salvo `due_on`, que siempre se escribe. Cada lado calcula la huella sobre lo enviado, así que no hay conflicto. | Dejar escrita la convención en el contrato. **F1** |
 | D10 | **Health check.** El contrato espera un análisis de salud con política y hallazgos. TwinVault tiene avisos de procesamiento. | Sin avisos: `passed`. Con avisos: `passed_with_warnings`, con un hallazgo `twinvault_<tipo>` por tipo y `accepted_for_publication = true`, porque el dueño la dio por buena viéndolos. `policy_version = twinvault-hc-1`. | Confirmar que esa lectura vale. **F1** |
 | D11 | **`calendar_uid_sha256` e idioma.** TwinVault no guarda el id del evento de calendario. | Sin `calendar_uid_sha256`. El idioma es el más frecuente en los fragmentos revisados (`es`, `en`…). | Guardar el UID del evento al grabar, si F1 lo quiere para deduplicar. **F1** |
-| D12 | **Volver a dar por buena tras un cambio.** No hay `GET` del recibo (§5). | Si Core ya tiene la reunión, el paquete nuevo hace `supersede` del `publication_id` guardado. Si el recibo anterior se perdió y se cambió la reunión antes de repetir, Core responde 409 `conversation_exists` y queda rechazada, con el motivo visible. | Aceptable en v1. Otra opción es que el 409 de Core diga cuál es la cabeza. **F1** |
+| D12 | **Volver a dar por buena tras un cambio.** No hay `GET` del recibo ni de la cabeza (§5). | Si Core ya tiene la reunión, el paquete nuevo hace `supersede` del `publication_id` guardado. Si el recibo anterior se perdió, Core responde 409 `conversation_exists` o `stale_head`: la reunión queda «por conciliar» (`.reconcile`) con el motivo visible y el botón «Volver a enviar». Volver a enviar monta un paquete nuevo con la misma cabeza; si Core la sigue viendo vieja, vuelve a quedar por conciliar. | Que el 409 de Core diga cuál es la cabeza, o un `GET` de la conversación. Sin eso, conciliar es manual en Core. **F1** |
 | D13 | **Cloudflare Access.** El §5 lleva también `CF-Access-Client-Id/Secret`, que se configuran «en la ventana, no ahora» (§6.5). | No se envían. | Añadirlas en el Llavero y en el emisor cuando exista el service token. **Emilio** |
 | D15 | **Qué cubre la aprobación.** La aprobación guarda dos huellas: la del contenido revisado y la del contenido publicable (correos normalizados, participantes y personas). | El paquete solo sale de lo que cubren esas huellas: título, notas, la transcripción certificada, los avisos y los correos, más la configuración de la conexión. Si alguno cambia, la reunión vuelve a revisión y no se envía. Fuera de las huellas quedan las fechas de inicio y fin y el canal de cada grabación: son técnicos y no cambian tras grabar. Una aprobación antigua, sin la huella publicable, no se envía hasta volver a darla por buena. | Nada que decidir, salvo que F1 quiera las fechas dentro de la huella. **—** |
-| D14 | **Estado `rejected`.** Es nuevo en `MeetingApproval.CoreDelivery`. | Una versión anterior de TwinVault no sabría leer una reunión rechazada. | Solo importa si se vuelve a una versión anterior. Nada que hacer. |
+| D14 | **Estados `rejected` y `reconcile`.** Son nuevos en `MeetingApproval.CoreDelivery`. | Una versión anterior de TwinVault no sabría leer esas reuniones. | Solo importa si se vuelve a una versión anterior. Nada que hacer. |
+| D16 | **Enteros sin límite.** Python acepta enteros de cualquier tamaño (hasta 4300 cifras); Swift tenía `Int64`. | Los enteros fuera de `Int64` se guardan exactos como texto: la huella y la capa 1 los tratan como Python, y la única regla que compara dos enteros (`locator.end_ms < start_ms`) los compara exactos. Solo el modelo tipado los recorta. Más de 4300 cifras: JSON inválido, como en Python. | Endurecer el contrato: `maximum` en `start_ms`, `end_ms`, `transcript_version` y `content_revision` (p. ej. 2^53−1). Además la columna de PostgreSQL probablemente no admite más que `bigint`. **F1** |
+| D17 | **`approval.subject` como UUID.** Core lo comprueba con `uuid.UUID(texto)`, que admite `urn:uuid:`, llaves, sin guiones, `0x`, signo `+`, espacios, guiones bajos y cifras Unicode. | `CoreText.isPythonUUID` reproduce esa función (casos comprobados con Python 3.14). TwinVault siempre escribe la forma 8-4-4-4-12 en minúsculas. | Endurecer el contrato: patrón 8-4-4-4-12 en el esquema para `subject` cuando `authority = coos-source-connection`. **F1** |
 
 ## Qué falta para encender (con OK de Emilio)
 
@@ -88,17 +90,33 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
   nada.
 - Se ejecuta al abrir la app y después de cada «Dar por buena» que sale bien. Recorre la cola
   `Meeting.awaitingCoreDelivery`, de la más antigua a la más nueva.
-- Se salta las reuniones que se están borrando o ya se borraron, y lo vuelve a comprobar antes de cada una. Todo lo
-  que escribe pasa por `AppModel.persistMeeting`, que rechaza esas reuniones.
+- Se salta las reuniones que se están borrando o ya se borraron, y lo vuelve a comprobar antes de cada una.
+- Vuelve a leer cada reunión de la base antes de montar el paquete. Solo escribe los campos de entrega de la
+  aprobación, en una transacción, y solo si la aprobación guardada sigue siendo la misma (fecha y las dos huellas) y
+  sigue vigente. Si la reunión cambió o se volvió a dar por buena mientras esperaba a Core, no marca nada y la deja a
+  la aprobación nueva. Un guardado de la interfaz con una copia anterior conserva lo que el emisor anotó para esa
+  misma aprobación (`keepingCoreDelivery`).
 - Monta el paquete una sola vez y lo guarda congelado en la aprobación antes del primer envío. Los reintentos mandan
   los mismos bytes con la misma `Idempotency-Key`, así que Core responde 200 con el mismo recibo (idempotencia por
   huella).
-- `.sent` solo con un recibo 200 o 201 cuyo `manifest_sha256` y `conversation_id` son los de ese paquete.
+- `.sent` solo con un recibo 200 o 201 cuyo `manifest_sha256` y `conversation_id` son los de ese paquete y con
+  `state = current`. Con `withdrawn` o `superseded` queda «por conciliar». Otro estado para la cola sin marcar nada.
+- No sigue redirecciones: ni el cuerpo ni la llave salen hacia otra dirección. Una respuesta 3xx para la cola
+  (`redirected`).
 - Sin respuesta, timeout, 408 o 5xx: hasta 5 intentos con espera de 2, 4, 8 y 16 s. Después la reunión queda pendiente
   para la próxima vez.
-- Otros 4xx del paquete (400, 403, 409, 413, 415, 422): `.rejected`, con el código de Core visible en la reunión
-  («Company OS no la aceptó (código)»). No se reintenta.
-- 401 (llave), 404 (entrada apagada) y 429 (límite): para la cola sin marcar nada.
+- Los 4xx se clasifican por el código de Core (`CoreIntakeAnswer`):
+  - Contenido rechazado (capas 1 a 3, p. ej. `schema_invalid`, `quote_invalid`, `summary_not_admitted`): `.rejected`,
+    visible («Company OS no aceptó su contenido (código). Corrige la reunión y vuelve a darla por buena»). Ese mismo
+    paquete no se reenvía.
+  - Llave, instalación o configuración (401, `owner_not_participant`, `installation_mismatch`, `source_mismatch`,
+    `approval_mismatch`, `comms_forbidden`, `policy_*`…): para la cola; la reunión sigue pendiente y sale cuando se
+    arregla.
+  - Conflicto con lo que tiene Core (`stale_head`, `conversation_exists`, `idempotency_conflict`,
+    `comms_state_changed`, otro 409): «por conciliar», con «Volver a enviar». La cola sigue con las demás.
+  - Defecto de TwinVault (413, 415, `idempotency_header_mismatch`, `manifest_reused`, un 4xx desconocido): para la cola,
+    la reunión sigue pendiente con el motivo visible y «Volver a enviar».
+- 404 (entrada apagada) y 429 (límite): para la cola sin marcar nada.
 - La llave solo está en el Llavero. No va a archivos, a la base ni a logs. Se prueba que no llega a la reunión guardada.
 
 ## No hecho

@@ -21,12 +21,49 @@ indirect enum CoreJSON: Equatable, Sendable {
     case array([CoreJSON])
     case string(String)
     case integer(Int64)
+    /// An integer outside Int64, kept exactly as its decimal text (Python's ints are unbounded,
+    /// so Core digests and checks it exactly; Codex r1 P3).
+    case bigInteger(String)
     case bool(Bool)
     case null
 
     subscript(key: String) -> CoreJSON? {
         if case let .object(members) = self { return members[key] }
         return nil
+    }
+
+    subscript(index: Int) -> CoreJSON? {
+        if case let .array(items) = self, items.indices.contains(index) { return items[index] }
+        return nil
+    }
+
+    func clampedIntegers() -> CoreJSON {
+        switch self {
+        case let .object(members): return .object(members.mapValues { $0.clampedIntegers() })
+        case let .array(items): return .array(items.map { $0.clampedIntegers() })
+        case let .bigInteger(text): return .integer(text.hasPrefix("-") ? .min : .max)
+        default: return self
+        }
+    }
+
+    /// Exact order of two integers, as Python compares its ints. Nil if either is not one.
+    static func compareIntegers(_ a: CoreJSON, _ b: CoreJSON) -> ComparisonResult? {
+        func parts(_ value: CoreJSON) -> (negative: Bool, digits: String)? {
+            switch value {
+            case let .integer(number): return (number < 0, String(number.magnitude))
+            case let .bigInteger(text): return (text.hasPrefix("-"), String(text.drop { $0 == "-" }))
+            default: return nil
+            }
+        }
+        guard let x = parts(a), let y = parts(b) else { return nil }
+        let xZero = x.digits == "0", yZero = y.digits == "0"
+        let xSign = xZero ? 0 : (x.negative ? -1 : 1), ySign = yZero ? 0 : (y.negative ? -1 : 1)
+        if xSign != ySign { return xSign < ySign ? .orderedAscending : .orderedDescending }
+        let magnitude: ComparisonResult = x.digits.count != y.digits.count
+            ? (x.digits.count < y.digits.count ? .orderedAscending : .orderedDescending)
+            : (x.digits == y.digits ? .orderedSame : (x.digits < y.digits ? .orderedAscending : .orderedDescending))
+        guard xSign < 0, magnitude != .orderedSame else { return magnitude }
+        return magnitude == .orderedAscending ? .orderedDescending : .orderedAscending
     }
 }
 
@@ -124,6 +161,7 @@ extension CoreJSON {
         case .null: out += Array("null".utf8)
         case let .bool(value): out += Array((value ? "true" : "false").utf8)
         case let .integer(value): out += Array(String(value).utf8)
+        case let .bigInteger(text): out += Array(text.utf8)
         case let .string(value): Self.writeString(value, into: &out)
         case let .array(items):
             out.append(UInt8(ascii: "["))
@@ -263,10 +301,11 @@ extension CoreJSON {
             if index < bytes.count, [UInt8(ascii: "."), UInt8(ascii: "e"), UInt8(ascii: "E")].contains(bytes[index]) {
                 throw CorePackageRejection.schema("number")
             }
-            guard let text = String(bytes: bytes[start..<index], encoding: .utf8), let value = Int64(text) else {
-                throw Self.invalid
-            }
-            return .integer(value)
+            guard let text = String(bytes: bytes[start..<index], encoding: .utf8) else { throw Self.invalid }
+            if let value = Int64(text) { return .integer(value) }
+            // Python refuses integers of more than 4300 digits (`sys.int_info.default_max_str_digits`).
+            guard digits <= 4300 else { throw Self.invalid }
+            return .bigInteger(text)
         }
 
         mutating func parseString() throws -> String {
@@ -709,8 +748,11 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
         try CoreJSON.parse(JSONEncoder().encode(self))
     }
 
+    /// The typed model has Int64 fields: an integer beyond them is clamped for this decode only.
+    /// Digest and layer 1 use the exact value; the one rule that compares two integers
+    /// (fact locator) reads them from the document (`CorePackageValidator.rules`).
     static func decode(_ document: CoreJSON) throws -> CoreCommunicationPackage {
-        try JSONDecoder().decode(CoreCommunicationPackage.self, from: document.canonicalBytes())
+        try JSONDecoder().decode(CoreCommunicationPackage.self, from: document.clampedIntegers().canonicalBytes())
     }
 
     /// Fills both digest fields and returns the canonical body that goes on the wire.
@@ -768,7 +810,7 @@ enum CorePackageValidator {
               sameUUID(derived.transcriptVersionID, ref.transcriptVersionID) else {
             throw CorePackageRejection(422, "binding_mismatch")
         }
-        try rules(package)
+        try rules(package, document: document)
         return Result(document: document, manifestSHA256: computed)
     }
 
@@ -778,7 +820,9 @@ enum CorePackageValidator {
     }
 
     /// Layer 3, as `comms_intake.rules`.
-    static func rules(_ p: CoreCommunicationPackage) throws {
+    ///
+    /// - Parameter document: the package as parsed, so integers beyond Int64 compare exactly.
+    static func rules(_ p: CoreCommunicationPackage, document: CoreJSON? = nil) throws {
         func reject(_ status: Int, _ code: String) -> CorePackageRejection { CorePackageRejection(status, code) }
         if p.review.localDeclaration.status != "attested" { throw reject(422, "not_reviewed") }
         let hc = p.healthCheck
@@ -802,7 +846,7 @@ enum CorePackageValidator {
         }
         let isPolicy = p.approval.authority == "policy"
         if isPolicy != Patterns.policySubject.matches(p.approval.subject) { throw reject(422, "approval_mismatch") }
-        if p.approval.authority == "coos-source-connection", UUID(uuidString: p.approval.subject) == nil {
+        if p.approval.authority == "coos-source-connection", !CoreText.isPythonUUID(p.approval.subject) {
             throw reject(422, "approval_mismatch")
         }
         let pl = p.payload
@@ -844,7 +888,7 @@ enum CorePackageValidator {
             if c.side == "ours", c.counterpartRef != nil { throw reject(422, "commitment_invalid") }
             if let due = c.dueOn, !CoreStamp.isRealDay(due) { throw reject(422, "commitment_invalid") }
         }
-        for f in pl.facts {
+        for (index, f) in pl.facts.enumerated() {
             if f.kind == "inferred" { throw reject(422, "fact_kind_not_admitted") }
             if !refSet.contains(f.subjectRef.lowercased()) { throw reject(422, "fact_invalid") }
             if !(CoreCommunicationContract.factsCatalog[f.factKey]?.contains(f.valueCode) ?? false) {
@@ -854,7 +898,15 @@ enum CorePackageValidator {
             if length < 1 || length > CoreCommunicationContract.maxQuoteLength || CoreText.pythonStrip(f.quote).isEmpty {
                 throw reject(422, "quote_invalid")
             }
-            if let locator = f.locator, locator.endMs < locator.startMs { throw reject(422, "fact_invalid") }
+            if let locator = f.locator {
+                let raw = document?["payload"]?["facts"]?[index]?["locator"]
+                if let start = raw?["start_ms"], let end = raw?["end_ms"],
+                   let order = CoreJSON.compareIntegers(end, start) {
+                    if order == .orderedAscending { throw reject(422, "fact_invalid") }
+                } else if locator.endMs < locator.startMs {
+                    throw reject(422, "fact_invalid")
+                }
+            }
         }
     }
 
@@ -1093,7 +1145,12 @@ enum CorePackageValidator {
         }
 
         static func integer(_ value: CoreJSON, min: Int64, max: Int64? = nil, _ path: String) throws {
-            guard case let .integer(number) = value, number >= min, number <= (max ?? .max) else {
+            switch value {
+            case let .integer(number) where number >= min && number <= (max ?? .max):
+                return
+            case let .bigInteger(text) where !text.hasPrefix("-") && max == nil:
+                return   // beyond Int64 but above any minimum, and no maximum: Python accepts it
+            default:
                 throw CorePackageRejection.schema(path)
             }
         }
@@ -1193,6 +1250,49 @@ enum CoreText {
     /// Python's `str.strip()`.
     static func pythonStrip(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether Python's `uuid.UUID(text)` accepts it (Core's check of `approval.subject`):
+    /// `urn:` and `uuid:` removed anywhere, braces stripped from both ends, hyphens removed,
+    /// exactly 32 characters left, then `int(hex, 16)`: surrounding whitespace, one sign, an
+    /// optional `0x`, single underscores between digits, any Unicode decimal digit; the value
+    /// must fit in 128 bits (Codex r1 P3).
+    static func isPythonUUID(_ text: String) -> Bool {
+        var hex = text.replacingOccurrences(of: "urn:", with: "").replacingOccurrences(of: "uuid:", with: "")
+        hex = String(hex.unicodeScalars.drop { $0 == "{" || $0 == "}" })
+        while let last = hex.unicodeScalars.last, last == "{" || last == "}" { hex.unicodeScalars.removeLast() }
+        hex = hex.replacingOccurrences(of: "-", with: "")
+        guard hex.unicodeScalars.count == 32 else { return false }
+        var scalars = Array(pythonStrip(hex).unicodeScalars)
+        var negative = false
+        if let sign = scalars.first, sign == "+" || sign == "-" { negative = sign == "-"; scalars.removeFirst() }
+        if scalars.count >= 2, scalars[0] == "0", scalars[1] == "x" || scalars[1] == "X" {
+            scalars.removeFirst(2)
+            if scalars.first == "_" { scalars.removeFirst() }   // Python allows 0x_1
+        }
+        var digits: [Int] = []
+        var previousUnderscore = true
+        for scalar in scalars {
+            if scalar == "_" {
+                guard !previousUnderscore else { return false }
+                previousUnderscore = true
+                continue
+            }
+            let value: Int
+            if scalar.properties.numericType == .decimal, let number = scalar.properties.numericValue {
+                value = Int(number)
+            } else if let ascii = scalar.isASCII ? Character(scalar).hexDigitValue : nil {
+                value = ascii
+            } else {
+                return false
+            }
+            digits.append(value)
+            previousUnderscore = false
+        }
+        guard !digits.isEmpty, !previousUnderscore else { return false }
+        let significant = digits.drop { $0 == 0 }
+        if negative { return significant.isEmpty }   // -0 is 0; any other negative is out of range
+        return significant.count <= 32
     }
 
     /// The first `max` Unicode scalars, never splitting a character.
