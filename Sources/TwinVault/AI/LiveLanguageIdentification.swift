@@ -47,6 +47,11 @@ final class LivePCMInbox: @unchecked Sendable {
         }
     }
 
+    /// Samples pushed so far, kept or dropped. Never reset by `drain`.
+    var receivedSampleCount: Int {
+        state.withLock { $0.receivedSamples }
+    }
+
     var droppedSampleRatio: Double {
         state.withLock { state in
             state.receivedSamples > 0 ? Double(state.droppedSamples) / Double(state.receivedSamples) : 0

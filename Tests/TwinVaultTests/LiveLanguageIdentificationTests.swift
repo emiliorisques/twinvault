@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 import XCTest
 @testable import TwinVault
@@ -294,26 +295,137 @@ private struct NamedProvider: SpeechToTextProvider {
 
 /// Regression for the 6 Dec crash: the microphone tap callback ran with
 /// main-actor isolation and trapped on AVAudioEngine's real-time thread.
+/// These tests call the exact block `start` installs (and the exact sink the
+/// service installs for system audio) from a background queue. Buffers are
+/// created on that queue, so nothing non-Sendable crosses threads.
+@MainActor
 final class LiveMicrophoneTapIsolationTests: XCTestCase {
-    func testTapBlockRunsOffTheMainThreadWithoutTrapping() throws {
+    func testBlockInstalledByStartRunsOffTheMainThreadAndFeedsTheInbox() async throws {
+        let installer = FakeTapInstaller()
+        let tap = LiveMicrophoneAnalysisTap(installer: installer)
         let inbox = LivePCMInbox()
         let firstBuffer = expectation(description: "first buffer reported")
-        let block = LiveMicrophoneAnalysisTap.makeTapBlock(inbox: inbox) { _ in firstBuffer.fulfill() }
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
-        buffer.frameLength = 4_800
+        try tap.start(inbox: inbox) { _ in firstBuffer.fulfill() }
+        XCTAssertTrue(installer.started)
+        let block = try XCTUnwrap(installer.block)
+
         let finished = expectation(description: "audio-thread calls finished")
         DispatchQueue(label: "test.audio-realtime", qos: .userInteractive).async {
             XCTAssertFalse(Thread.isMainThread)
+            let buffer = makeSilentPCMBuffer(frames: 4_800)
             block(buffer, AVAudioTime(sampleTime: 0, atRate: 48_000))
             block(buffer, AVAudioTime(sampleTime: 4_800, atRate: 48_000))
             finished.fulfill()
         }
-        wait(for: [firstBuffer, finished], timeout: 5)
+        await fulfillment(of: [firstBuffer, finished], timeout: 5)
         let chunks = inbox.drain()
         XCTAssertEqual(chunks.count, 2)
         XCTAssertEqual(chunks.first?.streamTime ?? -1, 0, accuracy: 0.0001)
         XCTAssertEqual(chunks.last?.streamTime ?? -1, 0.1, accuracy: 0.0001)
         XCTAssertGreaterThan(chunks.first?.samples.count ?? 0, 0)
+
+        tap.stop()
+        XCTAssertTrue(installer.stopped)
     }
+
+    func testServiceStartWiresBothChannelsToBackgroundSafeCallbacks() async throws {
+        let installer = FakeTapInstaller()
+        let tee = FakeAnalysisTee()
+        let service = LocalLiveLanguageAnalysisService(
+            engine: SilentSampleEngine(), systemAudio: tee, makeMicrophoneTapInstaller: { installer }
+        )
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "m.m4a")
+        let system = AudioRecordingReference(meetingID: meetingID, relativePath: "s.m4a", channel: .systemAudio)
+
+        service.start(microphone: microphone, systemAudio: system)
+        let block = try XCTUnwrap(installer.block)
+        let sink = try XCTUnwrap(tee.sink)
+
+        let finished = expectation(description: "capture-thread calls finished")
+        DispatchQueue(label: "test.capture", qos: .userInteractive).async {
+            XCTAssertFalse(Thread.isMainThread)
+            block(makeSilentPCMBuffer(frames: 4_800), AVAudioTime(sampleTime: 0, atRate: 48_000))
+            if let sampleBuffer = makeSilentSampleBuffer(frames: 4_800) {
+                sink(sampleBuffer, 0.5)
+            } else {
+                XCTFail("could not build a test sample buffer")
+            }
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 5)
+
+        XCTAssertGreaterThan(service.liveInbox(for: microphone.id)?.receivedSampleCount ?? 0, 0)
+        XCTAssertGreaterThan(service.liveInbox(for: system.id)?.receivedSampleCount ?? 0, 0)
+        let evidence = await service.finish()
+        XCTAssertEqual(Set(evidence.keys), [microphone.id, system.id])
+        XCTAssertTrue(installer.stopped)
+        XCTAssertTrue(tee.cleared)
+    }
+}
+
+@MainActor
+private final class FakeTapInstaller: AudioTapInstalling {
+    let inputFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+    private(set) var block: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    private(set) var started = false
+    private(set) var stopped = false
+
+    func installTap(
+        bufferSize: AVAudioFrameCount,
+        format: AVAudioFormat,
+        block: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+    ) {
+        self.block = block
+    }
+
+    func start() throws { started = true }
+    func stop() { stopped = true }
+}
+
+@MainActor
+private final class FakeAnalysisTee: SystemAudioAnalysisTeeing {
+    private(set) var sink: (@Sendable (CMSampleBuffer, TimeInterval) -> Void)?
+    private(set) var cleared = false
+
+    func setAnalysisSink(_ sink: (@Sendable (CMSampleBuffer, TimeInterval) -> Void)?) {
+        if sink == nil, self.sink != nil { cleared = true }
+        self.sink = sink
+    }
+}
+
+private struct SilentSampleEngine: SampleLanguageIdentifying {
+    func identifyLanguage(samples16kHz: [Float]) async throws -> (languageCode: String, confidence: Double) {
+        ("es", 0.9)
+    }
+}
+
+/// Silent 48 kHz mono PCM, built on the calling thread.
+private func makeSilentPCMBuffer(frames: AVAudioFrameCount) -> AVAudioPCMBuffer {
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+    buffer.frameLength = frames
+    return buffer
+}
+
+/// The same audio as a `CMSampleBuffer`, like ScreenCaptureKit delivers.
+private func makeSilentSampleBuffer(frames: AVAudioFrameCount) -> CMSampleBuffer? {
+    let pcm = makeSilentPCMBuffer(frames: frames)
+    var timing = CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: 48_000),
+        presentationTimeStamp: .zero,
+        decodeTimeStamp: .invalid
+    )
+    var sampleBuffer: CMSampleBuffer?
+    guard CMSampleBufferCreate(
+        allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false,
+        makeDataReadyCallback: nil, refcon: nil, formatDescription: pcm.format.formatDescription,
+        sampleCount: CMItemCount(frames), sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+        sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sampleBuffer
+    ) == noErr, let sampleBuffer else { return nil }
+    guard CMSampleBufferSetDataBufferFromAudioBufferList(
+        sampleBuffer, blockBufferAllocator: kCFAllocatorDefault,
+        blockBufferMemoryAllocator: kCFAllocatorDefault, flags: 0, bufferList: pcm.audioBufferList
+    ) == noErr else { return nil }
+    return sampleBuffer
 }
