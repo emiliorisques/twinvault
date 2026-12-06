@@ -219,12 +219,18 @@ struct CoreDeliverySender: Sendable {
                       identity: CorePackageIdentity(connectionID: connection, installationID: installation, ownerEmail: owner))
     }
 
-    func drain(_ meetings: [Meeting], save: @Sendable (Meeting) async throws -> Void) async -> Report {
+    /// - Parameter skipping: meetings that must not be sent now (for example, being deleted).
+    ///   `skipping` is read again before each meeting, so one marked mid-drain is left alone.
+    func drain(
+        _ meetings: [Meeting], skipping: @Sendable () async -> Set<UUID> = { [] },
+        save: @Sendable (Meeting) async throws -> Void
+    ) async -> Report {
         var report = Report()
         guard let active else { report.stop = .disabled; return report }
         let builder = CoreCommunicationPackageBuilder(identity: active.identity)
 
         for original in Meeting.awaitingCoreDelivery(meetings) {
+            if await skipping().contains(original.id) { continue }
             var meeting = original
             guard var approval = meeting.approval else { continue }
 

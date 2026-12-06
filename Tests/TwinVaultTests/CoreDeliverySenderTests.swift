@@ -416,6 +416,16 @@ final class CoreDeliverySenderTests: XCTestCase {
         XCTAssertTrue(server.requests.isEmpty)
     }
 
+    func testMeetingsBeingDeletedAreNotSent() async throws {
+        let store = SavedMeetings()
+        let deleting = meeting(start: 0), kept = meeting(start: 5_000)
+        let report = await sender().drain([deleting, kept], skipping: { [deleting.id] }) { await store.save($0) }
+        XCTAssertEqual(report.sent, [kept.id])
+        XCTAssertEqual(server.requests.count, 1)
+        let untouched = await store.meeting(deleting.id)
+        XCTAssertNil(untouched)
+    }
+
     func testTheKeyNeverReachesTheSavedMeeting() async throws {
         let store = SavedMeetings()
         _ = await drain(sender(), [meeting()], into: store)

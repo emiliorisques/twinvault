@@ -1810,12 +1810,12 @@ final class AppModel {
             try meeting.approve(recordingNotified: recordingNotified)
             try await persistMeeting(meeting)
             await load()
-            return true
         } catch {
             errorMessage = error.localizedDescription
             return false
         }
         await sendApprovedMeetingsToCore()
+        return true
     }
 
     @ObservationIgnored private var coreDrainRunning = false
@@ -1832,9 +1832,13 @@ final class AppModel {
         defer { coreDrainRunning = false }
         settings.installationID = CoreDeliverySettings.installationID()
         let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport())
-        let repository = self.repository
         let all = (try? await repository.meetings()) ?? meetings
-        let report = await sender.drain(all) { try await repository.save($0) }
+        // A meeting being deleted is neither sent nor written (persistMeeting refuses it too).
+        let report = await sender.drain(
+            all,
+            skipping: { await MainActor.run { self.deletingMeetingIDs.union(self.deletedMeetingIDs) } },
+            save: { try await self.persistMeeting($0) }
+        )
         coreDeliveryStop = report.stop
         if !report.sent.isEmpty || !report.rejected.isEmpty { await load() }
     }
