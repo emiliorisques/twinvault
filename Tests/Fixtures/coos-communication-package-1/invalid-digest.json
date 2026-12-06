@@ -1,0 +1,154 @@
+{
+  "schema": {
+    "contract": "coos-communication-package",
+    "major": 1,
+    "minor": 0
+  },
+  "manifest": {
+    "manifest_id": "c6268b1b-0b5d-40d0-abbd-b81439bd0482",
+    "created_at": "2026-12-01T10:00:00Z",
+    "producer": "twinvault",
+    "producer_version": "1.0.0",
+    "idempotency_key": "acb4437f-cea4-4040-a093-fe690cb1bbe5",
+    "request_kind": "publish_conversation_version"
+  },
+  "origin": {
+    "namespace": "twinvault",
+    "installation_id": "inst-synthetic-0001",
+    "local_workspace_id": "4f73ecab-901b-4e04-8033-a466f9e5fa0c",
+    "conversation_id": "063ec507-0f00-4e7c-812f-bab4268a66c4",
+    "conversation_kind": "meeting"
+  },
+  "content": {
+    "transcript_ref": {
+      "transcript_id": "af3c3bca-4ac1-4433-ba8f-5df227d87d0c",
+      "transcript_version_id": "6b36ef97-1376-4872-9043-f9f77caa10dd",
+      "transcript_version": 1,
+      "content_revision": 0,
+      "content_sha256": "abababababababababababababababababababababababababababababababab",
+      "review_attestation_id": "546a19f5-860e-4ae4-9ab9-d25855352375"
+    }
+  },
+  "review": {
+    "local_declaration": {
+      "status": "attested",
+      "attestation_id": "546a19f5-860e-4ae4-9ab9-d25855352375",
+      "reviewed_at": "2026-12-01T09:50:00Z"
+    },
+    "reviewer_identity": {
+      "status": "local_unverified"
+    }
+  },
+  "health_check": {
+    "status": "passed",
+    "policy_version": "hc-1",
+    "findings": [],
+    "binding": {
+      "content_sha256": "abababababababababababababababababababababababababababababababab",
+      "review_attestation_id": "546a19f5-860e-4ae4-9ab9-d25855352375"
+    }
+  },
+  "approval": {
+    "status": "approved",
+    "authority": "coos-source-connection",
+    "subject": "3737a589-2d2c-4517-bce4-a3cc31f5b419",
+    "approved_at": "2026-12-01T10:00:00Z",
+    "approved_manifest_sha256": "b209a2a8d5c92e845e78ed252e8230ec65544fd66f57e6dccc90ae6cbb86f815"
+  },
+  "provenance": {
+    "origin_system": "twinvault",
+    "capture_mode": "multi_channel",
+    "model_code": "local-model-1",
+    "template_code": "meeting-v1",
+    "rules_version": "r1",
+    "derived_from": {
+      "transcript_version_id": "6b36ef97-1376-4872-9043-f9f77caa10dd",
+      "review_attestation_id": "546a19f5-860e-4ae4-9ab9-d25855352375"
+    }
+  },
+  "selection": {
+    "included_categories": [
+      "meeting_metadata",
+      "participants",
+      "summary",
+      "commitments",
+      "facts"
+    ],
+    "transcript_included": false,
+    "audio_included": false
+  },
+  "privacy": {
+    "sensitivity": "confidential",
+    "contains_special_category_data": "no",
+    "user_twin_included": false
+  },
+  "assertion_verification": {
+    "status": "not_applicable",
+    "scope": "none"
+  },
+  "supersession": {
+    "mode": "none"
+  },
+  "integrity": {
+    "canonicalization": "rfc8785-zeroed-integrity-field-v1",
+    "manifest_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  "payload": {
+    "meeting": {
+      "title": "Reunión 🚀 «seguimiento» — propuesta sintética",
+      "started_at": "2026-12-01T09:00:00Z",
+      "ended_at": "2026-12-01T09:42:00Z",
+      "language": "es",
+      "capture_mode": "multi_channel",
+      "recording_notice": "notified"
+    },
+    "participants": [
+      {
+        "participant_ref": "ca63fb20-6046-46d8-bdaf-6501de7b0727",
+        "role": "owner",
+        "email": "owner@synthetic-coos.test"
+      },
+      {
+        "participant_ref": "123c3c44-a3e1-458d-bcd7-b4a83f77a836",
+        "role": "attendee",
+        "email": "asistente@synthetic-coos.test",
+        "display_name": "Asistente Ñandú"
+      }
+    ],
+    "summary": {
+      "text": "Línea uno con acentos: áéíóú ñ ✅\nLínea dos: emoji 🤝 y comillas \"dobles\"",
+      "line_count": 2
+    },
+    "commitments": [
+      {
+        "item_ref": "e06b0377-fc84-4f54-af91-247fc7aca392",
+        "side": "theirs",
+        "what": "Confirmar presupuesto sintético",
+        "due_on": null,
+        "counterpart_ref": "123c3c44-a3e1-458d-bcd7-b4a83f77a836"
+      },
+      {
+        "item_ref": "d16c6b02-8be7-4e7c-b1c9-190b8d6661fc",
+        "side": "ours",
+        "what": "Enviar documento sintético",
+        "due_on": "2026-12-05",
+        "assignee_email": "owner@synthetic-coos.test"
+      }
+    ],
+    "facts": [
+      {
+        "item_ref": "50c09ddb-3498-48c9-beee-7180dda40bee",
+        "subject_ref": "123c3c44-a3e1-458d-bcd7-b4a83f77a836",
+        "fact_key": "formato_preferido",
+        "value_code": "one_pager",
+        "kind": "declared",
+        "quote": "Mejor mándame un one-pager 📄",
+        "locator": {
+          "segment_id": "cffa3600-6e37-429c-8ddd-4177da891782",
+          "start_ms": 1000,
+          "end_ms": 4000
+        }
+      }
+    ]
+  }
+}

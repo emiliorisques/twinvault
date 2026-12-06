@@ -1,0 +1,66 @@
+{
+  "contract": "coos-communication-package/1",
+  "schema": "../../coos-communication-package-1.schema.json",
+  "cases": {
+    "valid": {
+      "file": "valid.json",
+      "note": "Accepted. Canonicalization vector: non-ASCII text, emoji, quotes and \\n in the summary.",
+      "layer1": "accept",
+      "expected": {
+        "status": 201,
+        "code": null
+      },
+      "manifest_sha256": "b209a2a8d5c92e845e78ed252e8230ec65544fd66f57e6dccc90ae6cbb86f815"
+    },
+    "invalid-schema": {
+      "file": "invalid-schema.json",
+      "note": "Unknown top-level field: rejected by the schema and by Pydantic (400 schema_invalid).",
+      "layer1": "reject",
+      "expected": {
+        "status": 400,
+        "code": "schema_invalid"
+      },
+      "manifest_sha256": null
+    },
+    "invalid-semantic": {
+      "file": "invalid-semantic.json",
+      "note": "Structurally valid; a 201-character quote fails layer 3 (422 quote_invalid).",
+      "layer1": "accept",
+      "expected": {
+        "status": 422,
+        "code": "quote_invalid"
+      },
+      "manifest_sha256": "a8e0a67e864a5f79e7d0d65e5d8586795459865362c43804a72928d7220752c3"
+    },
+    "invalid-digest": {
+      "file": "invalid-digest.json",
+      "note": "Structurally valid; the digest does not match (422 digest_mismatch).",
+      "layer1": "accept",
+      "expected": {
+        "status": 422,
+        "code": "digest_mismatch"
+      },
+      "manifest_sha256": "b209a2a8d5c92e845e78ed252e8230ec65544fd66f57e6dccc90ae6cbb86f815"
+    },
+    "transcript-included": {
+      "file": "transcript-included.json",
+      "note": "The transcript never travels: extra content field and transcript_included=true (400 schema_invalid).",
+      "layer1": "reject",
+      "expected": {
+        "status": 400,
+        "code": "schema_invalid"
+      },
+      "manifest_sha256": null
+    },
+    "revoke-mode": {
+      "file": "revoke-mode.json",
+      "note": "Withdrawal is a Core web action, never a package mode (400 schema_invalid).",
+      "layer1": "reject",
+      "expected": {
+        "status": 400,
+        "code": "schema_invalid"
+      },
+      "manifest_sha256": null
+    }
+  }
+}

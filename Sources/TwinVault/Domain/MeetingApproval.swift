@@ -10,9 +10,20 @@ import Foundation
 /// tasks; never the audio or the full transcript.
 struct MeetingApproval: Codable, Equatable, Sendable {
     enum CoreDelivery: String, Codable, Sendable {
-        /// Waiting for the Core intake (not built yet) or for a connection.
+        /// Waiting for the Core sender (off until it is configured) or for Core.
         case pending
+        /// Core confirmed it with a receipt for exactly this package.
         case sent
+        /// Core (or TwinVault's own copy of Core's checks) refused this package:
+        /// it will not be retried. The reason is in `coreRejection`.
+        case rejected
+    }
+
+    /// Why a package was refused, in Core's words (`code`), never its content.
+    struct CoreRejection: Codable, Equatable, Sendable {
+        let status: Int
+        let code: String
+        let at: Date
     }
 
     let approvedAt: Date
@@ -30,6 +41,15 @@ struct MeetingApproval: Codable, Equatable, Sendable {
     let payloadFingerprint: String?
     var coreDelivery: CoreDelivery
     var sentToCoreAt: Date?
+    /// The package built for this approval, frozen at the first attempt so
+    /// every retry sends the same bytes with the same idempotency key.
+    var corePackage: CoreSealedPackage?
+    /// `publication_id` of Core's receipt once sent.
+    var corePublicationID: UUID?
+    /// The version Core already holds for this meeting when this approval was
+    /// made (a re-approval after a change): the package supersedes it.
+    var supersedesCorePublicationID: UUID?
+    var coreRejection: CoreRejection?
     /// D2: the owner ticked «Avisé de que se grababa» when approving. Nil in
     /// approvals saved before the checkbox existed.
     let recordingNotified: Bool?
@@ -40,6 +60,7 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         payloadFingerprint: String?,
         coreDelivery: CoreDelivery = .pending,
         sentToCoreAt: Date? = nil,
+        supersedesCorePublicationID: UUID? = nil,
         recordingNotified: Bool? = nil
     ) {
         self.approvedAt = approvedAt
@@ -47,6 +68,7 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         self.payloadFingerprint = payloadFingerprint
         self.coreDelivery = coreDelivery
         self.sentToCoreAt = sentToCoreAt
+        self.supersedesCorePublicationID = supersedesCorePublicationID
         self.recordingNotified = recordingNotified
     }
 }
@@ -209,10 +231,13 @@ extension Meeting {
                 throw MeetingApprovalError.shownTranscriptNotCertified(segmentID: segment.id)
             }
         }
+        // A new approval after Core received an earlier one replaces that version.
+        let head = self.approval.flatMap { $0.coreDelivery == .sent ? $0.corePublicationID : $0.supersedesCorePublicationID }
         let approval = MeetingApproval(
             approvedAt: date,
             contentFingerprint: candidate.reviewableContentFingerprint,
             payloadFingerprint: candidate.publishablePayloadFingerprint,
+            supersedesCorePublicationID: head,
             recordingNotified: recordingNotified
         )
         candidate.approval = approval
