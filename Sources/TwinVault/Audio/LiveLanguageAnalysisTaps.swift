@@ -71,9 +71,26 @@ final class LiveMicrophoneAnalysisTap {
     ) throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        let block = Self.makeTapBlock(inbox: inbox, onFirstBuffer: onFirstBuffer)
+        // Pass the nonisolated block itself: a trailing closure written here
+        // would inherit @MainActor again.
+        input.installTap(onBus: 0, bufferSize: 4_096, format: format, block: block)
+        engine.prepare()
+        try engine.start()
+        isRunning = true
+    }
+
+    /// Builds the real-time tap callback. It is `nonisolated` and `@Sendable`
+    /// on purpose: AVAudioEngine calls it on its own audio thread, and a
+    /// closure written inline in this `@MainActor` class would inherit main-actor
+    /// isolation and trap Swift 6's executor check on the first buffer.
+    nonisolated static func makeTapBlock(
+        inbox: LivePCMInbox,
+        onFirstBuffer: @escaping @Sendable (Date) -> Void
+    ) -> @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
         let converter = LivePCMConverter()
         let firstSampleTime = OSAllocatedUnfairLockBox<AVAudioFramePosition?>(nil)
-        input.installTap(onBus: 0, bufferSize: 4_096, format: format) { buffer, when in
+        return { buffer, when in
             let samples = converter.convert(buffer)
             let start: AVAudioFramePosition = firstSampleTime.update { current in
                 if current == nil {
@@ -88,9 +105,6 @@ final class LiveMicrophoneAnalysisTap {
                 : nil
             inbox.push(samples, streamTime: streamTime)
         }
-        engine.prepare()
-        try engine.start()
-        isRunning = true
     }
 
     func stop() {

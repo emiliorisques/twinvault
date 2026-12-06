@@ -291,3 +291,29 @@ private struct NamedProvider: SpeechToTextProvider {
         )])
     }
 }
+
+/// Regression for the 6 Dec crash: the microphone tap callback ran with
+/// main-actor isolation and trapped on AVAudioEngine's real-time thread.
+final class LiveMicrophoneTapIsolationTests: XCTestCase {
+    func testTapBlockRunsOffTheMainThreadWithoutTrapping() throws {
+        let inbox = LivePCMInbox()
+        let firstBuffer = expectation(description: "first buffer reported")
+        let block = LiveMicrophoneAnalysisTap.makeTapBlock(inbox: inbox) { _ in firstBuffer.fulfill() }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        buffer.frameLength = 4_800
+        let finished = expectation(description: "audio-thread calls finished")
+        DispatchQueue(label: "test.audio-realtime", qos: .userInteractive).async {
+            XCTAssertFalse(Thread.isMainThread)
+            block(buffer, AVAudioTime(sampleTime: 0, atRate: 48_000))
+            block(buffer, AVAudioTime(sampleTime: 4_800, atRate: 48_000))
+            finished.fulfill()
+        }
+        wait(for: [firstBuffer, finished], timeout: 5)
+        let chunks = inbox.drain()
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertEqual(chunks.first?.streamTime ?? -1, 0, accuracy: 0.0001)
+        XCTAssertEqual(chunks.last?.streamTime ?? -1, 0.1, accuracy: 0.0001)
+        XCTAssertGreaterThan(chunks.first?.samples.count ?? 0, 0)
+    }
+}
