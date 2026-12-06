@@ -328,7 +328,7 @@ struct HomeView: View {
                             Task { await model.approveMeeting(meetingID: meeting.id) }
                         }
                         .controlSize(.small)
-                        .disabled(!meeting.canBeApproved)
+                        .disabled(!model.canApproveMeeting(meeting.id))
                         .help("La das por revisada y queda lista para Company OS. Vuelve aquí si la reunión cambia.")
                     case .processing:
                         Text("Procesando").font(.caption).foregroundStyle(.secondary)

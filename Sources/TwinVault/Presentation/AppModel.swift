@@ -942,9 +942,17 @@ final class AppModel {
     /// Nothing is saved unless every publishable transcription version ends
     /// up certified intact (see `Meeting.approve`). Returns whether the
     /// approval was saved; the reason for a refusal goes to `errorMessage`.
+    ///
+    /// Refused while anything that can change the reviewable content works
+    /// on the meeting: recording, deletion, automatic processing, manual
+    /// transcription or diarization, evidence repair (`activeWork(for:)`).
     @discardableResult
     func approveMeeting(meetingID: UUID) async -> Bool {
         guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
+        guard activeWork(for: meetingID) == nil else {
+            errorMessage = MeetingApprovalError.meetingBusy.localizedDescription
+            return false
+        }
         do {
             try meeting.approve()
             try await persistMeeting(meeting)
@@ -954,6 +962,13 @@ final class AppModel {
             errorMessage = error.localizedDescription
             return false
         }
+    }
+
+    /// Whether «Dar por buena» is available now: the meeting itself can be
+    /// approved and nothing is working on it.
+    func canApproveMeeting(_ meetingID: UUID) -> Bool {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
+        return meeting.canBeApproved && activeWork(for: meetingID) == nil
     }
 
     /// Whether a meeting is being deleted right now. While it is, nothing

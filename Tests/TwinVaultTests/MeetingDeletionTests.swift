@@ -163,6 +163,49 @@ final class MeetingDeletionTests: XCTestCase {
     }
 }
 
+/// Codex P2-5: «Dar por buena» is refused while a manual diarization (or
+/// any other work) can still change what the owner reviews.
+@MainActor
+final class ApprovalWhileBusyTests: XCTestCase {
+    func testCannotApproveWhileDetectSpeakersAgainRuns() async throws {
+        let repository = DeletionTestRepository()
+        let gate = DeletionGate()
+        let model = AppModel(
+            repository: repository,
+            audio: DeletionMicrophone(),
+            systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(),
+            speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: FileManager.default.temporaryDirectory,
+            diarizationProvider: GatedDiarizer(gate: gate)
+        )
+        var meeting = reviewFixture()
+        meeting.processingState = .readyForReview(warnings: [])
+        await repository.save(meeting)
+        await model.load()
+        XCTAssertTrue(model.canApproveMeeting(meeting.id))
+
+        model.startDiarization(meetingID: meeting.id)
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+
+        XCTAssertTrue(meeting.canBeApproved, "the meeting alone looks approvable")
+        XCTAssertFalse(model.canApproveMeeting(meeting.id))
+        let approved = await model.approveMeeting(meetingID: meeting.id)
+        XCTAssertFalse(approved)
+        XCTAssertEqual(model.errorMessage, MeetingApprovalError.meetingBusy.localizedDescription)
+        let stored = await repository.meeting(id: meeting.id)
+        XCTAssertNil(stored?.approval)
+
+        await gate.open()
+        for _ in 0..<2_000 where model.activeWork(for: meeting.id) != nil { await Task.yield() }
+        XCTAssertNil(model.activeWork(for: meeting.id))
+        XCTAssertTrue(model.canApproveMeeting(meeting.id))
+        let approvedLater = await model.approveMeeting(meetingID: meeting.id)
+        XCTAssertTrue(approvedLater)
+        XCTAssertEqual(model.meetings.first { $0.id == meeting.id }?.isApproved, true)
+    }
+}
+
 // MARK: - Fakes
 
 actor DeletionTestRepository: MeetingRepository {

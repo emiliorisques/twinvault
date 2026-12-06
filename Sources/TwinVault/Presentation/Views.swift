@@ -560,6 +560,52 @@ struct MeetingProcessingBanner: View {
     }
 }
 
+/// Manual work on this meeting (transcription, speaker detection, deletion,
+/// evidence repair), shown at the top of the page with its cancel button so
+/// it is visible without opening «Detalles técnicos». Automatic processing
+/// has its own banner (`MeetingProcessingBanner`).
+struct MeetingActivityBanner: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+
+    var body: some View {
+        switch model.activeWork(for: meeting.id) {
+        case .none, .recording, .automaticProcessing:
+            EmptyView()
+        case let .transcribing(activity):
+            row(
+                fraction: activity?.progress.fractionCompleted,
+                text: activity.map(transcriptionStatus) ?? "Transcribiendo…",
+                cancel: { model.cancelTranscription() }
+            )
+        case let .diarizing(activity):
+            row(
+                fraction: activity?.progress.fractionCompleted,
+                text: activity.map { diarizationStatus($0.progress) } ?? "Separando voces…",
+                cancel: { model.cancelDiarization() }
+            )
+        case .deleting:
+            row(fraction: nil, text: "Borrando la reunión…", cancel: nil)
+        case .evidenceMaintenance:
+            row(fraction: nil, text: "Revisando el audio guardado…", cancel: nil)
+        }
+    }
+
+    private func row(fraction: Double?, text: String, cancel: (() -> Void)?) -> some View {
+        HStack {
+            if let fraction {
+                ProgressView(value: fraction).frame(width: 100)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            Text(text).foregroundStyle(.secondary)
+            Text("· No se puede dar por buena hasta que termine").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            if let cancel { Button("Cancelar", role: .cancel, action: cancel) }
+        }
+    }
+}
+
 /// Display-only name suggestions from planned attendees. Nothing is stored
 /// until the user presses Confirm, which uses the existing person link.
 struct SpeakerNameProposalsView: View {
@@ -729,7 +775,10 @@ struct MeetingApprovalBar: View {
                 Task { await model.approveMeeting(meetingID: meeting.id) }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!meeting.canBeApproved)
+            .disabled(!model.canApproveMeeting(meeting.id))
+            .help(model.activeWork(for: meeting.id) == nil
+                  ? "Certifica la transcripción y la deja lista para Company OS."
+                  : "Espera a que termine lo que se está haciendo con esta reunión.")
         }
         .padding(12)
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -978,6 +1027,7 @@ struct MeetingDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text(meeting.title).font(.largeTitle.bold())
                 MeetingProcessingBanner(meeting: meeting)
+                MeetingActivityBanner(meeting: meeting)
                 MeetingApprovalBar(meeting: meeting)
                 if let progress = model.savedScriptProgress(for: meeting.id) {
                     ScriptProgressSummary(progress: progress)
