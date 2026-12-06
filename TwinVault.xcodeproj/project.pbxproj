@@ -80,6 +80,14 @@
 		A10000000000000000000039 /* EvidenceHealthAuditorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000042 /* EvidenceHealthAuditorTests.swift */; };
 		A20000000000000000000001 /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = N20000000000000000000001 /* WhisperKit */; };
 		A20000000000000000000002 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = N20000000000000000000002 /* FluidAudio */; };
+		A100000000000000000000A6 /* AttendeeEmailTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A6 /* AttendeeEmailTests.swift */; };
+		A100000000000000000000A7 /* CompanyOSCalendarFeedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A7 /* CompanyOSCalendarFeedTests.swift */; };
+		A100000000000000000000A8 /* HiddenAgendaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A8 /* HiddenAgendaTests.swift */; };
+		A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A9 /* HomeOverviewTests.swift */; };
+		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
+		A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AB /* MeetingDeletionTests.swift */; };
+		A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AC /* MeetingTemplateTests.swift */; };
+		A100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -167,6 +175,14 @@
 		B10000000000000000000040 /* EvidenceHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvidenceHealth.swift; sourceTree = "<group>"; };
 		B10000000000000000000041 /* LocalEvidenceHealthAuditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalEvidenceHealthAuditor.swift; sourceTree = "<group>"; };
 		B10000000000000000000042 /* EvidenceHealthAuditorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EvidenceHealthAuditorTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000A6 /* AttendeeEmailTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendeeEmailTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000A7 /* CompanyOSCalendarFeedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyOSCalendarFeedTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000A8 /* HiddenAgendaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenAgendaTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000A9 /* HomeOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000AB /* MeetingDeletionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDeletionTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000AC /* MeetingTemplateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTemplateTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelatedMeetingsMeasurementTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -329,6 +345,14 @@
 				B10000000000000000000097 /* MeetingPreparationTests.swift */,
 				B10000000000000000000039 /* TranscriptionVersionTests.swift */,
 				B10000000000000000000042 /* EvidenceHealthAuditorTests.swift */,
+				B100000000000000000000A6 /* AttendeeEmailTests.swift */,
+				B100000000000000000000A7 /* CompanyOSCalendarFeedTests.swift */,
+				B100000000000000000000A8 /* HiddenAgendaTests.swift */,
+				B100000000000000000000A9 /* HomeOverviewTests.swift */,
+				B100000000000000000000AA /* MeetingApprovalTests.swift */,
+				B100000000000000000000AB /* MeetingDeletionTests.swift */,
+				B100000000000000000000AC /* MeetingTemplateTests.swift */,
+				B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */,
 			);
 			path = Tests/TwinVaultTests;
 			sourceTree = "<group>";
@@ -508,6 +532,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000010 /* RecordingSessionTests.swift in Sources */,
+				A100000000000000000000A6 /* AttendeeEmailTests.swift in Sources */,
+				A100000000000000000000A7 /* CompanyOSCalendarFeedTests.swift in Sources */,
+				A100000000000000000000A8 /* HiddenAgendaTests.swift in Sources */,
+				A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */,
+				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
+				A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */,
+				A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */,
+				A100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift in Sources */,
 				A10000000000000000000011 /* JSONMeetingRepositoryTests.swift in Sources */,
 				A10000000000000000000014 /* TranscriptTests.swift in Sources */,
 				A10000000000000000000015 /* AppModelTests.swift in Sources */,
