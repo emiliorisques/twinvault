@@ -138,6 +138,46 @@ final class MeetingDeletionTests: XCTestCase {
         XCTAssertNil(model.transcriptionTaskMeetingID)
     }
 
+    /// Codex r4: a model that ignores cancellation must not keep the
+    /// deletion waiting forever.
+    func testDeletionGivesUpAfterTheTimeoutAndKeepsLateWritesBlocked() async throws {
+        let repository = DeletionTestRepository()
+        let gate = DeletionGate()
+        let model = makeModel(repository: repository, diarizer: GatedDiarizer(gate: gate))
+        model.deletionWorkTimeout = .milliseconds(100)
+        let meeting = try await storedMeeting(in: repository)
+        await model.load()
+
+        model.startDiarization(meetingID: meeting.id)
+        await waitUntil { await gate.arrivals() == 1 }
+        let started = ContinuousClock.now
+        await model.deleteMeeting(meetingID: meeting.id)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+
+        XCTAssertTrue(model.errorMessage?.hasPrefix("No se ha borrado nada") == true)
+        XCTAssertFalse(model.isDeletingMeeting(meeting.id), "no «Borrando…» left behind")
+        let stillThere = await repository.meeting(id: meeting.id)
+        XCTAssertNotNil(stillThere)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: trash.path).isEmpty)
+        XCTAssertTrue(model.lingeringWorkMeetingIDs.contains(meeting.id))
+
+        // While the cancelled work still runs, nothing is saved for it.
+        let system = try XCTUnwrap(meeting.audioRecordings.first { $0.channel == .systemAudio })
+        await model.assignTemporarySpeakerName(
+            meetingID: meeting.id, sourceRecordingID: system.id, temporarySpeakerID: "old", displayName: "Ana"
+        )
+        let blocked = await repository.meeting(id: meeting.id)
+        XCTAssertTrue(blocked?.speakerLabels.isEmpty == true)
+
+        await gate.open()
+        await waitUntil { !model.lingeringWorkMeetingIDs.contains(meeting.id) }
+        let afterwards = await repository.meeting(id: meeting.id)
+        XCTAssertEqual(afterwards?.diarizationTurns.map(\.temporarySpeakerID), ["old"], "the cancelled result was not saved")
+        await model.deleteMeeting(meetingID: meeting.id)
+        let deleted = await repository.meeting(id: meeting.id)
+        XCTAssertNil(deleted)
+    }
+
     /// Work that no task tracks (called directly) cannot be cancelled: the
     /// deletion refuses and leaves everything in place.
     func testUntrackedWorkMakesTheDeletionRefuseWithoutLosingAnything() async throws {

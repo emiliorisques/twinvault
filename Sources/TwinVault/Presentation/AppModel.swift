@@ -97,6 +97,11 @@ final class AppModel {
     /// Meetings deleted in this run. A late write for one of them is
     /// refused instead of recreating it (`persistMeeting`).
     private var deletedMeetingIDs: Set<UUID> = []
+    /// Meetings whose cancelled work outlived a deletion attempt: writes stay
+    /// refused until that work ends.
+    private(set) var lingeringWorkMeetingIDs: Set<UUID> = []
+    /// How long a deletion waits for cancelled work before giving up.
+    var deletionWorkTimeout: Duration = .seconds(20)
     /// File-system operations used by deletion; tests replace them so nothing
     /// reaches the real Trash.
     var fileOperations = MeetingFileOperations.system
@@ -1058,7 +1063,13 @@ final class AppModel {
 
     /// Cancels the background tasks that work on `meetingID` and waits until
     /// they have finished, so none of them can save the meeting afterwards.
-    private func cancelAndAwaitWork(on meetingID: UUID) async {
+    ///
+    /// Waits at most `deletionWorkTimeout`. Returns false when the work did
+    /// not stop in time (a model that ignores cancellation); then writes for
+    /// that meeting stay blocked (`lingeringWorkMeetingIDs`) until the work
+    /// really ends, so its late result cannot be saved either. The wait
+    /// itself never hangs on the cancelled task: it races it with a timer.
+    private func cancelAndAwaitWork(on meetingID: UUID) async -> Bool {
         var pending: [Task<Void, Never>] = []
         if transcriptionTaskMeetingID == meetingID, let task = transcriptionTask {
             task.cancel()
@@ -1068,14 +1079,49 @@ final class AppModel {
             task.cancel()
             pending.append(task)
         }
-        for task in pending { await task.value }
+        guard !pending.isEmpty else { return true }
+        let allDone = Task { for task in pending { await task.value } }
+        let finished = await Self.race(allDone, timeout: deletionWorkTimeout)
+        if !finished {
+            lingeringWorkMeetingIDs.insert(meetingID)
+            Task { @MainActor [weak self] in
+                await allDone.value
+                self?.lingeringWorkMeetingIDs.remove(meetingID)
+            }
+        }
+        return finished
+    }
+
+    /// True if `task` finished before `timeout`. Returns at the latest after
+    /// `timeout`, whatever the task does.
+    private static func race(_ task: Task<Void, Never>, timeout: Duration) async -> Bool {
+        let once = OSAllocatedUnfairLockBox<Bool>(false)
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            @Sendable func finish(_ value: Bool) {
+                var first = false
+                _ = once.update { done in
+                    first = !done
+                    return true
+                }
+                if first { continuation.resume(returning: value) }
+            }
+            Task {
+                await task.value
+                finish(true)
+            }
+            Task {
+                try? await Task.sleep(for: timeout)
+                finish(false)
+            }
+        }
     }
 
     /// The only way AppModel writes a meeting. A meeting being deleted or
     /// already deleted in this run is never written again, so a task that
     /// finishes late cannot recreate it pointing at deleted audio.
     private func persistMeeting(_ meeting: Meeting, with person: Person? = nil) async throws {
-        guard !deletingMeetingIDs.contains(meeting.id), !deletedMeetingIDs.contains(meeting.id) else {
+        guard !deletingMeetingIDs.contains(meeting.id), !deletedMeetingIDs.contains(meeting.id),
+              !lingeringWorkMeetingIDs.contains(meeting.id) else {
             throw MeetingDeletionError.meetingDeleted
         }
         if let person {
@@ -1095,7 +1141,8 @@ final class AppModel {
         _ meetingID: UUID,
         _ transform: @Sendable (inout Meeting) throws -> Void
     ) async throws -> Meeting? {
-        guard !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID) else {
+        guard !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID),
+              !lingeringWorkMeetingIDs.contains(meetingID) else {
             throw MeetingDeletionError.meetingDeleted
         }
         do {
@@ -1123,10 +1170,15 @@ final class AppModel {
         deletingMeetingIDs.insert(meetingID)
         defer { deletingMeetingIDs.remove(meetingID) }
         let previousError = errorMessage
-        await cancelAndAwaitWork(on: meetingID)
+        let stopped = await cancelAndAwaitWork(on: meetingID)
         // Writes refused while the cancelled work wound down are expected.
         if errorMessage == MeetingDeletionError.meetingDeleted.localizedDescription {
             errorMessage = previousError
+        }
+        guard stopped else {
+            errorMessage = "No se ha borrado nada: el trabajo en curso con esta reunión no se ha detenido a tiempo. "
+                + "Sus cambios no se guardarán; inténtalo de nuevo cuando termine."
+            return
         }
         guard workInProgress(on: meetingID) == nil, activeSession?.meeting.id != meetingID else {
             errorMessage = "No se ha borrado nada: la reunión todavía se está procesando. Inténtalo cuando termine."
