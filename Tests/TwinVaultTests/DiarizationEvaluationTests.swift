@@ -44,6 +44,51 @@ final class DiarizationEvaluationTests: XCTestCase {
         XCTAssertEqual(result.lostTurns, 1)
     }
 
+    /// Codex r4: with 7 speakers the old greedy mapping took A→X (9 s) and
+    /// left 16 s of confusion; the optimum is A→Y, B→X with 9 s.
+    func testSevenSpeakersUseTheOptimalMapping() {
+        var reference = [
+            ReferenceSpeakerTurn(start: 0, end: 9, speaker: "A"),
+            ReferenceSpeakerTurn(start: 9, end: 17, speaker: "A"),
+            ReferenceSpeakerTurn(start: 17, end: 25, speaker: "B")
+        ]
+        var hypothesis: [(start: TimeInterval, end: TimeInterval, speaker: String)] = [
+            (0, 9, "X"), (9, 17, "Y"), (17, 25, "X")
+        ]
+        for (index, name) in ["C", "D", "E", "F", "G"].enumerated() {
+            let start = 25 + Double(index)
+            reference.append(ReferenceSpeakerTurn(start: start, end: start + 1, speaker: name))
+            hypothesis.append((start, start + 1, "h\(name)"))
+        }
+        let result = DiarizationEvaluation.evaluate(hypothesis: hypothesis, reference: reference)
+        XCTAssertEqual(result.referenceSpeakerCount, 7)
+        XCTAssertEqual(result.speakerConfusion, 9, accuracy: 0.05)
+        XCTAssertEqual(result.mapping["A"], "Y")
+        XCTAssertEqual(result.mapping["B"], "X")
+        XCTAssertEqual(result.mapping["G"], "hG")
+    }
+
+    func testAssignmentMatchesExhaustiveSearchOnRandomMatrices() {
+        var generator = SystemRandomNumberGenerator()
+        for _ in 0..<200 {
+            let refs = (0..<Int.random(in: 1...5, using: &generator)).map { "r\($0)" }
+            let hyps = (0..<Int.random(in: 1...5, using: &generator)).map { "h\($0)" }
+            var overlap: [String: [String: Int]] = [:]
+            for r in refs { for h in hyps { overlap[r, default: [:]][h] = Int.random(in: 0...20, using: &generator) } }
+            func score(_ m: [String: String]) -> Int { m.reduce(0) { $0 + (overlap[$1.key]?[$1.value] ?? 0) } }
+            var best = 0
+            func search(_ i: Int, _ used: Set<String>, _ total: Int) {
+                if i == refs.count { best = max(best, total); return }
+                search(i + 1, used, total)
+                for h in hyps where !used.contains(h) { search(i + 1, used.union([h]), total + overlap[refs[i]]![h]!) }
+            }
+            search(0, [], 0)
+            let mapping = DiarizationEvaluation.bestMapping(references: refs, hypotheses: hyps, overlap: overlap)
+            XCTAssertEqual(score(mapping), best)
+            XCTAssertEqual(Set(mapping.values).count, mapping.count, "one-to-one")
+        }
+    }
+
     func testStandardTuningKeepsFluidAudioDefaults() {
         let config = LocalDiarizationTuning.standard.configuration()
         let defaults = OfflineDiarizerConfig.default

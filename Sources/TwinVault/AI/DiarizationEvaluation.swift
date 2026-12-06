@@ -54,9 +54,8 @@ struct DiarizationEvaluation: Equatable, Sendable {
         let referenceFrames = labels(reference.map { ($0.start, $0.end, $0.speaker) })
         let hypothesisFrames = labels(hypothesis.map { ($0.start, $0.end, $0.speaker) })
 
-        // Overlap between every reference/hypothesis pair, then a one-to-one
-        // mapping that maximises shared time (exhaustive for small meetings,
-        // greedy beyond that).
+        // Overlap between every reference/hypothesis pair, then the
+        // one-to-one mapping that maximises shared time.
         var overlap: [String: [String: Int]] = [:]
         for index in 0..<frameCount {
             if let ref = referenceFrames[index], let hyp = hypothesisFrames[index] {
@@ -110,38 +109,71 @@ struct DiarizationEvaluation: Equatable, Sendable {
         )
     }
 
-    private static func bestMapping(
+    /// One-to-one reference → hypothesis mapping with the most shared time:
+    /// a maximum-weight bipartite assignment (Hungarian algorithm, O(n³)),
+    /// optimal for any number of speakers. Pairs with no shared time are left
+    /// unmapped; they would not change any measure.
+    static func bestMapping(
         references: [String],
         hypotheses: [String],
         overlap: [String: [String: Int]]
     ) -> [String: String] {
-        func score(_ mapping: [String: String]) -> Int {
-            mapping.reduce(0) { $0 + (overlap[$1.key]?[$1.value] ?? 0) }
+        let size = max(references.count, hypotheses.count)
+        guard size > 0 else { return [:] }
+        func weight(_ row: Int, _ column: Int) -> Int {
+            guard row < references.count, column < hypotheses.count else { return 0 }
+            return overlap[references[row]]?[hypotheses[column]] ?? 0
         }
-        if references.count <= 6, hypotheses.count <= 6 {
-            var best: [String: String] = [:]
-            func search(_ index: Int, _ used: Set<String>, _ current: [String: String]) {
-                if index == references.count {
-                    if score(current) > score(best) { best = current }
-                    return
+        let maximum = (0..<size).flatMap { row in (0..<size).map { weight(row, $0) } }.max() ?? 0
+        // Minimise cost = maximum - weight (1-based arrays, classic form).
+        let infinity = Int.max / 4
+        var u = [Int](repeating: 0, count: size + 1)
+        var v = [Int](repeating: 0, count: size + 1)
+        var match = [Int](repeating: 0, count: size + 1) // column -> row
+        var way = [Int](repeating: 0, count: size + 1)
+        for row in 1...size {
+            match[0] = row
+            var column0 = 0
+            var minimum = [Int](repeating: infinity, count: size + 1)
+            var used = [Bool](repeating: false, count: size + 1)
+            repeat {
+                used[column0] = true
+                let row0 = match[column0]
+                var delta = infinity
+                var column1 = 0
+                for column in 1...size where !used[column] {
+                    let cost = maximum - weight(row0 - 1, column - 1) - u[row0] - v[column]
+                    if cost < minimum[column] {
+                        minimum[column] = cost
+                        way[column] = column0
+                    }
+                    if minimum[column] < delta {
+                        delta = minimum[column]
+                        column1 = column
+                    }
                 }
-                search(index + 1, used, current)
-                for hypothesis in hypotheses where !used.contains(hypothesis) {
-                    var next = current
-                    next[references[index]] = hypothesis
-                    search(index + 1, used.union([hypothesis]), next)
+                for column in 0...size {
+                    if used[column] {
+                        u[match[column]] += delta
+                        v[column] -= delta
+                    } else {
+                        minimum[column] -= delta
+                    }
                 }
-            }
-            search(0, [], [:])
-            return best
+                column0 = column1
+            } while match[column0] != 0
+            repeat {
+                let column1 = way[column0]
+                match[column0] = match[column1]
+                column0 = column1
+            } while column0 != 0
         }
         var mapping: [String: String] = [:]
-        var used: Set<String> = []
-        let pairs = overlap.flatMap { ref, row in row.map { (ref, $0.key, $0.value) } }
-            .sorted { $0.2 > $1.2 }
-        for (ref, hyp, _) in pairs where mapping[ref] == nil && !used.contains(hyp) {
-            mapping[ref] = hyp
-            used.insert(hyp)
+        for column in 1...size {
+            let row = match[column] - 1
+            guard row >= 0, row < references.count, column - 1 < hypotheses.count,
+                  weight(row, column - 1) > 0 else { continue }
+            mapping[references[row]] = hypotheses[column - 1]
         }
         return mapping
     }
