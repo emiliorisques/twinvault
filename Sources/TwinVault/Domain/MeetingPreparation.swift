@@ -245,6 +245,10 @@ enum MeetingPreparationBuilder {
                 score += 6; anchored = true; terms.insert("correo en común")
             } else if !eventCompanies.isDisjoint(with: entry.companies) {
                 score += 4; anchored = true; terms.formUnion(eventCompanies.intersection(entry.companies))
+            } else if !eventEmails.isEmpty && !entry.emails.isEmpty {
+                // Both have outside attendees and none is shared: the e-mails
+                // say it is someone else, whatever the title words say.
+                continue
             }
             for person in people {
                 if person.count >= 2, let first = person.first, let last = person.last {

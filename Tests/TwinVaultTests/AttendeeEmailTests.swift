@@ -80,6 +80,17 @@ final class AttendeeEmailTests: XCTestCase {
         XCTAssertEqual(prep.matchedTerms, ["startup-x.com"])
     }
 
+    func testDifferentOutsideAttendeesOverrideSharedTitleWords() {
+        let otherStartup = meeting("Mentoria 6 - Startup X", daysAgo: 30, emails: ["luis@otra.com"])
+        let unknown = meeting("Mentoria 5 - Startup X", daysAgo: 40)
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Mentoria 7 - Startup X", emails: ["ana@startup-x.com"]),
+            meetings: [otherStartup, unknown], now: now, ownerName: nil
+        )
+        // Without e-mails the title still counts; with different ones it does not.
+        XCTAssertEqual(prep.related.map(\.title), ["Mentoria 5 - Startup X"])
+    }
+
     func testAnAddressInMostMeetingsRelatesNothing() {
         // The owner's personal address is in every meeting: it is not a link.
         let meetings = (0..<6).map { meeting("Reunión \($0)", daysAgo: Double($0 + 1), emails: ["owner@gmail.com", "p\($0)@c\($0).com"]) }
