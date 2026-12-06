@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1000000000000000000009D /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009D /* AppIcon.icns */; };
 		A1000000000000000000009C /* TemplatesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009C /* TemplatesView.swift */; };
 		A1000000000000000000009B /* MeetingPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009B /* MeetingPanel.swift */; };
 		A1000000000000000000009A /* MeetingTemplate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009A /* MeetingTemplate.swift */; };
@@ -84,6 +85,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		B1000000000000000000009D /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		B1000000000000000000009C /* TemplatesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemplatesView.swift; sourceTree = "<group>"; };
 		B1000000000000000000009B /* MeetingPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingPanel.swift; sourceTree = "<group>"; };
 		B1000000000000000000009A /* MeetingTemplate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTemplate.swift; sourceTree = "<group>"; };
@@ -278,6 +280,7 @@
 			isa = PBXGroup;
 			children = (
 				B10000000000000000000012 /* Info.plist */,
+				B1000000000000000000009D /* AppIcon.icns */,
 			);
 			path = Sources/TwinVault/Resources;
 			sourceTree = "<group>";
@@ -404,6 +407,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A1000000000000000000009D /* AppIcon.icns in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

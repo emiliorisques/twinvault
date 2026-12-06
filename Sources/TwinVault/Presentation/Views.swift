@@ -638,6 +638,8 @@ struct MeetingDetailView: View {
     @Environment(AppModel.self) private var model
     let meeting: Meeting
     @State private var transcriptDisplayMode = TranscriptDisplayMode.conversation
+    /// Technical blocks (files, hashes, speakers, versions, evidence health) start collapsed.
+    @State private var showsTechnicalDetails = false
     @State private var speakerNamingTarget: SpeakerNamingTarget?
     @State private var transcriptEditingTarget: TranscriptEditingTarget?
     @State private var speakerPersonLinkTarget: SpeakerPersonLinkTarget?
@@ -865,23 +867,6 @@ struct MeetingDetailView: View {
                     "Transcription Languages",
                     value: meeting.transcriptionLocaleIdentifiers.map(languageLabel).joined(separator: " · ")
                 )
-                HStack {
-                    Text("Audio Channels").font(.title2.bold())
-                    Spacer()
-                    if needsEvidenceBackfill {
-                        if model.evidenceBackfillMeetingID == meeting.id {
-                            ProgressView().controlSize(.small)
-                            Text("Completing local evidence…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Button("Complete Local Evidence", systemImage: "externaldrive.badge.checkmark") {
-                                Task { await model.completeLocalEvidence(meetingID: meeting.id) }
-                            }
-                            .help("Recover missing local metadata and preserve legacy transcripts as version 1. No file leaves this Mac.")
-                        }
-                    }
-                }
                 if meeting.requestedSystemAudioCapture,
                    !meeting.audioRecordings.contains(where: { $0.channel == .systemAudio }) {
                     Label(
@@ -946,403 +931,432 @@ struct MeetingDetailView: View {
                         .help("Recalculate alignment and playback leakage without transcribing the audio again.")
                     }
                 }
-                if let alignment = meeting.channelAlignmentEstimate, alignment.isReliable {
-                    LabeledContent(
-                        "Channel alignment",
-                        value: "Microphone delay \(duration(alignment.microphoneDelayAtStart)) · \(Int((alignment.confidence * 100).rounded()))% confidence"
-                    )
-                }
-                ForEach(meeting.audioRecordings) { recording in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(recording.channel.displayName).fontWeight(.medium)
-                            Text(recording.relativePath).font(.caption).foregroundStyle(.secondary)
-                            if let offset = recording.meetingTimelineOffset {
-                                Text("Timeline +\(duration(offset))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let metadata = recording.assetMetadata {
-                                Text("\(duration(metadata.duration)) · \(fileSize(metadata.byteSize)) · SHA-256 \(metadata.sha256.prefix(12))…")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            } else {
-                                Label("Recovery metadata not yet available", systemImage: "exclamationmark.circle")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
+                DisclosureGroup(isExpanded: $showsTechnicalDetails) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        HStack {
+                            Text("Audio Channels").font(.title2.bold())
+                            Spacer()
+                            if needsEvidenceBackfill {
+                                if model.evidenceBackfillMeetingID == meeting.id {
+                                    ProgressView().controlSize(.small)
+                                    Text("Completing local evidence…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Button("Complete Local Evidence", systemImage: "externaldrive.badge.checkmark") {
+                                        Task { await model.completeLocalEvidence(meetingID: meeting.id) }
+                                    }
+                                    .help("Recover missing local metadata and preserve legacy transcripts as version 1. No file leaves this Mac.")
+                                }
                             }
                         }
-                        Spacer()
-                        Button(
-                            model.playingRecordingID == recording.id ? "Stop" : "Play",
-                            systemImage: model.playingRecordingID == recording.id ? "stop.fill" : "play.fill"
-                        ) {
-                            Task { await model.togglePlayback(recording) }
+                        if let alignment = meeting.channelAlignmentEstimate, alignment.isReliable {
+                            LabeledContent(
+                                "Channel alignment",
+                                value: "Microphone delay \(duration(alignment.microphoneDelayAtStart)) · \(Int((alignment.confidence * 100).rounded()))% confidence"
+                            )
                         }
-                        if let activity = model.transcriptionActivity,
-                           activity.recordingID == recording.id {
-                            if let fraction = activity.progress.fractionCompleted {
-                                ProgressView(value: fraction)
-                                    .frame(width: 80)
-                            } else {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text(transcriptionStatus(activity))
-                                .foregroundStyle(.secondary)
-                            Button("Cancel", role: .cancel) {
-                                model.cancelTranscription()
-                            }
-                        } else {
-                            Menu {
-                                ForEach(model.transcriptionProfiles) { profile in
-                                    Button {
-                                        model.startTranscription(
-                                            meetingID: meeting.id,
-                                            recordingID: recording.id,
-                                            profileID: profile.id
-                                        )
+                        ForEach(meeting.audioRecordings) { recording in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(recording.channel.displayName).fontWeight(.medium)
+                                    Text(recording.relativePath).font(.caption).foregroundStyle(.secondary)
+                                    if let offset = recording.meetingTimelineOffset {
+                                        Text("Timeline +\(duration(offset))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let metadata = recording.assetMetadata {
+                                        Text("\(duration(metadata.duration)) · \(fileSize(metadata.byteSize)) · SHA-256 \(metadata.sha256.prefix(12))…")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    } else {
+                                        Label("Recovery metadata not yet available", systemImage: "exclamationmark.circle")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                Spacer()
+                                Button(
+                                    model.playingRecordingID == recording.id ? "Stop" : "Play",
+                                    systemImage: model.playingRecordingID == recording.id ? "stop.fill" : "play.fill"
+                                ) {
+                                    Task { await model.togglePlayback(recording) }
+                                }
+                                if let activity = model.transcriptionActivity,
+                                   activity.recordingID == recording.id {
+                                    if let fraction = activity.progress.fractionCompleted {
+                                        ProgressView(value: fraction)
+                                            .frame(width: 80)
+                                    } else {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                    Text(transcriptionStatus(activity))
+                                        .foregroundStyle(.secondary)
+                                    Button("Cancel", role: .cancel) {
+                                        model.cancelTranscription()
+                                    }
+                                } else {
+                                    Menu {
+                                        ForEach(model.transcriptionProfiles) { profile in
+                                            Button {
+                                                model.startTranscription(
+                                                    meetingID: meeting.id,
+                                                    recordingID: recording.id,
+                                                    profileID: profile.id
+                                                )
+                                            } label: {
+                                                Label(
+                                                    profile.isRecommended
+                                                        ? "\(profile.displayName) — Recommended"
+                                                        : profile.displayName,
+                                                    systemImage: profile.isRecommended ? "checkmark.seal" : "waveform"
+                                                )
+                                            }
+                                            .help(profile.detail)
+                                        }
                                     } label: {
                                         Label(
-                                            profile.isRecommended
-                                                ? "\(profile.displayName) — Recommended"
-                                                : profile.displayName,
-                                            systemImage: profile.isRecommended ? "checkmark.seal" : "waveform"
+                                            meeting.transcriptSegments.contains { $0.sourceRecordingID == recording.id }
+                                                ? "Transcribe Again" : "Transcribe",
+                                            systemImage: "text.bubble"
                                         )
                                     }
-                                    .help(profile.detail)
+                                    .disabled(
+                                        model.transcriptionActivity != nil
+                                            || model.transcribingMeetingID != nil
+                                            || model.diarizationActivity != nil
+                                    )
+                                    .help("Choose a local transcription profile. The recommended profile supports mixed Spanish, Catalan, and English.")
                                 }
-                            } label: {
-                                Label(
-                                    meeting.transcriptSegments.contains { $0.sourceRecordingID == recording.id }
-                                        ? "Transcribe Again" : "Transcribe",
-                                    systemImage: "text.bubble"
-                                )
-                            }
-                            .disabled(
-                                model.transcriptionActivity != nil
-                                    || model.transcribingMeetingID != nil
-                                    || model.diarizationActivity != nil
-                            )
-                            .help("Choose a local transcription profile. The recommended profile supports mixed Spanish, Catalan, and English.")
-                        }
-                    }
-                }
-                if systemAudioRecording != nil, model.canDiarizeLocally {
-                    Divider()
-                    Text("Temporary Speakers").font(.title2.bold())
-                    if let activity = model.diarizationActivity,
-                       activity.meetingID == meeting.id {
-                        HStack {
-                            if let fraction = activity.progress.fractionCompleted {
-                                ProgressView(value: fraction).frame(width: 100)
-                            } else {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text(diarizationStatus(activity.progress))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Cancel", role: .cancel) { model.cancelDiarization() }
-                        }
-                    } else {
-                        HStack {
-                            Button(
-                                meeting.diarizationTurns.isEmpty
-                                    ? "Detect Speakers" : "Detect Speakers Again",
-                                systemImage: "person.2.wave.2"
-                            ) {
-                                model.startSystemAudioDiarization(meetingID: meeting.id)
-                            }
-                            .disabled(
-                                model.transcriptionActivity != nil
-                                    || model.transcribingMeetingID != nil
-                            )
-                            if temporarySpeakerCount > 0 {
-                                Text("\(temporarySpeakerCount) reviewed speaker\(temporarySpeakerCount == 1 ? "" : "s")")
-                                    .foregroundStyle(.secondary)
                             }
                         }
-                        if let recordingID = systemAudioRecording?.id {
-                            ForEach(canonicalTemporarySpeakerIDs, id: \.self) { identifier in
+                        if systemAudioRecording != nil, model.canDiarizeLocally {
+                            Divider()
+                            Text("Temporary Speakers").font(.title2.bold())
+                            if let activity = model.diarizationActivity,
+                               activity.meetingID == meeting.id {
                                 HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(reviewedSpeakerLabel(identifier, recordingID: recordingID))
-                                            .fontWeight(.medium)
-                                        if confirmedSpeakerName(identifier, recordingID: recordingID) != nil {
-                                            Text("Name confirmed by user for this meeting")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                    if let fraction = activity.progress.fractionCompleted {
+                                        ProgressView(value: fraction).frame(width: 100)
+                                    } else {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                    Text(diarizationStatus(activity.progress))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Cancel", role: .cancel) { model.cancelDiarization() }
+                                }
+                            } else {
+                                HStack {
+                                    Button(
+                                        meeting.diarizationTurns.isEmpty
+                                            ? "Detect Speakers" : "Detect Speakers Again",
+                                        systemImage: "person.2.wave.2"
+                                    ) {
+                                        model.startSystemAudioDiarization(meetingID: meeting.id)
+                                    }
+                                    .disabled(
+                                        model.transcriptionActivity != nil
+                                            || model.transcribingMeetingID != nil
+                                    )
+                                    if temporarySpeakerCount > 0 {
+                                        Text("\(temporarySpeakerCount) reviewed speaker\(temporarySpeakerCount == 1 ? "" : "s")")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let recordingID = systemAudioRecording?.id {
+                                    ForEach(canonicalTemporarySpeakerIDs, id: \.self) { identifier in
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(reviewedSpeakerLabel(identifier, recordingID: recordingID))
+                                                    .fontWeight(.medium)
+                                                if confirmedSpeakerName(identifier, recordingID: recordingID) != nil {
+                                                    Text("Name confirmed by user for this meeting")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                if linkedPerson(identifier, recordingID: recordingID) != nil {
+                                                    Text("Linked to a stable Person by user confirmation")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.green)
+                                                }
+                                            }
+                                            Spacer()
+                                            Button(
+                                                linkedPerson(identifier, recordingID: recordingID) == nil
+                                                    ? "Link Person" : "Change Person"
+                                            ) {
+                                                speakerPersonLinkTarget = SpeakerPersonLinkTarget(
+                                                    recordingID: recordingID,
+                                                    identifier: identifier,
+                                                    suggestedName: confirmedSpeakerName(
+                                                        identifier,
+                                                        recordingID: recordingID
+                                                    ) ?? ""
+                                                )
+                                            }
+                                            if linkedPerson(identifier, recordingID: recordingID) != nil {
+                                                Button("Unlink Person", role: .destructive) {
+                                                    Task {
+                                                        await model.unlinkSpeakerFromPerson(
+                                                            meetingID: meeting.id,
+                                                            sourceRecordingID: recordingID,
+                                                            temporarySpeakerID: identifier
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Button(
+                                                confirmedSpeakerName(identifier, recordingID: recordingID) == nil
+                                                    ? "Add Name" : "Edit Name"
+                                            ) {
+                                                speakerNamingTarget = SpeakerNamingTarget(
+                                                    recordingID: recordingID,
+                                                    identifier: identifier,
+                                                    currentName: confirmedSpeakerName(
+                                                        identifier,
+                                                        recordingID: recordingID
+                                                    ) ?? ""
+                                                )
+                                            }
+                                            if confirmedSpeakerName(identifier, recordingID: recordingID) != nil {
+                                                Button("Remove Name", role: .destructive) {
+                                                    Task {
+                                                        await model.removeTemporarySpeakerName(
+                                                            meetingID: meeting.id,
+                                                            sourceRecordingID: recordingID,
+                                                            temporarySpeakerID: identifier
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
-                                        if linkedPerson(identifier, recordingID: recordingID) != nil {
-                                            Text("Linked to a stable Person by user confirmation")
+                                    }
+                                    if rawTemporarySpeakerIDs.count > 1 {
+                                        Text("Cluster corrections")
+                                            .font(.headline)
+                                            .padding(.top, 4)
+                                    }
+                                    ForEach(rawTemporarySpeakerIDs, id: \.self) { identifier in
+                                        let resolved = resolvedTemporarySpeakerID(
+                                            identifier,
+                                            recordingID: recordingID
+                                        )
+                                        HStack {
+                                            Text(speakerLabel(identifier))
+                                            if resolved != identifier {
+                                                Label(
+                                                    "Same as \(speakerLabel(resolved))",
+                                                    systemImage: "person.2.fill"
+                                                )
                                                 .font(.caption)
                                                 .foregroundStyle(.green)
-                                        }
-                                    }
-                                    Spacer()
-                                    Button(
-                                        linkedPerson(identifier, recordingID: recordingID) == nil
-                                            ? "Link Person" : "Change Person"
-                                    ) {
-                                        speakerPersonLinkTarget = SpeakerPersonLinkTarget(
-                                            recordingID: recordingID,
-                                            identifier: identifier,
-                                            suggestedName: confirmedSpeakerName(
-                                                identifier,
-                                                recordingID: recordingID
-                                            ) ?? ""
-                                        )
-                                    }
-                                    if linkedPerson(identifier, recordingID: recordingID) != nil {
-                                        Button("Unlink Person", role: .destructive) {
-                                            Task {
-                                                await model.unlinkSpeakerFromPerson(
-                                                    meetingID: meeting.id,
-                                                    sourceRecordingID: recordingID,
-                                                    temporarySpeakerID: identifier
-                                                )
                                             }
+                                            Spacer()
+                                            Menu("Merge with…") {
+                                                ForEach(
+                                                    rawTemporarySpeakerIDs.filter { $0 != identifier },
+                                                    id: \.self
+                                                ) { target in
+                                                    Button("Same as \(speakerLabel(target))") {
+                                                        Task {
+                                                            await model.mergeTemporarySpeaker(
+                                                                meetingID: meeting.id,
+                                                                sourceRecordingID: recordingID,
+                                                                sourceTemporarySpeakerID: identifier,
+                                                                into: target
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .disabled(rawTemporarySpeakerIDs.count < 2)
                                         }
                                     }
-                                    Button(
-                                        confirmedSpeakerName(identifier, recordingID: recordingID) == nil
-                                            ? "Add Name" : "Edit Name"
-                                    ) {
-                                        speakerNamingTarget = SpeakerNamingTarget(
-                                            recordingID: recordingID,
-                                            identifier: identifier,
-                                            currentName: confirmedSpeakerName(
-                                                identifier,
-                                                recordingID: recordingID
-                                            ) ?? ""
-                                        )
-                                    }
-                                    if confirmedSpeakerName(identifier, recordingID: recordingID) != nil {
-                                        Button("Remove Name", role: .destructive) {
+                                    if hasSpeakerCorrections {
+                                        Button("Reset Speaker Corrections", role: .destructive) {
                                             Task {
-                                                await model.removeTemporarySpeakerName(
+                                                await model.resetSpeakerCorrections(
                                                     meetingID: meeting.id,
-                                                    sourceRecordingID: recordingID,
-                                                    temporarySpeakerID: identifier
+                                                    sourceRecordingID: recordingID
                                                 )
                                             }
                                         }
                                     }
                                 }
-                            }
-                            if rawTemporarySpeakerIDs.count > 1 {
-                                Text("Cluster corrections")
-                                    .font(.headline)
-                                    .padding(.top, 4)
-                            }
-                            ForEach(rawTemporarySpeakerIDs, id: \.self) { identifier in
-                                let resolved = resolvedTemporarySpeakerID(
-                                    identifier,
-                                    recordingID: recordingID
-                                )
-                                HStack {
-                                    Text(speakerLabel(identifier))
-                                    if resolved != identifier {
-                                        Label(
-                                            "Same as \(speakerLabel(resolved))",
-                                            systemImage: "person.2.fill"
-                                        )
+                                Text("Runs locally on system audio. Labels are valid only inside this meeting and are not person identities. The first run downloads the local model.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if !rawTemporarySpeakerIDs.isEmpty {
+                                    Text("Names and merges are explicit user-confirmed labels for this meeting. Original model turns are preserved, and no biometric identity is created.")
                                         .font(.caption)
-                                        .foregroundStyle(.green)
-                                    }
-                                    Spacer()
-                                    Menu("Merge with…") {
-                                        ForEach(
-                                            rawTemporarySpeakerIDs.filter { $0 != identifier },
-                                            id: \.self
-                                        ) { target in
-                                            Button("Same as \(speakerLabel(target))") {
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Divider()
+                        Text("Transcription History").font(.title2.bold())
+                        if transcriptionVersions.isEmpty {
+                            Text(
+                                meeting.transcriptSegments.isEmpty
+                                    ? "No transcription versions"
+                                    : "Legacy transcript. Complete local evidence to preserve it as version 1."
+                            )
+                            .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(transcriptionVersions) { version in
+                                DisclosureGroup {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        LabeledContent("Created", value: version.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                        LabeledContent("Segments", value: "\(version.segments.count)")
+                                        if !version.engines.isEmpty {
+                                            LabeledContent(
+                                                "Engines",
+                                                value: version.engines.map(\.providerIdentifier).joined(separator: " · ")
+                                            )
+                                        }
+                                        if let failure = version.failureDescription {
+                                            Text(failure).font(.caption).foregroundStyle(.orange)
+                                        }
+                                        reviewIntegrityView(for: version)
+                                        ForEach(version.segments.sorted(by: TranscriptSegment.stableOrder)) { segment in
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(duration(segment.startTime))–\(duration(segment.endTime)) · Segment \((segment.sequenceNumber ?? 0) + 1)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                Text(segment.text).textSelection(.enabled)
+                                                if let correction = transcriptCorrection(for: segment) {
+                                                    Label("User correction: \(correction.correctedText)", systemImage: "checkmark.seal.fill")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.green)
+                                                        .textSelection(.enabled)
+                                                }
+                                            }
+                                            .padding(.vertical, 2)
+                                        }
+                                        if canCertify(version) {
+                                            Button("Certify Reviewed Content", systemImage: "checkmark.shield") {
                                                 Task {
-                                                    await model.mergeTemporarySpeaker(
+                                                    await model.certifyTranscriptionReview(
                                                         meetingID: meeting.id,
-                                                        sourceRecordingID: recordingID,
-                                                        sourceTemporarySpeakerID: identifier,
-                                                        into: target
+                                                        versionID: version.id
                                                     )
                                                 }
                                             }
                                         }
                                     }
-                                    .disabled(rawTemporarySpeakerIDs.count < 2)
-                                }
-                            }
-                            if hasSpeakerCorrections {
-                                Button("Reset Speaker Corrections", role: .destructive) {
-                                    Task {
-                                        await model.resetSpeakerCorrections(
-                                            meetingID: meeting.id,
-                                            sourceRecordingID: recordingID
-                                        )
+                                    .padding(.top, 8)
+                                } label: {
+                                    HStack {
+                                        Text("Version \(version.version) · \(recordingLabel(version.sourceRecordingID))")
+                                            .fontWeight(.semibold)
+                                        Text(reviewStatusText(for: version))
+                                            .font(.caption)
+                                            .foregroundStyle(reviewStatusColor(for: version))
+                                        Spacer()
+                                        Text(version.profileIdentifier ?? "Legacy")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
                             }
                         }
-                        Text("Runs locally on system audio. Labels are valid only inside this meeting and are not person identities. The first run downloads the local model.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if !rawTemporarySpeakerIDs.isEmpty {
-                            Text("Names and merges are explicit user-confirmed labels for this meeting. Original model turns are preserved, and no biometric identity is created.")
-                                .font(.caption)
+                        Divider()
+                        HStack {
+                            Text("Evidence Health").font(.title2.bold())
+                            Spacer()
+                            if model.evidenceRepairMeetingID == meeting.id {
+                                ProgressView().controlSize(.small)
+                                Text("Repairing safe metadata issues…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if model.evidenceAuditMeetingID == meeting.id {
+                                ProgressView().controlSize(.small)
+                                Text("Checking local evidence…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                if let report = model.evidenceHealthReports[meeting.id],
+                                   report.safelyRepairableCount > 0 {
+                                    Button("Repair Safe Issues", systemImage: "wrench.and.screwdriver") {
+                                        Task { await model.repairSafeEvidenceIssues(meetingID: meeting.id) }
+                                    }
+                                    .help("Rebuild only missing audio metadata, record the repair, and run the health check again. Audio and transcripts are not changed.")
+                                }
+                                Button("Run Health Check", systemImage: "checkmark.shield") {
+                                    Task { await model.runEvidenceHealthCheck(meetingID: meeting.id) }
+                                }
+                                .help("Read-only offline check of audio integrity, timestamps, versions, and corrections.")
+                            }
+                        }
+                        if let report = model.evidenceHealthReports[meeting.id] {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if report.isHealthy {
+                                    Label("No evidence integrity issues found", systemImage: "checkmark.shield.fill")
+                                        .foregroundStyle(.green)
+                                        .fontWeight(.semibold)
+                                } else {
+                                    Label(
+                                        "\(report.errorCount) error\(report.errorCount == 1 ? "" : "s") · \(report.warningCount) warning\(report.warningCount == 1 ? "" : "s")",
+                                        systemImage: report.errorCount > 0
+                                            ? "exclamationmark.shield.fill"
+                                            : "exclamationmark.triangle.fill"
+                                    )
+                                    .foregroundStyle(report.errorCount > 0 ? Color.red : Color.orange)
+                                    .fontWeight(.semibold)
+                                    ForEach(report.findings) { finding in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Image(systemName: finding.severity == .error
+                                                ? "xmark.octagon.fill"
+                                                : "exclamationmark.triangle.fill")
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(finding.message)
+                                                Text(finding.code.rawValue)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .foregroundStyle(finding.severity == .error ? Color.red : Color.orange)
+                                    }
+                                }
+                                Text("Checked \(report.checkedAt.formatted(date: .abbreviated, time: .standard)) · Read-only · Offline")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Not checked yet. The diagnostic never changes or deletes evidence.")
                                 .foregroundStyle(.secondary)
                         }
-                    }
-                }
-                Divider()
-                Text("Transcription History").font(.title2.bold())
-                if transcriptionVersions.isEmpty {
-                    Text(
-                        meeting.transcriptSegments.isEmpty
-                            ? "No transcription versions"
-                            : "Legacy transcript. Complete local evidence to preserve it as version 1."
-                    )
-                    .foregroundStyle(.secondary)
-                } else {
-                    ForEach(transcriptionVersions) { version in
-                        DisclosureGroup {
-                            VStack(alignment: .leading, spacing: 8) {
-                                LabeledContent("Created", value: version.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                LabeledContent("Segments", value: "\(version.segments.count)")
-                                if !version.engines.isEmpty {
-                                    LabeledContent(
-                                        "Engines",
-                                        value: version.engines.map(\.providerIdentifier).joined(separator: " · ")
-                                    )
-                                }
-                                if let failure = version.failureDescription {
-                                    Text(failure).font(.caption).foregroundStyle(.orange)
-                                }
-                                reviewIntegrityView(for: version)
-                                ForEach(version.segments.sorted(by: TranscriptSegment.stableOrder)) { segment in
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(duration(segment.startTime))–\(duration(segment.endTime)) · Segment \((segment.sequenceNumber ?? 0) + 1)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Text(segment.text).textSelection(.enabled)
-                                        if let correction = transcriptCorrection(for: segment) {
-                                            Label("User correction: \(correction.correctedText)", systemImage: "checkmark.seal.fill")
+                        if !meeting.evidenceRepairRecords.isEmpty {
+                            DisclosureGroup("Repair History (\(meeting.evidenceRepairRecords.count))") {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(meeting.evidenceRepairRecords.sorted(by: { $0.performedAt > $1.performedAt })) { repair in
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Label("Audio metadata rebuilt", systemImage: "checkmark.seal")
+                                                .fontWeight(.semibold)
+                                            Text("\(recordingLabel(repair.recordingID)) · \(repair.performedAt.formatted(date: .abbreviated, time: .standard))")
                                                 .font(.caption)
-                                                .foregroundStyle(.green)
+                                                .foregroundStyle(.secondary)
+                                            Text("SHA-256 \(repair.resultingMetadata.sha256)")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
                                                 .textSelection(.enabled)
                                         }
                                     }
-                                    .padding(.vertical, 2)
                                 }
-                                if canCertify(version) {
-                                    Button("Certify Reviewed Content", systemImage: "checkmark.shield") {
-                                        Task {
-                                            await model.certifyTranscriptionReview(
-                                                meetingID: meeting.id,
-                                                versionID: version.id
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.top, 8)
-                        } label: {
-                            HStack {
-                                Text("Version \(version.version) · \(recordingLabel(version.sourceRecordingID))")
-                                    .fontWeight(.semibold)
-                                Text(reviewStatusText(for: version))
-                                    .font(.caption)
-                                    .foregroundStyle(reviewStatusColor(for: version))
-                                Spacer()
-                                Text(version.profileIdentifier ?? "Legacy")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                .padding(.top, 6)
                             }
                         }
                     }
-                }
-                Divider()
-                HStack {
-                    Text("Evidence Health").font(.title2.bold())
-                    Spacer()
-                    if model.evidenceRepairMeetingID == meeting.id {
-                        ProgressView().controlSize(.small)
-                        Text("Repairing safe metadata issues…")
+                    .padding(.top, 8)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Detalles técnicos").font(.headline)
+                        Text("Canales de audio y archivos, hablantes temporales, versiones de la transcripción y salud de la evidencia.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else if model.evidenceAuditMeetingID == meeting.id {
-                        ProgressView().controlSize(.small)
-                        Text("Checking local evidence…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        if let report = model.evidenceHealthReports[meeting.id],
-                           report.safelyRepairableCount > 0 {
-                            Button("Repair Safe Issues", systemImage: "wrench.and.screwdriver") {
-                                Task { await model.repairSafeEvidenceIssues(meetingID: meeting.id) }
-                            }
-                            .help("Rebuild only missing audio metadata, record the repair, and run the health check again. Audio and transcripts are not changed.")
-                        }
-                        Button("Run Health Check", systemImage: "checkmark.shield") {
-                            Task { await model.runEvidenceHealthCheck(meetingID: meeting.id) }
-                        }
-                        .help("Read-only offline check of audio integrity, timestamps, versions, and corrections.")
-                    }
-                }
-                if let report = model.evidenceHealthReports[meeting.id] {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if report.isHealthy {
-                            Label("No evidence integrity issues found", systemImage: "checkmark.shield.fill")
-                                .foregroundStyle(.green)
-                                .fontWeight(.semibold)
-                        } else {
-                            Label(
-                                "\(report.errorCount) error\(report.errorCount == 1 ? "" : "s") · \(report.warningCount) warning\(report.warningCount == 1 ? "" : "s")",
-                                systemImage: report.errorCount > 0
-                                    ? "exclamationmark.shield.fill"
-                                    : "exclamationmark.triangle.fill"
-                            )
-                            .foregroundStyle(report.errorCount > 0 ? Color.red : Color.orange)
-                            .fontWeight(.semibold)
-                            ForEach(report.findings) { finding in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: finding.severity == .error
-                                        ? "xmark.octagon.fill"
-                                        : "exclamationmark.triangle.fill")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(finding.message)
-                                        Text(finding.code.rawValue)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .foregroundStyle(finding.severity == .error ? Color.red : Color.orange)
-                            }
-                        }
-                        Text("Checked \(report.checkedAt.formatted(date: .abbreviated, time: .standard)) · Read-only · Offline")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("Not checked yet. The diagnostic never changes or deletes evidence.")
-                        .foregroundStyle(.secondary)
-                }
-                if !meeting.evidenceRepairRecords.isEmpty {
-                    DisclosureGroup("Repair History (\(meeting.evidenceRepairRecords.count))") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(meeting.evidenceRepairRecords.sorted(by: { $0.performedAt > $1.performedAt })) { repair in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Label("Audio metadata rebuilt", systemImage: "checkmark.seal")
-                                        .fontWeight(.semibold)
-                                    Text("\(recordingLabel(repair.recordingID)) · \(repair.performedAt.formatted(date: .abbreviated, time: .standard))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text("SHA-256 \(repair.resultingMetadata.sha256)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                        }
-                        .padding(.top, 6)
                     }
                 }
                 Divider()
