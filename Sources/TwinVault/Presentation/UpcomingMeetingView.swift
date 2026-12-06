@@ -36,18 +36,27 @@ struct UpcomingMeetingView: View {
                     Text("Para preparar").font(.headline)
                     if let last = prep.lastMeeting {
                         NavigationLink(value: AppNavigationRoute.meeting(last.id)) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Última vez · \(MeetingRow.shortDate(last))")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                Text(last.title).fontWeight(.medium)
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Última vez · \(MeetingRow.shortDate(last))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Text(last.title).fontWeight(.medium).foregroundStyle(Color.accentColor)
+                                }
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .help("Abrir esa reunión")
                         if prep.followUps.isEmpty {
                             Text("El resumen de esa reunión no tiene un apartado de próximos pasos.")
                                 .font(.callout).foregroundStyle(.secondary)
                         } else {
                             Text("Quedó pendiente").font(.subheadline.weight(.semibold)).padding(.top, 4)
+                            Text(last.importedSource != nil
+                                 ? "Próximos pasos del resumen de Granola de esa reunión."
+                                 : "Próximos pasos del resumen de esa reunión.")
+                                .font(.caption).foregroundStyle(.secondary)
                             ForEach(Array(prep.followUps.enumerated()), id: \.offset) { _, item in
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Image(systemName: "square").font(.caption).foregroundStyle(.secondary)
@@ -69,8 +78,9 @@ struct UpcomingMeetingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
 
-                if prep.related.count > 1 {
-                    Text("Historial · \(prep.related.count) reuniones").font(.headline).padding(.top, 4)
+                if !prep.related.isEmpty {
+                    Text(prep.related.count == 1 ? "Historial · 1 reunión" : "Historial · \(prep.related.count) reuniones")
+                        .font(.headline).padding(.top, 4)
                     ForEach(prep.related) { meeting in
                         NavigationLink(value: AppNavigationRoute.meeting(meeting.id)) {
                             MeetingRow(meeting: meeting)
