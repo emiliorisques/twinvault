@@ -1,0 +1,266 @@
+import Foundation
+import XCTest
+@testable import TwinVault
+
+/// Codex P1-2: deleting a meeting while a manual diarization or
+/// transcription runs must not let that work recreate the meeting with its
+/// audio gone. Fakes only; nothing reaches the real Trash.
+@MainActor
+final class MeetingDeletionTests: XCTestCase {
+    private var root: URL!
+    private var audioDirectory: URL { root.appending(path: "audio") }
+    private var trash: URL { root.appending(path: "trash") }
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appending(path: "tv-delete-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: audioDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func makeModel(
+        repository: DeletionTestRepository,
+        speechToText: any SpeechToTextProvider = DeletionInstantSpeechToText(),
+        diarizer: (any DiarizationProvider)? = nil
+    ) -> AppModel {
+        let model = AppModel(
+            repository: repository,
+            audio: DeletionMicrophone(),
+            systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(),
+            speechToText: speechToText,
+            audioDirectory: audioDirectory,
+            speechTurnDetector: DeletionSpeechDetector(),
+            diarizationProvider: diarizer
+        )
+        let trash = self.trash
+        model.fileOperations = MeetingFileOperations(
+            trashItem: { url in
+                try FileManager.default.moveItem(at: url, to: trash.appending(path: url.lastPathComponent))
+            },
+            removeItem: { try FileManager.default.removeItem(at: $0) }
+        )
+        return model
+    }
+
+    /// A finished meeting with microphone and system audio files on disk.
+    private func storedMeeting(in repository: DeletionTestRepository) async throws -> Meeting {
+        let id = UUID()
+        let microphone = AudioRecordingReference(meetingID: id, relativePath: "\(id)-mic.m4a", channel: .microphone)
+        let system = AudioRecordingReference(meetingID: id, relativePath: "\(id)-system.m4a", channel: .systemAudio)
+        for recording in [microphone, system] {
+            try Data("audio".utf8).write(to: audioDirectory.appending(path: recording.relativePath))
+        }
+        let meeting = Meeting(
+            id: id, title: "Para borrar", audioRecordings: [microphone, system],
+            diarizationTurns: [DiarizationTurn(
+                meetingID: id, startTime: 0, endTime: 1, sourceRecordingID: system.id, temporarySpeakerID: "old"
+            )],
+            status: .completed
+        )
+        await repository.save(meeting)
+        return meeting
+    }
+
+    private func waitUntil(_ condition: () async -> Bool) async {
+        for _ in 0..<2_000 {
+            if await condition() { return }
+            await Task.yield()
+        }
+        XCTFail("Condition not reached")
+    }
+
+    func testDeletingDuringDetectSpeakersAgainDoesNotResurrectTheMeeting() async throws {
+        let repository = DeletionTestRepository()
+        let gate = DeletionGate()
+        let model = makeModel(repository: repository, diarizer: GatedDiarizer(gate: gate))
+        let meeting = try await storedMeeting(in: repository)
+        await model.load()
+
+        model.startDiarization(meetingID: meeting.id)
+        await waitUntil { await gate.arrivals() == 1 }
+        XCTAssertEqual(model.activeWork(for: meeting.id), .diarizing(model.diarizationActivity))
+        XCTAssertTrue(model.canDeleteMeeting(meeting.id), "deletion cancels the work instead of refusing")
+
+        let deletion = Task { await model.deleteMeeting(meetingID: meeting.id) }
+        await waitUntil { model.isDeletingMeeting(meeting.id) }
+        // While it is being deleted nothing else may start for it.
+        model.startMeetingTranscription(meetingID: meeting.id)
+        XCTAssertNil(model.transcriptionTaskMeetingID)
+        XCTAssertFalse(model.canDeleteMeeting(meeting.id))
+
+        // The model ignores cancellation and finishes with fresh turns.
+        await gate.open()
+        await deletion.value
+
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isDeletingMeeting(meeting.id))
+        for _ in 0..<50 { await Task.yield() }
+        let stored = await repository.meeting(id: meeting.id)
+        XCTAssertNil(stored, "the late diarization must not recreate the meeting")
+        XCTAssertFalse(model.meetings.contains { $0.id == meeting.id })
+        for recording in meeting.audioRecordings {
+            XCTAssertFalse(FileManager.default.fileExists(
+                atPath: audioDirectory.appending(path: recording.relativePath).path
+            ))
+        }
+        let trashed = try FileManager.default.contentsOfDirectory(atPath: trash.path)
+        XCTAssertEqual(trashed.count, 1)
+    }
+
+    func testDeletingDuringManualTranscriptionDoesNotResurrectTheMeeting() async throws {
+        let repository = DeletionTestRepository()
+        let gate = DeletionGate()
+        let model = makeModel(repository: repository, speechToText: GatedSpeechToText(gate: gate))
+        let meeting = try await storedMeeting(in: repository)
+        await model.load()
+
+        model.startMeetingTranscription(meetingID: meeting.id)
+        await waitUntil { await gate.arrivals() == 1 }
+        guard case .transcribing = model.activeWork(for: meeting.id) else {
+            return XCTFail("transcription should be the active work")
+        }
+
+        let deletion = Task { await model.deleteMeeting(meetingID: meeting.id) }
+        await waitUntil { model.isDeletingMeeting(meeting.id) }
+        let approved = await model.approveMeeting(meetingID: meeting.id)
+        XCTAssertFalse(approved)
+        await gate.open()
+        await deletion.value
+
+        for _ in 0..<50 { await Task.yield() }
+        let stored = await repository.meeting(id: meeting.id)
+        XCTAssertNil(stored)
+        XCTAssertFalse(model.meetings.contains { $0.id == meeting.id })
+        XCTAssertNil(model.transcriptionTaskMeetingID)
+    }
+
+    /// Work that no task tracks (called directly) cannot be cancelled: the
+    /// deletion refuses and leaves everything in place.
+    func testUntrackedWorkMakesTheDeletionRefuseWithoutLosingAnything() async throws {
+        let repository = DeletionTestRepository()
+        let gate = DeletionGate()
+        let model = makeModel(repository: repository, diarizer: GatedDiarizer(gate: gate))
+        let meeting = try await storedMeeting(in: repository)
+        await model.load()
+        let system = try XCTUnwrap(meeting.audioRecordings.first { $0.channel == .systemAudio })
+
+        let direct = Task { await model.diarizeRecording(meetingID: meeting.id, recordingID: system.id) }
+        await waitUntil { await gate.arrivals() == 1 }
+        await model.deleteMeeting(meetingID: meeting.id)
+
+        XCTAssertNotNil(model.errorMessage)
+        let stillThere = await repository.meeting(id: meeting.id)
+        XCTAssertNotNil(stillThere)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: trash.path).isEmpty)
+        await gate.open()
+        await direct.value
+        let afterwards = await repository.meeting(id: meeting.id)
+        XCTAssertEqual(afterwards?.diarizationTurns.first?.temporarySpeakerID, "new")
+    }
+}
+
+// MARK: - Fakes
+
+actor DeletionTestRepository: MeetingRepository {
+    private var stored: [Meeting] = []
+    func meetings() -> [Meeting] { stored }
+    func meeting(id: UUID) -> Meeting? { stored.first { $0.id == id } }
+    func save(_ meeting: Meeting) {
+        stored.removeAll { $0.id == meeting.id }
+        stored.append(meeting)
+    }
+    func delete(id: UUID) { stored.removeAll { $0.id == id } }
+}
+
+/// Lets a fake model call wait until the test opens it.
+actor DeletionGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var count = 0
+
+    func wait() async {
+        count += 1
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+
+    func arrivals() -> Int { count }
+}
+
+/// A diarization model that ignores cancellation, like a long Core ML call.
+private struct GatedDiarizer: DiarizationProvider {
+    let identifier = "test.gated-diarizer"
+    let gate: DeletionGate
+
+    func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
+        await gate.wait()
+        return [DiarizationTurn(
+            meetingID: request.meetingID, startTime: 0, endTime: 1,
+            sourceRecordingID: request.recording.id, providerIdentifier: identifier, temporarySpeakerID: "new"
+        )]
+    }
+}
+
+private struct GatedSpeechToText: SpeechToTextProvider {
+    let identifier = "test.gated-speech"
+    let gate: DeletionGate
+
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        await gate.wait()
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: [TranscriptSegment(
+            meetingID: request.meetingID, startTime: 0, endTime: 1, text: "tarde",
+            sourceRecordingID: recording.id, providerIdentifier: identifier
+        )])
+    }
+}
+
+private struct DeletionInstantSpeechToText: SpeechToTextProvider {
+    let identifier = "test.instant-speech"
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        TranscriptionOutput(segments: [])
+    }
+}
+
+private struct DeletionSpeechDetector: SpeechTurnDetecting {
+    func detectTurns(in audioFileURL: URL) throws -> [SpeechTurn] { [SpeechTurn(startTime: 0, endTime: 1)] }
+}
+
+@MainActor
+private final class DeletionMicrophone: AudioRecordingService {
+    var permission: MicrophonePermission = .granted
+    var isRecording = false
+    func requestPermission() async -> MicrophonePermission { permission }
+    func start(meetingID: UUID, meetingStartDate: Date) throws -> AudioRecordingReference {
+        isRecording = true
+        return AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a")
+    }
+    func stop() { isRecording = false }
+}
+
+@MainActor
+private final class DeletionSystemAudio: SystemAudioCaptureService {
+    var isCapturing = false
+    func authorizationStatus() -> CaptureAuthorizationStatus { .denied }
+    func startSystemAudioCapture(meetingID: UUID, meetingStartDate: Date) async throws -> AudioRecordingReference {
+        throw SystemAudioCaptureError.noDisplayAvailable
+    }
+    func stopSystemAudioCapture() async throws {}
+}
+
+@MainActor
+private final class DeletionPlayback: AudioPlaybackService {
+    var isPlaying = false
+    func play(fileURL: URL, startTime: TimeInterval) async throws {}
+    func stop() {}
+}

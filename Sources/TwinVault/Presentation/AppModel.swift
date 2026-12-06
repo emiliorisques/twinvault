@@ -2,6 +2,7 @@ import Foundation
 
 struct TranscriptionActivity: Equatable {
     let id: UUID
+    let meetingID: UUID
     let recordingID: UUID
     let profileName: String
     var progress: TranscriptionProgress
@@ -11,6 +12,40 @@ struct DiarizationActivity: Equatable {
     let id: UUID
     let meetingID: UUID
     var progress: DiarizationProgress
+}
+
+/// What is working on one meeting right now (`AppModel.activeWork(for:)`).
+enum MeetingActiveWork: Equatable {
+    case recording
+    case deleting
+    case automaticProcessing
+    /// Manual transcription or channel analysis; the activity when known.
+    case transcribing(TranscriptionActivity?)
+    /// Manual speaker detection; the activity when known.
+    case diarizing(DiarizationActivity?)
+    /// Historical audio metadata being completed or repaired.
+    case evidenceMaintenance
+}
+
+enum MeetingDeletionError: Error, LocalizedError {
+    case meetingDeleted
+
+    var errorDescription: String? {
+        switch self {
+        case .meetingDeleted: "Esta reunión se está borrando o ya se ha borrado; el cambio no se ha guardado."
+        }
+    }
+}
+
+/// File-system operations used when deleting a meeting.
+struct MeetingFileOperations: Sendable {
+    var trashItem: @Sendable (URL) throws -> Void
+    var removeItem: @Sendable (URL) throws -> Void
+
+    static let system = MeetingFileOperations(
+        trashItem: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
+        removeItem: { try FileManager.default.removeItem(at: $0) }
+    )
 }
 
 enum RecordingChannelStatus: Equatable {
@@ -44,6 +79,19 @@ final class AppModel {
     private var systemAudioMonitoringTask: Task<Void, Never>?
     private var transcriptionTask: Task<Void, Never>?
     private var diarizationTask: Task<Void, Never>?
+    /// The meeting each background task works on, so a deletion can find,
+    /// cancel and wait for exactly the work that could write that meeting.
+    private(set) var transcriptionTaskMeetingID: UUID?
+    private(set) var diarizationTaskMeetingID: UUID?
+    /// Meetings being deleted right now: no approval, transcription,
+    /// diarization or other write may start or be saved for them.
+    private(set) var deletingMeetingIDs: Set<UUID> = []
+    /// Meetings deleted in this run. A late write for one of them is
+    /// refused instead of recreating it (`persistMeeting`).
+    private var deletedMeetingIDs: Set<UUID> = []
+    /// File-system operations used by deletion; tests replace them so nothing
+    /// reaches the real Trash.
+    var fileOperations = MeetingFileOperations.system
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
     var granolaImportMessage: String?
@@ -323,7 +371,7 @@ final class AppModel {
                       meeting.attendeeEmails.isEmpty || redo.contains(id),
                       meeting.attendeeEmails != emails else { continue }
                 meeting.attendeeEmails = emails
-                try await repository.save(meeting)
+                try await persistMeeting(meeting)
                 saved += 1
             } catch {
                 errorMessage = error.localizedDescription
@@ -479,7 +527,7 @@ final class AppModel {
             personID: personID
         ) else { return }
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -501,7 +549,7 @@ final class AppModel {
             personID: person.id
         ) else { return }
         do {
-            try await repository.save(person, and: meeting)
+            try await persistMeeting(meeting, with: person)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -540,7 +588,7 @@ final class AppModel {
         }
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -687,7 +735,7 @@ final class AppModel {
                     errorMessage = "The meeting started with microphone only. \(error.localizedDescription)"
                 }
             }
-            try await repository.save(session.meeting)
+            try await persistMeeting(session.meeting)
             activeSession = session
             if let templateID = pendingTemplateID,
                let template = availableTemplates.first(where: { $0.id == templateID }) {
@@ -809,7 +857,7 @@ final class AppModel {
             }
         }
         do {
-            try await repository.save(session.meeting)
+            try await persistMeeting(session.meeting)
             activeSession = nil
             scriptProgress = nil
             await load()
@@ -863,7 +911,7 @@ final class AppModel {
         do {
             if changed {
                 meeting.updatedAt = .now
-                try await repository.save(meeting)
+                try await persistMeeting(meeting)
                 await load()
             }
             if !failures.isEmpty {
@@ -883,7 +931,7 @@ final class AppModel {
         }
         do {
             try meeting.certifyTranscriptionReview(versionID: versionID)
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -899,7 +947,7 @@ final class AppModel {
         guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
         do {
             try meeting.approve()
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
             return true
         } catch {
@@ -908,23 +956,115 @@ final class AppModel {
         }
     }
 
-    /// Whether a meeting can be deleted now: not while it records or is processed.
+    /// Whether a meeting is being deleted right now. While it is, nothing
+    /// may start or be saved for it (see `deleteMeeting`).
+    func isDeletingMeeting(_ meetingID: UUID) -> Bool {
+        deletingMeetingIDs.contains(meetingID)
+    }
+
+    /// Whatever is working on `meetingID` right now, most important first,
+    /// or nil when nothing is. Used to block approval and deletion and to show
+    /// the progress outside the technical details.
+    func activeWork(for meetingID: UUID) -> MeetingActiveWork? {
+        if activeSession?.meeting.id == meetingID { return .recording }
+        if deletingMeetingIDs.contains(meetingID) { return .deleting }
+        return workInProgress(on: meetingID)
+    }
+
+    /// Processing, transcription, diarization or evidence work on the
+    /// meeting, ignoring recording and deletion.
+    private func workInProgress(on meetingID: UUID) -> MeetingActiveWork? {
+        if processingMeetingID == meetingID { return .automaticProcessing }
+        if let activity = transcriptionActivity, activity.meetingID == meetingID {
+            return .transcribing(activity)
+        }
+        if let activity = diarizationActivity, activity.meetingID == meetingID {
+            return .diarizing(activity)
+        }
+        if transcribingMeetingID == meetingID || transcriptionTaskMeetingID == meetingID {
+            return .transcribing(nil)
+        }
+        if diarizationTaskMeetingID == meetingID { return .diarizing(nil) }
+        if evidenceBackfillMeetingID == meetingID || evidenceRepairMeetingID == meetingID {
+            return .evidenceMaintenance
+        }
+        return nil
+    }
+
+    /// Whether a meeting can be deleted now: not while it records, is
+    /// already being deleted or its evidence is being repaired. Transcription
+    /// and diarization do not block it: `deleteMeeting` cancels them first.
     func canDeleteMeeting(_ meetingID: UUID) -> Bool {
-        activeSession?.meeting.id != meetingID
-            && transcribingMeetingID != meetingID
-            && processingMeetingID != meetingID
+        switch activeWork(for: meetingID) {
+        case .recording, .deleting, .evidenceMaintenance: false
+        case .none, .automaticProcessing, .transcribing, .diarizing: true
+        }
+    }
+
+    /// Cancels the background tasks that work on `meetingID` and waits until
+    /// they have finished, so none of them can save the meeting afterwards.
+    private func cancelAndAwaitWork(on meetingID: UUID) async {
+        var pending: [Task<Void, Never>] = []
+        if transcriptionTaskMeetingID == meetingID, let task = transcriptionTask {
+            task.cancel()
+            pending.append(task)
+        }
+        if diarizationTaskMeetingID == meetingID, let task = diarizationTask {
+            task.cancel()
+            pending.append(task)
+        }
+        for task in pending { await task.value }
+    }
+
+    /// The only way AppModel writes a meeting. A meeting being deleted or
+    /// already deleted in this run is never written again, so a task that
+    /// finishes late cannot recreate it pointing at deleted audio.
+    private func persistMeeting(_ meeting: Meeting, with person: Person? = nil) async throws {
+        guard !deletingMeetingIDs.contains(meeting.id), !deletedMeetingIDs.contains(meeting.id) else {
+            throw MeetingDeletionError.meetingDeleted
+        }
+        if let person {
+            try await repository.save(person, and: meeting)
+        } else {
+            try await repository.save(meeting)
+        }
     }
 
     /// Deletes a meeting after the owner confirmed twice. Nothing is lost by
     /// mistake: a folder with the meeting data (JSON) and a copy of its audio
     /// goes to the macOS Trash first, and only if that works is the meeting
     /// removed from the database and its audio files from the vault.
+    ///
+    /// Work on the meeting is stopped first: it is marked as being deleted (so
+    /// nothing new starts and no write is saved), its transcription or
+    /// diarization tasks are cancelled and awaited, and only if nothing is
+    /// still working on it does the deletion go ahead.
     func deleteMeeting(meetingID: UUID) async {
-        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard meetings.contains(where: { $0.id == meetingID }) else { return }
         guard canDeleteMeeting(meetingID) else {
-            errorMessage = "No se puede borrar una reunión mientras se graba o se procesa."
+            errorMessage = "No se puede borrar una reunión mientras se graba, se borra o se repara su audio."
             return
         }
+        deletingMeetingIDs.insert(meetingID)
+        defer { deletingMeetingIDs.remove(meetingID) }
+        let previousError = errorMessage
+        await cancelAndAwaitWork(on: meetingID)
+        // Writes refused while the cancelled work wound down are expected.
+        if errorMessage == MeetingDeletionError.meetingDeleted.localizedDescription {
+            errorMessage = previousError
+        }
+        guard workInProgress(on: meetingID) == nil, activeSession?.meeting.id != meetingID else {
+            errorMessage = "No se ha borrado nada: la reunión todavía se está procesando. Inténtalo cuando termine."
+            return
+        }
+        // The copy for the Trash is taken after the work stopped, from the
+        // stored meeting, so it is the final state.
+        let stored: Meeting?
+        do { stored = try await repository.meeting(id: meetingID) } catch {
+            errorMessage = "No se ha borrado nada: \(error.localizedDescription)"
+            return
+        }
+        guard let meeting = stored ?? meetings.first(where: { $0.id == meetingID }) else { return }
         let files = FileManager.default
         do {
             let staging = files.temporaryDirectory.appending(path: "TwinVault-\(UUID().uuidString)")
@@ -945,10 +1085,11 @@ final class AppModel {
                 try files.copyItem(at: url, to: folder.appending(path: url.lastPathComponent))
                 audioFiles.append(url)
             }
-            try files.trashItem(at: folder, resultingItemURL: nil)
+            try fileOperations.trashItem(folder)
             try? files.removeItem(at: staging)
             try await repository.delete(id: meetingID)
-            for url in audioFiles { try? files.removeItem(at: url) }
+            deletedMeetingIDs.insert(meetingID)
+            for url in audioFiles { try? fileOperations.removeItem(url) }
             await load()
         } catch {
             errorMessage = "No se ha borrado nada: \(error.localizedDescription)"
@@ -984,7 +1125,7 @@ final class AppModel {
         )
         do {
             if !outcome.repairedRecordingIDs.isEmpty {
-                try await repository.save(outcome.meeting)
+                try await persistMeeting(outcome.meeting)
                 await load()
             }
             if !outcome.failures.isEmpty {
@@ -1097,7 +1238,7 @@ final class AppModel {
         meeting.invalidateTranscriptReview(for: segment)
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1115,7 +1256,7 @@ final class AppModel {
         meeting.invalidateTranscriptReview(for: segment)
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1127,7 +1268,7 @@ final class AppModel {
         recordingID: UUID,
         profileID: String? = nil
     ) async {
-        guard transcriptionActivity == nil else { return }
+        guard transcriptionActivity == nil, !deletingMeetingIDs.contains(meetingID) else { return }
         guard var meeting = meetings.first(where: { $0.id == meetingID }),
               let recording = meeting.audioRecordings.first(where: { $0.id == recordingID }) else {
             errorMessage = LocalTranscriptionError.noRecording.localizedDescription
@@ -1159,6 +1300,7 @@ final class AppModel {
         let activityID = UUID()
         transcriptionActivity = TranscriptionActivity(
             id: activityID,
+            meetingID: meetingID,
             recordingID: recordingID,
             profileName: profile.displayName,
             progress: TranscriptionProgress(stage: .preparingModel)
@@ -1169,7 +1311,7 @@ final class AppModel {
             }
         }
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             let output = try await speechToText.transcribe(TranscriptionRequest(
                 meetingID: meetingID,
                 recordings: [recording],
@@ -1218,7 +1360,7 @@ final class AppModel {
             )
             meeting.transcriptionLocaleIdentifiers = profile.localeIdentifiers
             meeting.updatedAt = .now
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
             var crossChannelAnalysisError: String?
             do {
@@ -1286,7 +1428,7 @@ final class AppModel {
             persisted.transcriptionVersions[index].completedAt = .now
             persisted.transcriptionVersions[index].failureDescription = failureDescription
             persisted.updatedAt = .now
-            try await repository.save(persisted)
+            try await persistMeeting(persisted)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1299,9 +1441,14 @@ final class AppModel {
         profileID: String? = nil
     ) {
         guard transcriptionTask == nil, transcriptionActivity == nil,
-              diarizationTask == nil, diarizationActivity == nil else { return }
+              diarizationTask == nil, diarizationActivity == nil,
+              !deletingMeetingIDs.contains(meetingID) else { return }
+        transcriptionTaskMeetingID = meetingID
         transcriptionTask = Task { @MainActor [weak self] in
-            defer { self?.transcriptionTask = nil }
+            defer {
+                self?.transcriptionTask = nil
+                self?.transcriptionTaskMeetingID = nil
+            }
             await self?.transcribe(
                 meetingID: meetingID,
                 recordingID: recordingID,
@@ -1354,10 +1501,15 @@ final class AppModel {
     func startMeetingTranscription(meetingID: UUID, profileID: String? = nil) {
         guard transcriptionTask == nil, transcriptionActivity == nil,
               transcribingMeetingID == nil,
-              diarizationTask == nil, diarizationActivity == nil else { return }
+              diarizationTask == nil, diarizationActivity == nil,
+              !deletingMeetingIDs.contains(meetingID) else { return }
         errorMessage = nil
+        transcriptionTaskMeetingID = meetingID
         transcriptionTask = Task { @MainActor [weak self] in
-            defer { self?.transcriptionTask = nil }
+            defer {
+                self?.transcriptionTask = nil
+                self?.transcriptionTaskMeetingID = nil
+            }
             await self?.transcribeMeeting(meetingID: meetingID, profileID: profileID)
         }
     }
@@ -1365,14 +1517,17 @@ final class AppModel {
     func startChannelAnalysis(meetingID: UUID) {
         guard transcriptionTask == nil, transcriptionActivity == nil,
               transcribingMeetingID == nil,
-              diarizationTask == nil, diarizationActivity == nil else { return }
+              diarizationTask == nil, diarizationActivity == nil,
+              !deletingMeetingIDs.contains(meetingID) else { return }
         errorMessage = nil
+        transcriptionTaskMeetingID = meetingID
         transcriptionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             self.transcribingMeetingID = meetingID
             defer {
                 self.transcribingMeetingID = nil
                 self.transcriptionTask = nil
+                self.transcriptionTaskMeetingID = nil
             }
             do {
                 try await self.updateAlignmentAndFindings(meetingID: meetingID)
@@ -1442,7 +1597,7 @@ final class AppModel {
         recordingID: UUID,
         expectedSpeakerCount: Int? = nil
     ) async {
-        guard diarizationActivity == nil,
+        guard diarizationActivity == nil, !deletingMeetingIDs.contains(meetingID),
               let provider = diarizationProvider,
               var meeting = meetings.first(where: { $0.id == meetingID }) else {
             if diarizationProvider == nil {
@@ -1495,7 +1650,7 @@ final class AppModel {
                 return $0.startTime < $1.startTime
             }
             meeting.updatedAt = .now
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch is CancellationError {
             // Existing turns remain untouched until a complete run is persisted.
@@ -1514,10 +1669,15 @@ final class AppModel {
     func startDiarization(meetingID: UUID) {
         guard diarizationTask == nil, diarizationActivity == nil,
               transcriptionTask == nil, transcriptionActivity == nil,
-              transcribingMeetingID == nil else { return }
+              transcribingMeetingID == nil,
+              !deletingMeetingIDs.contains(meetingID) else { return }
         errorMessage = nil
+        diarizationTaskMeetingID = meetingID
         diarizationTask = Task { @MainActor [weak self] in
-            defer { self?.diarizationTask = nil }
+            defer {
+                self?.diarizationTask = nil
+                self?.diarizationTaskMeetingID = nil
+            }
             await self?.diarizeMeeting(meetingID: meetingID)
         }
     }
@@ -1527,10 +1687,15 @@ final class AppModel {
     func startDiarization(meetingID: UUID, recordingID: UUID, speakerCount: Int) {
         guard diarizationTask == nil, diarizationActivity == nil,
               transcriptionTask == nil, transcriptionActivity == nil,
-              transcribingMeetingID == nil, speakerCount >= 1 else { return }
+              transcribingMeetingID == nil, speakerCount >= 1,
+              !deletingMeetingIDs.contains(meetingID) else { return }
         errorMessage = nil
+        diarizationTaskMeetingID = meetingID
         diarizationTask = Task { @MainActor [weak self] in
-            defer { self?.diarizationTask = nil }
+            defer {
+                self?.diarizationTask = nil
+                self?.diarizationTaskMeetingID = nil
+            }
             await self?.diarizeRecording(
                 meetingID: meetingID,
                 recordingID: recordingID,
@@ -1636,7 +1801,7 @@ final class AppModel {
         }
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1652,7 +1817,7 @@ final class AppModel {
         guard meeting.speakerClusterCorrections.count != previousCount else { return }
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1709,7 +1874,7 @@ final class AppModel {
         ))
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1736,7 +1901,7 @@ final class AppModel {
         guard meeting.speakerLabels.count != previousCount else { return }
         meeting.updatedAt = .now
         do {
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1749,12 +1914,17 @@ final class AppModel {
     func startAutomaticProcessing(meetingID: UUID) {
         guard transcriptionTask == nil, transcriptionActivity == nil,
               transcribingMeetingID == nil, processingMeetingID == nil,
-              diarizationTask == nil, diarizationActivity == nil else {
+              diarizationTask == nil, diarizationActivity == nil,
+              !deletingMeetingIDs.contains(meetingID) else {
             Task { await self.setProcessingState(.interrupted(stage: nil), meetingID: meetingID) }
             return
         }
+        transcriptionTaskMeetingID = meetingID
         transcriptionTask = Task { @MainActor [weak self] in
-            defer { self?.transcriptionTask = nil }
+            defer {
+                self?.transcriptionTask = nil
+                self?.transcriptionTaskMeetingID = nil
+            }
             await self?.runAutomaticProcessing(meetingID: meetingID)
         }
     }
@@ -1810,7 +1980,7 @@ final class AppModel {
 
     func runAutomaticProcessing(meetingID: UUID) async {
         guard processingMeetingID == nil, transcriptionActivity == nil,
-              diarizationActivity == nil,
+              diarizationActivity == nil, !deletingMeetingIDs.contains(meetingID),
               let meeting = meetings.first(where: { $0.id == meetingID }),
               Self.isEligibleForAutomaticProcessing(meeting) else { return }
         processingMeetingID = meetingID
@@ -1920,7 +2090,7 @@ final class AppModel {
             guard var meeting = try await repository.meeting(id: meetingID) else { return }
             meeting.processingState = state
             meeting.updatedAt = .now
-            try await repository.save(meeting)
+            try await persistMeeting(meeting)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1963,7 +2133,7 @@ final class AppModel {
             segments: meeting.transcriptSegments
         )
         meeting.updatedAt = .now
-        try await repository.save(meeting)
+        try await persistMeeting(meeting)
         await load()
     }
 
@@ -2002,7 +2172,7 @@ final class AppModel {
             acousticSimilarities: acousticSimilarities
         )
         meeting.updatedAt = .now
-        try await repository.save(meeting)
+        try await persistMeeting(meeting)
         await load()
     }
 
@@ -2043,7 +2213,7 @@ final class AppModel {
         activeSession = session
         errorMessage = "System audio recording stopped early. The microphone is still recording. \(event.message)"
         do {
-            try await repository.save(session.meeting)
+            try await persistMeeting(session.meeting)
             await load()
         } catch {
             errorMessage = "System audio stopped and its warning could not be saved. \(error.localizedDescription)"

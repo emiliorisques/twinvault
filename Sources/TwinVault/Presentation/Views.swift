@@ -203,7 +203,7 @@ struct MeetingsListView: View {
             Button("Continuar…", role: .destructive) { deletionToConfirm = meeting }
             Button("Cancelar", role: .cancel) {}
         } message: { _ in
-            Text("Se quitará de TwinVault con su transcripción, notas y audio. Una copia irá a la Papelera del Mac.")
+            Text("Se quitará de TwinVault con su transcripción, notas y audio. Una copia irá a la Papelera del Mac. Si se está transcribiendo o separando voces, eso se detiene primero.")
         }
         .sheet(item: $deletionToConfirm) { meeting in
             DeleteMeetingConfirmation(meeting: meeting) {
