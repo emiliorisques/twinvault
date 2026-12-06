@@ -63,7 +63,8 @@ enum HomeOverview {
     }
 
     /// Meetings recorded in TwinVault that need attention, newest first.
-    /// A finished meeting stays until it is marked as reviewed; the mark holds
+    /// A finished meeting stays until it is approved («Dar por buena», see
+    /// `MeetingApproval`) or, from earlier builds, marked as reviewed; both hold
     /// the fingerprint of the reviewed content, so it comes back only if that
     /// content changes (not on certification or technical repairs).
     /// Imported and test meetings are left out.
@@ -76,7 +77,7 @@ enum HomeOverview {
                 case .queued, .running: return PendingItem(meeting: meeting, kind: .processing)
                 case .interrupted, .cancelled: return PendingItem(meeting: meeting, kind: .stopped)
                 case .readyForReview:
-                    if reviewed[meeting.id] == meeting.reviewableContentFingerprint { return nil }
+                    if meeting.isApproved || reviewed[meeting.id] == meeting.reviewableContentFingerprint { return nil }
                     return PendingItem(meeting: meeting, kind: .ready)
                 }
             }
@@ -322,12 +323,12 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                     switch item.kind {
                     case .ready:
-                        Button("Revisada") {
-                            reviewedIDs[meeting.id] = meeting.reviewableContentFingerprint
-                            ReviewedMeetingPreferences.save(reviewedIDs)
+                        Button("Dar por buena") {
+                            Task { await model.approveMeeting(meetingID: meeting.id) }
                         }
                         .controlSize(.small)
-                        .help("Quitar de pendientes. Vuelve si la reunión cambia. No cambia ni borra nada.")
+                        .disabled(!meeting.canBeApproved)
+                        .help("La das por revisada y queda lista para Company OS. Vuelve aquí si la reunión cambia.")
                     case .processing:
                         Text("Procesando").font(.caption).foregroundStyle(.secondary)
                     case .stopped:

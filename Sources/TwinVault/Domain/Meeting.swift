@@ -38,6 +38,8 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     /// Local only; used to relate meetings and, later, by Core to resolve
     /// attendees. Never shown where it is not needed.
     var attendeeEmails: [String]
+    /// «Dar por buena» (see `MeetingApproval`). Nil until the owner approves.
+    var approval: MeetingApproval?
     var processingState: MeetingProcessingState?
     var status: Status
     let createdAt: Date
@@ -71,6 +73,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         plannedAttendeePersonIDs: [UUID] = [],
         contextTerms: [String] = [],
         attendeeEmails: [String] = [],
+        approval: MeetingApproval? = nil,
         processingState: MeetingProcessingState? = nil,
         status: Status = .recording, createdAt: Date = .now,
         updatedAt: Date = .now, importedSource: ImportedMeetingSource? = nil
@@ -102,6 +105,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.plannedAttendeePersonIDs = plannedAttendeePersonIDs
         self.contextTerms = contextTerms
         self.attendeeEmails = attendeeEmails
+        self.approval = approval
         self.processingState = processingState
         self.status = status
         self.createdAt = createdAt
@@ -131,7 +135,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case transcriptionLocaleIdentifiers
         case requestedSystemAudioCapture, audioCaptureIssues
         case evidenceRepairRecords
-        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, processingState
+        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, approval, processingState
         case status, createdAt, updatedAt
     }
 
@@ -215,6 +219,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         ) ?? []
         contextTerms = try container.decodeIfPresent([String].self, forKey: .contextTerms) ?? []
         attendeeEmails = try container.decodeIfPresent([String].self, forKey: .attendeeEmails) ?? []
+        approval = try container.decodeIfPresent(MeetingApproval.self, forKey: .approval)
         processingState = try container.decodeIfPresent(
             MeetingProcessingState.self,
             forKey: .processingState
@@ -254,6 +259,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(plannedAttendeePersonIDs, forKey: .plannedAttendeePersonIDs)
         try container.encode(contextTerms, forKey: .contextTerms)
         if !attendeeEmails.isEmpty { try container.encode(attendeeEmails, forKey: .attendeeEmails) }
+        try container.encodeIfPresent(approval, forKey: .approval)
         try container.encodeIfPresent(processingState, forKey: .processingState)
         try container.encode(status, forKey: .status)
         try container.encode(createdAt, forKey: .createdAt)

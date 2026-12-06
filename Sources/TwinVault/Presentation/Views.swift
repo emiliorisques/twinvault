@@ -611,6 +611,60 @@ struct RecordingView: View {
     }
 }
 
+/// «Dar por buena» on the meeting page: one visible action instead of the
+/// Home-only «Revisada» mark and the certification hidden in technical details.
+struct MeetingApprovalBar: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+
+    var body: some View {
+        switch meeting.approvalState {
+        case let .approved(approval):
+            HStack(spacing: 10) {
+                Label("Dada por buena · \(approval.approvedAt.formatted(date: .abbreviated, time: .shortened))",
+                      systemImage: "checkmark.seal.fill")
+                    .foregroundStyle(.green)
+                Text(approval.coreDelivery == .sent
+                     ? "Enviada a Company OS"
+                     : "Lista para Company OS: se enviará sola cuando la conexión con Core esté activa")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .changedAfterApproval:
+            row(
+                title: "Ha cambiado desde que la diste por buena",
+                detail: "Revisa los cambios y vuelve a darla por buena para que se envíe a Company OS.",
+                color: .orange
+            )
+        case .notApproved:
+            if meeting.canBeApproved, meeting.importedSource == nil {
+                row(
+                    title: "Pendiente de revisar",
+                    detail: "Lee el resumen y la transcripción. Corrige un fragmento con el lápiz y asigna cada voz a su persona. Cuando esté bien, dala por buena: se envía a Company OS el acta, los asistentes, la empresa y las tareas; nunca el audio ni la transcripción completa.",
+                    color: .orange
+                )
+            }
+        }
+    }
+
+    private func row(title: String, detail: String, color: Color) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).fontWeight(.semibold).foregroundStyle(color)
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Dar por buena", systemImage: "checkmark.seal") {
+                Task { await model.approveMeeting(meetingID: meeting.id) }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!meeting.canBeApproved)
+        }
+        .padding(12)
+        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 struct MeetingDetailView: View {
     private enum TranscriptDisplayMode: String, CaseIterable, Identifiable {
         case conversation = "Conversación"
@@ -861,6 +915,7 @@ struct MeetingDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text(meeting.title).font(.largeTitle.bold())
                 MeetingProcessingBanner(meeting: meeting)
+                MeetingApprovalBar(meeting: meeting)
                 if let progress = model.savedScriptProgress(for: meeting.id) {
                     ScriptProgressSummary(progress: progress)
                 }
@@ -1241,7 +1296,7 @@ struct MeetingDetailView: View {
                                             .padding(.vertical, 2)
                                         }
                                         if canCertify(version) {
-                                            Button("Certify Reviewed Content", systemImage: "checkmark.shield") {
+                                            Button("Certificar este contenido", systemImage: "checkmark.shield") {
                                                 Task {
                                                     await model.certifyTranscriptionReview(
                                                         meetingID: meeting.id,
@@ -1448,7 +1503,7 @@ struct MeetingDetailView: View {
                                 }
                                 .labelStyle(.iconOnly)
                                 .help("Escuchar el audio desde \(duration(segment.startTime))")
-                                Button("Correct Transcript", systemImage: "pencil") {
+                                Button("Corregir fragmento", systemImage: "pencil") {
                                     transcriptEditingTarget = TranscriptEditingTarget(
                                         segment: segment,
                                         currentText: displayedText(for: segment)
@@ -1611,12 +1666,12 @@ private struct TranscriptCorrectionEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Correct Transcript").font(.title2.bold())
+            Text("Corregir fragmento").font(.title2.bold())
             Text("Audio \(duration(segment.startTime))–\(duration(segment.endTime))")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 5) {
-                Text("Original model text").font(.caption).fontWeight(.semibold)
+                Text("Texto original del modelo").font(.caption).fontWeight(.semibold)
                 Text(segment.text).textSelection(.enabled)
             }
             .padding(10)
@@ -1625,13 +1680,13 @@ private struct TranscriptCorrectionEditor: View {
                 .font(.body)
                 .frame(minHeight: 150)
                 .border(.quaternary)
-            Text("Saving creates a reversible user-confirmed correction. The original model text remains unchanged.")
+            Text("Al guardar se crea una corrección tuya, reversible. El texto original del modelo no cambia.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Save Correction") {
+                Button("Cancelar") { dismiss() }
+                Button("Guardar corrección") {
                     onSave(text)
                     dismiss()
                 }

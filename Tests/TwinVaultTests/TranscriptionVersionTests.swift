@@ -323,7 +323,7 @@ final class TranscriptionVersionTests: XCTestCase {
     }
 }
 
-private func reviewFixture() -> Meeting {
+func reviewFixture() -> Meeting {
     let meetingID = UUID(uuidString: "00000000-0000-0000-0000-000000000101")!
     let recordingID = UUID(uuidString: "00000000-0000-0000-0000-000000000102")!
     let transcriptionID = UUID(uuidString: "00000000-0000-0000-0000-000000000103")!

@@ -57,6 +57,7 @@
 		A10000000000000000000090 /* ImportedMeetingSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000090 /* ImportedMeetingSource.swift */; };
 		A10000000000000000000095 /* MeetingPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000095 /* MeetingPreparation.swift */; };
 		A1000000000000000000009E /* AttendeeEmail.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009E /* AttendeeEmail.swift */; };
+		A1000000000000000000009F /* MeetingApproval.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009F /* MeetingApproval.swift */; };
 		A1000000000000000000003C /* EventKitCalendarContextProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000045 /* EventKitCalendarContextProvider.swift */; };
 		A10000000000000000000031 /* SQLiteMeetingRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* SQLiteMeetingRepository.swift */; };
 		A10000000000000000000091 /* GranolaExportImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000091 /* GranolaExportImporter.swift */; };
@@ -139,6 +140,7 @@
 		B10000000000000000000090 /* ImportedMeetingSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedMeetingSource.swift; sourceTree = "<group>"; };
 		B10000000000000000000095 /* MeetingPreparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingPreparation.swift; sourceTree = "<group>"; };
 		B1000000000000000000009E /* AttendeeEmail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendeeEmail.swift; sourceTree = "<group>"; };
+		B1000000000000000000009F /* MeetingApproval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApproval.swift; sourceTree = "<group>"; };
 		B10000000000000000000045 /* EventKitCalendarContextProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventKitCalendarContextProvider.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* SQLiteMeetingRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLiteMeetingRepository.swift; sourceTree = "<group>"; };
 		B10000000000000000000091 /* GranolaExportImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GranolaExportImporter.swift; sourceTree = "<group>"; };
@@ -215,6 +217,7 @@
 				B10000000000000000000090 /* ImportedMeetingSource.swift */,
 				B10000000000000000000095 /* MeetingPreparation.swift */,
 				B1000000000000000000009E /* AttendeeEmail.swift */,
+				B1000000000000000000009F /* MeetingApproval.swift */,
 				B1000000000000000000009A /* MeetingTemplate.swift */,
 				B10000000000000000000038 /* TranscriptionVersion.swift */,
 				B10000000000000000000040 /* EvidenceHealth.swift */,
@@ -465,6 +468,7 @@
 				A10000000000000000000090 /* ImportedMeetingSource.swift in Sources */,
 				A10000000000000000000095 /* MeetingPreparation.swift in Sources */,
 				A1000000000000000000009E /* AttendeeEmail.swift in Sources */,
+				A1000000000000000000009F /* MeetingApproval.swift in Sources */,
 				A1000000000000000000009A /* MeetingTemplate.swift in Sources */,
 				A10000000000000000000031 /* SQLiteMeetingRepository.swift in Sources */,
 				A10000000000000000000091 /* GranolaExportImporter.swift in Sources */,

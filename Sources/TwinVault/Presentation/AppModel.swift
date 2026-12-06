@@ -852,6 +852,18 @@ final class AppModel {
         }
     }
 
+    /// «Dar por buena»: reviewed, transcript certified and queued for Core.
+    func approveMeeting(meetingID: UUID) async {
+        guard var meeting = meetings.first(where: { $0.id == meetingID }), meeting.canBeApproved else { return }
+        meeting.approve()
+        do {
+            try await repository.save(meeting)
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func runEvidenceHealthCheck(meetingID: UUID) async {
         guard evidenceAuditMeetingID == nil,
               let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
