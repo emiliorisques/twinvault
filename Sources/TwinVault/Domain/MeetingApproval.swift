@@ -24,6 +24,18 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         case reconcile
     }
 
+    /// Whether «Volver a enviar» can do something useful: a version Core withdrew (sent again as a
+    /// supersede of it), or a package TwinVault itself could not send. Not for `stale_head`,
+    /// `conversation_exists` or a `superseded` receipt (Core's current head is unknown here), and
+    /// not for `idempotency_conflict` (a new key would hide it; the package is kept to inspect).
+    var canSendToCoreAgain: Bool {
+        switch coreDelivery {
+        case .reconcile: return coreRejection?.code == "receipt_withdrawn" && corePublicationID != nil
+        case .pending: return coreRejection.map { $0.code != "idempotency_conflict" } ?? false
+        case .sent, .rejected: return false
+        }
+    }
+
     /// Why a package was refused or held, in Core's words (`code`), never its
     /// content. Also set on a `.pending` approval when TwinVault itself could
     /// not send it (a client defect), so the reason is visible.

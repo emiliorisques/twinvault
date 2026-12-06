@@ -33,7 +33,7 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 | D9 | **Nulo frente a ausente.** Dan huellas distintas. Los fixtures escriben `due_on: null` y omiten los demás opcionales. | La misma política que los fixtures: un opcional sin valor se omite, salvo `due_on`, que siempre se escribe. Cada lado calcula la huella sobre lo enviado, así que no hay conflicto. | Dejar escrita la convención en el contrato. **F1** |
 | D10 | **Health check.** El contrato espera un análisis de salud con política y hallazgos. TwinVault tiene avisos de procesamiento. | Sin avisos: `passed`. Con avisos: `passed_with_warnings`, con un hallazgo `twinvault_<tipo>` por tipo y `accepted_for_publication = true`, porque el dueño la dio por buena viéndolos. `policy_version = twinvault-hc-1`. | Confirmar que esa lectura vale. **F1** |
 | D11 | **`calendar_uid_sha256` e idioma.** TwinVault no guarda el id del evento de calendario. | Sin `calendar_uid_sha256`. El idioma es el más frecuente en los fragmentos revisados (`es`, `en`…). | Guardar el UID del evento al grabar, si F1 lo quiere para deduplicar. **F1** |
-| D12 | **Volver a dar por buena tras un cambio.** No hay `GET` del recibo ni de la cabeza (§5). | Si Core ya tiene la reunión, el paquete nuevo hace `supersede` del `publication_id` guardado. Si el recibo anterior se perdió, Core responde 409 `conversation_exists` o `stale_head`: la reunión queda «por conciliar» (`.reconcile`) con el motivo visible y el botón «Volver a enviar». Volver a enviar monta un paquete nuevo con la misma cabeza; si Core la sigue viendo vieja, vuelve a quedar por conciliar. | Que el 409 de Core diga cuál es la cabeza, o un `GET` de la conversación. Sin eso, conciliar es manual en Core. **F1** |
+| D12 | **Volver a dar por buena tras un cambio.** No hay `GET` del recibo ni de la cabeza (§5). | Si Core ya tiene la reunión, el paquete nuevo hace `supersede` del `publication_id` guardado. Si el recibo anterior se perdió, Core responde 409 `conversation_exists` o `stale_head`, o un recibo dice `superseded`: la reunión queda «por conciliar» (`.reconcile`), con el motivo visible y **sin** botón, porque un paquete nuevo sin la cabeza vigente no concilia nada. Solo un recibo `withdrawn` ofrece «Volver a enviar», que hace `supersede` explícito de esa publicación. | Un contrato de conciliación: que el 409 de Core incluya el `publication_id` de la cabeza, o un `GET` de la cabeza de la conversación para la conexión. Sin eso, conciliar es manual en Core. **F1 / Emilio** |
 | D13 | **Cloudflare Access.** El §5 lleva también `CF-Access-Client-Id/Secret`, que se configuran «en la ventana, no ahora» (§6.5). | No se envían. | Añadirlas en el Llavero y en el emisor cuando exista el service token. **Emilio** |
 | D15 | **Qué cubre la aprobación.** La aprobación guarda dos huellas: la del contenido revisado y la del contenido publicable (correos normalizados, participantes y personas). | El paquete solo sale de lo que cubren esas huellas: título, notas, la transcripción certificada, los avisos y los correos, más la configuración de la conexión. Si alguno cambia, la reunión vuelve a revisión y no se envía. Fuera de las huellas quedan las fechas de inicio y fin y el canal de cada grabación: son técnicos y no cambian tras grabar. Una aprobación antigua, sin la huella publicable, no se envía hasta volver a darla por buena. | Nada que decidir, salvo que F1 quiera las fechas dentro de la huella. **—** |
 | D14 | **Estados `rejected` y `reconcile`.** Son nuevos en `MeetingApproval.CoreDelivery`. | Una versión anterior de TwinVault no sabría leer esas reuniones. | Solo importa si se vuelve a una versión anterior. Nada que hacer. |
@@ -96,7 +96,10 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
   aprobación, con `MeetingRepository.updateMeeting` (una transacción), y solo si la aprobación guardada sigue siendo la misma (fecha y las dos huellas) y
   sigue vigente. Si la reunión cambió o se volvió a dar por buena mientras esperaba a Core, no marca nada y la deja a
   la aprobación nueva. Un guardado de la interfaz con una copia anterior conserva lo que el emisor anotó para esa
-  misma aprobación (`keepingCoreDelivery`).
+  misma aprobación (`keepingCoreDelivery`), también al crear una persona desde la reunión: persona y reunión se
+  guardan en una sola transacción (`save(_:andUpdateMeeting:_:)`) y la fusión se hace dentro.
+- Una petición de envío que llega mientras ya hay un drenaje en marcha («Volver a enviar», otra aprobación) no se
+  pierde: el drenaje da una vuelta más al terminar (`CoalescingRunner`).
 - Monta el paquete una sola vez y lo guarda congelado en la aprobación antes del primer envío. Los reintentos mandan
   los mismos bytes con la misma `Idempotency-Key`, así que Core responde 200 con el mismo recibo (idempotencia por
   huella).
@@ -113,11 +116,17 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
   - Llave, instalación o configuración (401, `owner_not_participant`, `installation_mismatch`, `source_mismatch`,
     `approval_mismatch`, `comms_forbidden`, `policy_*`…): para la cola; la reunión sigue pendiente y sale cuando se
     arregla.
-  - Conflicto con lo que tiene Core (`stale_head`, `conversation_exists`, `idempotency_conflict`,
-    `comms_state_changed`, otro 409): «por conciliar», con «Volver a enviar». La cola sigue con las demás.
-  - Defecto de TwinVault (413, 415, `idempotency_header_mismatch`, `manifest_reused`, un 4xx desconocido): para la cola,
-    la reunión sigue pendiente con el motivo visible y «Volver a enviar».
-- 404 (entrada apagada) y 429 (límite): para la cola sin marcar nada.
+  - Otra versión en Core (`stale_head`, `conversation_exists`, otro 409): «por conciliar», sin botón (D12). La cola
+    sigue con las demás.
+  - Estado de Core cambiando (409 `comms_state_changed`, 503 `comms_busy`): se reenvían los mismos bytes con la misma
+    clave, con esperas crecientes; si sigue igual, para la cola (`retryLater`) y la reunión sigue pendiente con su
+    paquete.
+  - Defecto de TwinVault (413, 415, `idempotency_header_mismatch`, `manifest_reused`, `idempotency_conflict`, un 4xx
+    desconocido): para la cola, la reunión sigue pendiente con el motivo visible y el paquete guardado. «Volver a
+    enviar» monta uno nuevo, salvo con `idempotency_conflict` (misma clave y otro cuerpo): ahí no hay botón, para no
+    taparlo con una clave nueva.
+- 404 `comms_not_found` (conexión inexistente o cerrada) y 503 `comms_not_installed`: configuración, sin reintentos.
+- 404 sin ese código (entrada apagada) y 429 (límite): para la cola sin marcar nada.
 - La llave solo está en el Llavero. No va a archivos, a la base ni a logs. Se prueba que no llega a la reunión guardada.
 
 ## No hecho

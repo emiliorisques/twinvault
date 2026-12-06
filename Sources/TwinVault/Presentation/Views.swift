@@ -778,10 +778,15 @@ struct MeetingApprovalBar: View {
         case .rejected:
             return "Company OS no aceptó su contenido (\(approval.coreRejection?.code ?? "sin motivo")). Corrige la reunión y vuelve a darla por buena"
         case .reconcile:
-            return "Company OS tiene otra versión de esta reunión (\(approval.coreRejection?.code ?? "sin motivo")). Revísala en Company OS y vuelve a enviarla"
+            if approval.canSendToCoreAgain {
+                return "Company OS retiró la versión que tenía de esta reunión. Puedes volver a enviarla"
+            }
+            return "Company OS tiene otra versión de esta reunión (\(approval.coreRejection?.code ?? "sin motivo")). Hay que conciliarla en Company OS: TwinVault todavía no puede hacerlo sola"
         case .pending:
             if let problem = approval.coreRejection {
-                return "Pendiente: TwinVault no pudo enviarla (\(problem.code)). Puedes volver a enviarla"
+                return approval.canSendToCoreAgain
+                    ? "Pendiente: TwinVault no pudo enviarla (\(problem.code)). Puedes volver a enviarla"
+                    : "Pendiente: TwinVault no pudo enviarla (\(problem.code)). Se guarda el paquete para revisarlo"
             }
             return "Lista para Company OS: se enviará sola cuando la conexión con Core esté activa"
         }
@@ -791,9 +796,9 @@ struct MeetingApprovalBar: View {
         approval.coreDelivery == .rejected || approval.coreDelivery == .reconcile || approval.coreRejection != nil
     }
 
-    /// Matches `AppModel.retryCoreDelivery`: held for reconciliation, or not sent by TwinVault.
+    /// Same rule as `AppModel.retryCoreDelivery` (`MeetingApproval.canSendToCoreAgain`).
     static func canSendAgain(_ approval: MeetingApproval) -> Bool {
-        approval.coreDelivery == .reconcile || (approval.coreDelivery == .pending && approval.coreRejection != nil)
+        approval.canSendToCoreAgain
     }
 
     private func row(title: String, detail: String, color: Color) -> some View {

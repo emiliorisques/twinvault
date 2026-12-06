@@ -157,6 +157,25 @@ actor SQLiteMeetingRepository: MeetingRepository {
         }
     }
 
+    /// Person and meeting in one transaction; `change` sees the stored meeting.
+    func save(
+        _ person: Person,
+        andUpdateMeeting id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        try await prepareIfNeeded()
+        var result: Meeting?
+        try transaction {
+            guard var meeting = try meetingValue(id: id) else { throw MeetingRepositoryError.meetingNotFound }
+            try change(&meeting)
+            try savePerson(person)
+            try saveMeeting(meeting)
+            result = meeting
+        }
+        guard let result else { throw MeetingRepositoryError.meetingNotFound }
+        return result
+    }
+
     func workspaces() async throws -> [Workspace] {
         try await prepareIfNeeded()
         let statement = try prepare("SELECT id, name, created_at FROM workspaces ORDER BY name COLLATE NOCASE")

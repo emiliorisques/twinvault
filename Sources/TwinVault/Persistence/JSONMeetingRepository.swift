@@ -121,6 +121,25 @@ actor JSONMeetingRepository: MeetingRepository {
         try write(store)
     }
 
+    /// Atomic inside the actor: no suspension between the read and the write.
+    func save(
+        _ person: Person,
+        andUpdateMeeting id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        var store = try load()
+        guard let index = store.meetings.firstIndex(where: { $0.id == id }) else {
+            throw MeetingRepositoryError.meetingNotFound
+        }
+        var meeting = store.meetings[index]
+        try change(&meeting)
+        store.schemaVersion = Self.currentSchemaVersion
+        upsert(person, in: &store)
+        store.meetings[index] = meeting
+        try write(store)
+        return meeting
+    }
+
     func workspaces() async throws -> [Workspace] {
         try load().workspaces
     }

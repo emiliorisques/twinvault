@@ -280,6 +280,8 @@ struct CoreDeliverySender: Sendable {
         case disabled
         case invalidCredentials
         case configuration(code: String)
+        /// Core kept answering that its state changed or it was busy: the same package goes later.
+        case retryLater(code: String)
         case clientDefect(code: String)
         case intakeUnavailable
         case rateLimited(retryAfter: TimeInterval?)
@@ -507,6 +509,7 @@ struct CoreDeliverySender: Sendable {
                 if attempt < retry.maxAttempts, (try? await sleep(retry.delay(afterAttempt: attempt))) != nil { continue }
                 return .stop(.unreachable)
             }
+            let code = Self.code(in: response.body)
             switch response.status {
             case 200, 201:
                 guard let receipt = try? JSONDecoder().decode(CoreIntakeReceipt.self, from: response.body) else {
@@ -515,15 +518,24 @@ struct CoreDeliverySender: Sendable {
                 return .accepted(receipt)
             case 300...399:
                 return .stop(.redirected)
+            case 404 where code.map(CoreIntakeAnswer.configurationOnRouteErrors.contains) == true,
+                 503 where code.map(CoreIntakeAnswer.configurationOnRouteErrors.contains) == true:
+                // Core's own answer (connection gone, intake not installed): configuration.
+                return .answer(status: response.status, code: code!)
             case 404:
                 return .stop(.intakeUnavailable)
+            case 409 where code.map(CoreIntakeAnswer.retrySameCodes.contains) == true,
+                 503 where code.map(CoreIntakeAnswer.retrySameCodes.contains) == true:
+                // Same bytes and key again, with growing waits; never a new key.
+                if attempt < retry.maxAttempts, (try? await sleep(retry.delay(afterAttempt: attempt))) != nil { continue }
+                return .stop(.retryLater(code: code!))
             case 429:
                 return .stop(.rateLimited(retryAfter: response.headers["retry-after"].flatMap(TimeInterval.init)))
             case 408, 500...599:
                 if attempt < retry.maxAttempts, (try? await sleep(retry.delay(afterAttempt: attempt))) != nil { continue }
                 return .stop(.unreachable)
             case 400...499:
-                return .answer(status: response.status, code: Self.code(in: response.body) ?? "http_\(response.status)")
+                return .answer(status: response.status, code: code ?? "http_\(response.status)")
             default:
                 return .stop(.unexpectedReceipt)
             }
@@ -537,5 +549,25 @@ struct CoreDeliverySender: Sendable {
         guard let code = (try? JSONDecoder().decode(Problem.self, from: body))?.code,
               Patterns.snakeCode.matches(code) else { return nil }
         return code
+    }
+}
+
+// MARK: - One drain at a time, none lost
+
+/// Runs one job at a time. A request made while one runs is not dropped: the running job goes
+/// round once more when it finishes (however many requests came meanwhile).
+@MainActor
+final class CoalescingRunner {
+    private(set) var isRunning = false
+    private var requestedAgain = false
+
+    func run(_ job: () async -> Void) async {
+        guard !isRunning else { requestedAgain = true; return }
+        isRunning = true
+        defer { isRunning = false }
+        repeat {
+            requestedAgain = false
+            await job()
+        } while requestedAgain
     }
 }

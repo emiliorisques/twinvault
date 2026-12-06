@@ -590,7 +590,8 @@ final class CoreDeliverySenderTests: XCTestCase {
             XCTAssertEqual(saved.coreDelivery, .reconcile)
             XCTAssertNotNil(saved.corePublicationID)
             XCTAssertNil(saved.sentToCoreAt)
-            XCTAssertTrue(MeetingApprovalBar.canSendAgain(saved))
+            // Withdrawn: sent again as a supersede of it. Superseded: Core's head is unknown here.
+            XCTAssertEqual(MeetingApprovalBar.canSendAgain(saved), state == "withdrawn")
         }
         // Any other state is not understood: stop, nothing recorded.
         let store = SavedMeetings()
@@ -605,7 +606,7 @@ final class CoreDeliverySenderTests: XCTestCase {
     }
 
     func testCoreConflictsAreLeftToReconcileAndTheRestContinues() async throws {
-        for code in ["stale_head", "conversation_exists", "comms_state_changed"] {
+        for code in ["stale_head", "conversation_exists"] {
             let store = SavedMeetings()
             let held = meeting(), next = meeting(start: 5_000)
             server.enqueue({ _ in FakeCoreServer.problem(409, code) })
@@ -615,6 +616,9 @@ final class CoreDeliverySenderTests: XCTestCase {
             let saved = try await unwrap(store, held.id).approval!
             XCTAssertEqual(saved.coreDelivery, .reconcile)
             XCTAssertFalse(MeetingApprovalBar.coreDeliveryText(saved).contains("No se reintentará"))
+            // Sending a new package would not reconcile anything without Core's current head.
+            XCTAssertFalse(MeetingApprovalBar.canSendAgain(saved))
+            XCTAssertTrue(MeetingApprovalBar.coreDeliveryText(saved).contains("conciliarla en Company OS"))
         }
     }
 
@@ -654,7 +658,7 @@ final class CoreDeliverySenderTests: XCTestCase {
         XCTAssertEqual(CoreIntakeAnswer.classify(status: 400, code: "ambiguous_credentials"), .configuration)
         XCTAssertEqual(CoreIntakeAnswer.classify(status: 503, code: "comms_not_installed"), .configuration)
         XCTAssertEqual(CoreIntakeAnswer.classify(status: 403, code: "policy_not_active"), .configuration)
-        XCTAssertEqual(CoreIntakeAnswer.classify(status: 409, code: "idempotency_conflict"), .reconcile)
+        XCTAssertEqual(CoreIntakeAnswer.classify(status: 409, code: "idempotency_conflict"), .clientDefect)
         XCTAssertEqual(CoreIntakeAnswer.classify(status: 409, code: "http_409"), .reconcile)
         XCTAssertEqual(CoreIntakeAnswer.classify(status: 400, code: "idempotency_header_mismatch"), .clientDefect)
         XCTAssertEqual(CoreIntakeAnswer.classify(status: 418, code: "http_418"), .clientDefect)
@@ -664,4 +668,234 @@ final class CoreDeliverySenderTests: XCTestCase {
         XCTAssertTrue(MeetingApprovalBar.coreDeliveryText(approval).contains("vuelve a darla por buena"))
         XCTAssertFalse(MeetingApprovalBar.canSendAgain(approval))
     }
+
+    // MARK: Codex r2
+
+    func testCoreStateChangesResendTheSameBytesAndKey() async throws {
+        let store = SavedMeetings()
+        let pending = meeting()
+        server.enqueue({ _ in FakeCoreServer.problem(409, "comms_state_changed") },
+                       { _ in FakeCoreServer.problem(503, "comms_busy") })
+        let report = await drain(sender(), [pending], into: store)
+        XCTAssertEqual(report.sent, [pending.id])
+        let requests = server.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(Set(requests.map(\.body)).count, 1)
+        XCTAssertEqual(Set(requests.compactMap { $0.headers["idempotency-key"] }).count, 1)
+        XCTAssertEqual(sleeps.all, [2, 4])
+
+        // Still changing after every attempt: stop, pending, the same package kept for later.
+        let other = SavedMeetings()
+        let busy = meeting(start: 5_000)
+        server.enqueue({ _ in FakeCoreServer.problem(409, "comms_state_changed") }, { _ in FakeCoreServer.problem(409, "comms_state_changed") },
+                       { _ in FakeCoreServer.problem(409, "comms_state_changed") }, { _ in FakeCoreServer.problem(409, "comms_state_changed") },
+                       { _ in FakeCoreServer.problem(409, "comms_state_changed") })
+        let stopped = await drain(sender(), [busy], into: other)
+        XCTAssertEqual(stopped.stop, .retryLater(code: "comms_state_changed"))
+        let saved = try await unwrap(other, busy.id).approval!
+        XCTAssertEqual(saved.coreDelivery, .pending)
+        XCTAssertNotNil(saved.corePackage)
+    }
+
+    func testAnIdempotencyConflictKeepsThePackageAndOffersNoNewKey() async throws {
+        let store = SavedMeetings()
+        let pending = meeting()
+        server.enqueue({ _ in FakeCoreServer.problem(409, "idempotency_conflict") })
+        let report = await drain(sender(), [pending, meeting(start: 5_000)], into: store)
+        XCTAssertEqual(report.stop, .clientDefect(code: "idempotency_conflict"))
+        let saved = try await unwrap(store, pending.id).approval!
+        XCTAssertEqual(saved.coreDelivery, .pending)
+        XCTAssertEqual(saved.coreRejection?.code, "idempotency_conflict")
+        XCTAssertNotNil(saved.corePackage, "kept for diagnosis")
+        XCTAssertFalse(MeetingApprovalBar.canSendAgain(saved))
+        XCTAssertTrue(MeetingApprovalBar.coreDeliveryText(saved).contains("Se guarda el paquete"))
+    }
+
+    func testCoresOwnCodesOnA404Or503AreConfiguration() async throws {
+        for (status, code) in [(404, "comms_not_found"), (503, "comms_not_installed")] {
+            let store = SavedMeetings()
+            let before = server.requests.count
+            server.enqueue({ _ in FakeCoreServer.problem(status, code) })
+            let report = await drain(sender(), [meeting(), meeting(start: 5_000)], into: store)
+            XCTAssertEqual(report.stop, .configuration(code: code))
+            XCTAssertEqual(server.requests.count - before, 1, "\(code): not retried, the second meeting waits")
+            let saved = await store.all()
+            XCTAssertTrue(saved.allSatisfy { $0.approval?.coreDelivery == .pending })
+        }
+        // A 404 without Core's code is still the intake switched off; a plain 503 is still retried.
+        let store = SavedMeetings()
+        server.enqueue({ _ in .init(status: 404, body: Data("not here".utf8)) })
+        let off = await drain(sender(), [meeting()], into: store)
+        XCTAssertEqual(off.stop, .intakeUnavailable)
+        XCTAssertTrue(sleeps.all.isEmpty)
+    }
+
+    @MainActor
+    func testWithdrawnVersionIsSentAgainAsASupersedeOfIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("core-retry-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try SQLiteMeetingRepository(paths: VaultPaths(root: root))
+        var held = meeting()
+        let withdrawn = UUID()
+        held.approval?.coreDelivery = .reconcile
+        held.approval?.corePublicationID = withdrawn
+        held.approval?.coreRejection = .init(status: 200, code: "receipt_withdrawn", at: .now)
+        let frozen = try CoreCommunicationPackageBuilder(identity: CorePackageIdentity(
+            connectionID: Self.connection, installationID: "twinvault-test-installation", ownerEmail: "owner@synthetic-tv.test"
+        )).build(meeting: held, now: .now).sealed()
+        held.approval?.corePackage = frozen
+        try await repository.save(held)
+        let model = AppModel(
+            repository: repository, audio: CoreTestMicrophone(), systemAudio: CoreTestSystemAudio(),
+            playback: CoreTestPlayback(), speechToText: CoreTestSpeech(),
+            audioDirectory: FileManager.default.temporaryDirectory
+        )
+        await model.load()
+        await model.retryCoreDelivery(meetingID: held.id)   // the sender is off in tests: nothing is sent
+
+        let stored = try await repository.meeting(id: held.id)
+        let approval = try XCTUnwrap(stored?.approval)
+        XCTAssertEqual(approval.coreDelivery, .pending)
+        XCTAssertEqual(approval.supersedesCorePublicationID, withdrawn)
+        XCTAssertNil(approval.corePackage)
+        XCTAssertNil(approval.coreRejection)
+        let rebuilt = try CoreCommunicationPackageBuilder(identity: CorePackageIdentity(
+            connectionID: Self.connection, installationID: "twinvault-test-installation", ownerEmail: "owner@synthetic-tv.test"
+        )).build(meeting: try XCTUnwrap(stored), now: .now)
+        XCTAssertEqual(rebuilt.supersession.mode, "supersede")
+        XCTAssertEqual(rebuilt.supersession.supersedesPublicationID, withdrawn.uuidString.lowercased())
+
+        // stale_head: no generic resend; the button does nothing.
+        var conflict = meeting(start: 5_000)
+        conflict.approval?.coreDelivery = .reconcile
+        conflict.approval?.coreRejection = .init(status: 409, code: "stale_head", at: .now)
+        try await repository.save(conflict)
+        await model.load()
+        await model.retryCoreDelivery(meetingID: conflict.id)
+        let untouched = try await repository.meeting(id: conflict.id)
+        XCTAssertEqual(untouched?.approval?.coreDelivery, .reconcile)
+    }
+
+    @MainActor
+    func testAPersonCreatedWhileTheSenderRecordsKeepsTheReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("core-person-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let inner = try SQLiteMeetingRepository(paths: VaultPaths(root: root))
+        var shown = meeting()
+        let recordingID = try XCTUnwrap(shown.audioRecordings.first?.id)
+        shown.diarizationTurns = [DiarizationTurn(
+            meetingID: shown.id, startTime: 0, endTime: 5, sourceRecordingID: recordingID, temporarySpeakerID: "speaker-1"
+        )]
+        shown.approval = nil
+        try shown.approve(at: Date(timeIntervalSince1970: 20_000))
+        try await inner.save(shown)
+        let identity = try XCTUnwrap(shown.approval?.coreIdentity)
+        let publication = UUID()
+        let meetingID = shown.id
+        // The sender records Core's receipt right when the person is being saved.
+        let repository = RacingRepository(inner: inner) {
+            _ = try? await RepositoryCoreDeliveryStore(repository: inner, isBlocked: { _ in false })
+                .updateDelivery(meetingID, expected: identity) {
+                    $0.coreDelivery = .sent
+                    $0.corePublicationID = publication
+                    return true
+                }
+        }
+        let model = AppModel(
+            repository: repository, audio: CoreTestMicrophone(), systemAudio: CoreTestSystemAudio(),
+            playback: CoreTestPlayback(), speechToText: CoreTestSpeech(),
+            audioDirectory: FileManager.default.temporaryDirectory
+        )
+        await model.load()
+        await model.createAndLinkPerson(
+            meetingID: shown.id, sourceRecordingID: recordingID, temporarySpeakerID: "speaker-1", displayName: "Laura"
+        )
+        XCTAssertNil(model.errorMessage)
+        let stored = try await inner.meeting(id: shown.id)
+        let people = try await inner.persons()
+        XCTAssertEqual(people.map(\.displayName), ["Laura"])
+        XCTAssertEqual(stored?.participants.first?.personID, people.first?.id)
+        XCTAssertEqual(stored?.approval?.coreDelivery, .sent, "the receipt survives the person's save")
+        XCTAssertEqual(stored?.approval?.corePublicationID, publication)
+    }
+
+    @MainActor
+    func testARequestDuringADrainRunsItOnceMore() async {
+        let runner = CoalescingRunner()
+        var runs = 0
+        await runner.run {
+            runs += 1
+            if runs == 1 {
+                // «Volver a enviar» twice while the first drain runs.
+                await runner.run { XCTFail("must not run concurrently") }
+                await runner.run { XCTFail("must not run concurrently") }
+            }
+        }
+        XCTAssertEqual(runs, 2, "one more round for the requests made meanwhile, not one per request")
+        XCTAssertFalse(runner.isRunning)
+    }
+}
+
+/// Forwards to a real repository and runs `before` ahead of every person-and-meeting save: the
+/// moment where the Core sender could record a receipt.
+struct RacingRepository: MeetingRepository {
+    let inner: SQLiteMeetingRepository
+    let before: @Sendable () async -> Void
+
+    func meetings() async throws -> [Meeting] { try await inner.meetings() }
+    func meeting(id: UUID) async throws -> Meeting? { try await inner.meeting(id: id) }
+    func save(_ meeting: Meeting) async throws { try await inner.save(meeting) }
+    func delete(id: UUID) async throws { try await inner.delete(id: id) }
+    func updateMeeting(id: UUID, _ change: @Sendable (inout Meeting) throws -> Void) async throws -> Meeting {
+        try await inner.updateMeeting(id: id, change)
+    }
+    func persons() async throws -> [Person] { try await inner.persons() }
+    func person(id: UUID) async throws -> Person? { try await inner.person(id: id) }
+    func save(_ person: Person) async throws { try await inner.save(person) }
+    func save(_ person: Person, and meeting: Meeting) async throws {
+        await before()
+        try await inner.save(person, and: meeting)
+    }
+    func save(_ person: Person, andUpdateMeeting id: UUID, _ change: @Sendable (inout Meeting) throws -> Void) async throws -> Meeting {
+        await before()
+        return try await inner.save(person, andUpdateMeeting: id, change)
+    }
+    func workspaces() async throws -> [Workspace] { try await inner.workspaces() }
+    func externalIdentityLinks(workspaceID: UUID) async throws -> [ExternalIdentityLink] {
+        try await inner.externalIdentityLinks(workspaceID: workspaceID)
+    }
+    func save(_ link: ExternalIdentityLink) async throws { try await inner.save(link) }
+    func save(_ person: Person, with link: ExternalIdentityLink) async throws { try await inner.save(person, with: link) }
+}
+
+// Minimal app services: these tests record nothing, play nothing and transcribe nothing.
+@MainActor
+private final class CoreTestMicrophone: AudioRecordingService {
+    var permission: MicrophonePermission = .granted
+    var isRecording = false
+    func requestPermission() async -> MicrophonePermission { .granted }
+    func start(meetingID: UUID, meetingStartDate: Date) throws -> AudioRecordingReference { throw CancellationError() }
+    func stop() {}
+}
+
+@MainActor
+private final class CoreTestSystemAudio: SystemAudioCaptureService {
+    var isCapturing = false
+    func authorizationStatus() -> CaptureAuthorizationStatus { .authorized }
+    func startSystemAudioCapture(meetingID: UUID, meetingStartDate: Date) async throws -> AudioRecordingReference {
+        throw CancellationError()
+    }
+    func stopSystemAudioCapture() async throws {}
+}
+
+@MainActor
+private final class CoreTestPlayback: AudioPlaybackService {
+    var isPlaying = false
+    func play(fileURL: URL, startTime: TimeInterval) async throws {}
+    func stop() {}
+}
+
+private struct CoreTestSpeech: SpeechToTextProvider {
+    var identifier: String { "test.core" }
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput { throw CancellationError() }
 }

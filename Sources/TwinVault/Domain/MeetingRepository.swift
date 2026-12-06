@@ -17,6 +17,15 @@ protocol MeetingRepository: Sendable {
     func person(id: UUID) async throws -> Person?
     func save(_ person: Person) async throws
     func save(_ person: Person, and meeting: Meeting) async throws
+    /// Saves `person` and applies `change` to the stored meeting as one step
+    /// (like `updateMeeting`), so what someone else saved on the meeting in
+    /// the meantime (the Core sender's receipt) is seen by `change`. Throws
+    /// `meetingNotFound` (saving nothing) when the meeting no longer exists.
+    func save(
+        _ person: Person,
+        andUpdateMeeting id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting
     func workspaces() async throws -> [Workspace]
     func externalIdentityLinks(workspaceID: UUID) async throws -> [ExternalIdentityLink]
     func save(_ link: ExternalIdentityLink) async throws
@@ -71,6 +80,18 @@ extension MeetingRepository {
     func save(_ person: Person, and meeting: Meeting) async throws {
         try await save(person)
         try await save(meeting)
+    }
+    /// Non-atomic fallback for simple repositories (tests); the real ones override it.
+    func save(
+        _ person: Person,
+        andUpdateMeeting id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        guard var meeting = try await meeting(id: id) else { throw MeetingRepositoryError.meetingNotFound }
+        try change(&meeting)
+        try await save(person)
+        try await save(meeting)
+        return meeting
     }
     func workspaces() async throws -> [Workspace] { [.local] }
     func externalIdentityLinks(workspaceID: UUID) async throws -> [ExternalIdentityLink] { [] }

@@ -375,10 +375,12 @@ enum CoreIntakeAnswer: Equatable, Sendable {
     /// The key, the installation or the configuration on either side is wrong: stop, keep the
     /// meeting pending; it goes once it is fixed.
     case configuration
-    /// Core holds another version or changed state meanwhile: the owner checks and sends again.
+    /// Core holds another version of the meeting (`stale_head`, `conversation_exists`): TwinVault
+    /// does not know Core's current head, so the owner reconciles it in Company OS.
     case reconcile
-    /// TwinVault built the request wrongly (size, media type, header, reused manifest) or Core
-    /// answered something unknown: stop, keep pending, show the reason.
+    /// TwinVault built the request wrongly (size, media type, header, reused manifest, the same
+    /// key with another body) or Core answered something unknown: stop, keep pending with the
+    /// sealed package kept for diagnosis, show the reason.
     case clientDefect
 
     static let configurationCodes: Set<String> = [
@@ -386,12 +388,16 @@ enum CoreIntakeAnswer: Equatable, Sendable {
         "source_mismatch", "approval_mismatch", "approval_mode_mismatch", "comms_forbidden", "comms_not_found",
         "comms_not_installed", "policy_not_active", "policy_superseded", "policy_mismatch",
     ]
-    static let reconcileCodes: Set<String> = [
-        "stale_head", "conversation_exists", "idempotency_conflict", "comms_state_changed",
-    ]
+    static let reconcileCodes: Set<String> = ["stale_head", "conversation_exists"]
     static let clientDefectCodes: Set<String> = [
         "request_too_large", "unsupported_media_type", "idempotency_header_mismatch", "manifest_reused",
+        "idempotency_conflict",
     ]
+    /// Core's state changed while it handled the request: the same sealed package and key are
+    /// sent again (the sender retries them like a 5xx); never a new key.
+    static let retrySameCodes: Set<String> = ["comms_state_changed", "comms_busy"]
+    /// Codes that, on a 404 or a 503, are Core's own answer and not a missing route or an outage.
+    static let configurationOnRouteErrors: Set<String> = ["comms_not_found", "comms_not_installed"]
     /// Content codes from Core's validator (layers 1–3) and TwinVault's own build checks.
     static func isContent(_ code: String) -> Bool {
         code == "schema_invalid" || code == "package_invalid" || code == "comms_invalid"

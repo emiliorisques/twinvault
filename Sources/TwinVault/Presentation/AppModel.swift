@@ -1818,7 +1818,6 @@ final class AppModel {
         return true
     }
 
-    @ObservationIgnored private var coreDrainRunning = false
     /// How the last attempt to send to Core ended (nil: the sender is off or has not run).
     private(set) var coreDeliveryStop: CoreDeliverySender.StopReason?
 
@@ -1826,10 +1825,17 @@ final class AppModel {
     /// nothing) unless the sender was switched on explicitly (`CoreDeliverySettings`) and the key
     /// is in the Keychain.
     func sendApprovedMeetingsToCore() async {
+        guard CoreDeliverySettings.load().isEnabled else { return }
+        // A request made while a drain runs (a «Volver a enviar», a new approval) is not lost:
+        // the running drain goes round once more when it finishes.
+        await coreDrains.run { await self.drainCoreQueueOnce() }
+    }
+
+    @ObservationIgnored private let coreDrains = CoalescingRunner()
+
+    private func drainCoreQueueOnce() async {
         var settings = CoreDeliverySettings.load()
-        guard settings.isEnabled, !coreDrainRunning else { return }
-        coreDrainRunning = true
-        defer { coreDrainRunning = false }
+        guard settings.isEnabled else { return }
         settings.installationID = CoreDeliverySettings.installationID()
         let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport())
         let all = (try? await repository.meetings()) ?? meetings
@@ -1848,21 +1854,26 @@ final class AppModel {
         }
     }
 
-    /// «Volver a enviar»: a meeting Core held for reconciliation, or one TwinVault could not
-    /// send, goes again with a newly built package. A content refusal is not sent again as it
-    /// is: the owner changes the meeting and approves it again.
+    /// «Volver a enviar» (`MeetingApproval.canSendToCoreAgain`): a version Core withdrew goes
+    /// again as a supersede of it; a package TwinVault could not send is built again. Not for
+    /// content refusals (change the meeting and approve it again), Core's other versions
+    /// (reconciled in Company OS) or `idempotency_conflict` (its package is kept to inspect).
     func retryCoreDelivery(meetingID: UUID) async {
         guard let meeting = meetings.first(where: { $0.id == meetingID }),
               case let .approved(approval) = meeting.approvalState,
-              approval.coreDelivery == .reconcile || (approval.coreDelivery == .pending && approval.coreRejection != nil),
+              approval.canSendToCoreAgain,
               !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID),
               !lingeringWorkMeetingIDs.contains(meetingID) else { return }
         let identity = approval.coreIdentity
         do {
             try await updateMeeting(meetingID) { stored in
-                guard var current = stored.currentApproval(identity),
-                      current.coreDelivery == .reconcile || current.coreDelivery == .pending else {
+                guard var current = stored.currentApproval(identity), current.canSendToCoreAgain else {
                     throw CoreDeliveryUnchanged()
+                }
+                if current.coreDelivery == .reconcile, let withdrawn = current.corePublicationID {
+                    // Core withdrew that version: the new package supersedes it explicitly.
+                    current.supersedesCorePublicationID = withdrawn
+                    current.corePublicationID = nil
                 }
                 current.coreDelivery = .pending
                 current.corePackage = nil
@@ -2025,12 +2036,16 @@ final class AppModel {
             throw MeetingDeletionError.meetingDeleted
         }
         if let person {
-            // What the Core sender recorded for the same approval is kept (see below).
-            var merged = meeting
-            if let stored = try await repository.meeting(id: meeting.id) {
-                merged.approval = meeting.approval?.keepingCoreDelivery(of: stored.approval)
+            // One transaction: what the Core sender recorded for the same approval is kept.
+            do {
+                _ = try await repository.save(person, andUpdateMeeting: meeting.id) { stored in
+                    let approval = meeting.approval?.keepingCoreDelivery(of: stored.approval)
+                    stored = meeting
+                    stored.approval = approval
+                }
+            } catch MeetingRepositoryError.meetingNotFound {
+                try await repository.save(person, and: meeting)   // a new meeting: nothing recorded to keep
             }
-            try await repository.save(person, and: merged)
         } else {
             // Atomic: a copy taken before the Core sender recorded a receipt (or a refusal) for
             // this same approval must not undo it.
