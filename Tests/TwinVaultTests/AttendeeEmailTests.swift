@@ -146,6 +146,27 @@ final class AttendeeEmailTests: XCTestCase {
         XCTAssertEqual(matches, [untitled.id: ["a@a.com"]])
     }
 
+    func testBackfillNeverGivesATitledMeetingTheAttendeesOfAnUnrelatedEvent() {
+        // Real case: a mentoring imported from Granola took the attendees of
+        // another team's weekly that started at the same minute.
+        let mentoring = meeting("Mentoria 5 Startup Y (NearCo)", daysAgo: 4, minutesLate: 1)
+        let matches = AttendeeEmailBackfill.matches(
+            meetings: [mentoring], events: [candidate("Weekly Venue", daysAgo: 4, emails: ["alex@venue.com"])]
+        )
+        XCTAssertTrue(matches.isEmpty)
+    }
+
+    func testRedoRecomputesMeetingsThatAlreadyHaveEmails() {
+        let wrong = meeting("Mentoria 5 Startup Y", daysAgo: 4, emails: ["alex@venue.com"])
+        let events = [candidate("Weekly Venue", daysAgo: 4, emails: ["alex@venue.com"])]
+        XCTAssertTrue(AttendeeEmailBackfill.matches(meetings: [wrong], events: events, redo: [wrong.id]).isEmpty)
+        let right = [candidate("Mentoria 5 Startup Y", daysAgo: 4, emails: ["ana@startup-y.com"])]
+        XCTAssertEqual(
+            AttendeeEmailBackfill.matches(meetings: [wrong], events: right, redo: [wrong.id]),
+            [wrong.id: ["ana@startup-y.com"]]
+        )
+    }
+
     // MARK: Storage and sources
 
     func testEmailsSurviveEncodingAndOldPayloadsHaveNone() throws {

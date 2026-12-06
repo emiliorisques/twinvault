@@ -299,24 +299,39 @@ final class AppModel {
     @discardableResult
     func backfillAttendeeEmails(now: Date = .now) async -> Int {
         guard !workCalendarIDs.isEmpty else { return 0 }
-        let missing = meetings.filter { $0.attendeeEmails.isEmpty && $0.status == .completed }
-        guard let earliest = missing.map(\.startDate).min() else { return 0 }
+        // Imported meetings filled in by older rules are redone once.
+        let rulesKey = "attendeeEmailBackfillRules"
+        let redo: Set<UUID> = UserDefaults.standard.integer(forKey: rulesKey) < AttendeeEmailBackfill.rulesVersion
+            ? Set(meetings.filter { $0.importedSource != nil && !$0.attendeeEmails.isEmpty }.map(\.id)) : []
+        let missing = meetings.filter {
+            ($0.attendeeEmails.isEmpty || redo.contains($0.id)) && $0.status == .completed
+        }
+        guard let earliest = missing.map(\.startDate).min() else {
+            UserDefaults.standard.set(AttendeeEmailBackfill.rulesVersion, forKey: rulesKey)
+            return 0
+        }
         let events = await calendarContextProvider.pastEvents(
             from: earliest.addingTimeInterval(-24 * 60 * 60), to: now, calendarIDs: workCalendarIDs
         )
-        let matches = AttendeeEmailBackfill.matches(meetings: missing, events: events)
+        let matches = AttendeeEmailBackfill.matches(meetings: missing, events: events, redo: redo)
         var saved = 0
-        for (id, emails) in matches {
+        var failed = false
+        for id in Set(matches.keys).union(redo) {
+            let emails = matches[id] ?? []
             do {
-                guard var meeting = try await repository.meeting(id: id), meeting.attendeeEmails.isEmpty else { continue }
+                guard var meeting = try await repository.meeting(id: id),
+                      meeting.attendeeEmails.isEmpty || redo.contains(id),
+                      meeting.attendeeEmails != emails else { continue }
                 meeting.attendeeEmails = emails
                 try await repository.save(meeting)
                 saved += 1
             } catch {
                 errorMessage = error.localizedDescription
+                failed = true
                 break
             }
         }
+        if !failed { UserDefaults.standard.set(AttendeeEmailBackfill.rulesVersion, forKey: rulesKey) }
         if saved > 0, let reloaded = try? await repository.meetings() { meetings = reloaded }
         return saved
     }

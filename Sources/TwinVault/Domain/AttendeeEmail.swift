@@ -73,19 +73,31 @@ enum AttendeeEmailBackfill {
     /// start this close to the invitation.
     static let closeStart: TimeInterval = 10 * 60
 
-    /// Meetings without e-mails mapped to the e-mails of the one calendar
-    /// event they clearly belong to. Ambiguous or uncertain cases are left
-    /// out: nothing is better than another meeting's attendees.
+    /// Version of these rules. Raising it makes the app redo the e-mails it
+    /// filled in for imported meetings with the earlier rules.
+    /// v2 (6 Dec): a meeting with a real title of its own no longer takes the
+    /// attendees of an unrelated event that merely started at the same time.
+    static let rulesVersion = 2
+
+    /// Title words that say nothing about who was there («Untitled Meeting»).
+    static let genericTitleWords: Set<String> = [
+        "untitled", "meeting", "reunion", "llamada", "call", "nueva", "titulo", "notes", "notas", "sync"
+    ]
+
+    /// Meetings without e-mails (or listed in `redo`) mapped to the e-mails of
+    /// the one calendar event they clearly belong to. Ambiguous or uncertain
+    /// cases are left out: nothing is better than another meeting's attendees.
     static func matches(
         meetings: [Meeting],
-        events: [CalendarEventSelector.Candidate]
+        events: [CalendarEventSelector.Candidate],
+        redo: Set<UUID> = []
     ) -> [UUID: [String]] {
         let usable = events.filter {
             !$0.isAllDay && !$0.attendeeEmails.isEmpty
                 && $0.endDate.timeIntervalSince($0.startDate) <= CalendarEventSelector.maxMeetingDuration
         }
         var result: [UUID: [String]] = [:]
-        for meeting in meetings where meeting.attendeeEmails.isEmpty && meeting.status == .completed {
+        for meeting in meetings where (meeting.attendeeEmails.isEmpty || redo.contains(meeting.id)) && meeting.status == .completed {
             let start = meeting.startDate
             let overlapping = usable.filter {
                 $0.startDate.addingTimeInterval(-earlyStart) <= start && start < $0.endDate
@@ -99,8 +111,10 @@ enum AttendeeEmailBackfill {
             let top = scored.filter { $0.shared == best }
             guard top.count == 1, let chosen = top.first else { continue }
             if best == 0 {
-                // No title in common: only a lone event that starts with the meeting.
-                guard overlapping.count == 1,
+                // No title in common: only for a meeting without a title of its
+                // own, and only a lone event that starts with the meeting.
+                guard titleWords.subtracting(genericTitleWords).isEmpty,
+                      overlapping.count == 1,
                       abs(chosen.event.startDate.timeIntervalSince(start)) <= closeStart else { continue }
             }
             result[meeting.id] = chosen.event.attendeeEmails
