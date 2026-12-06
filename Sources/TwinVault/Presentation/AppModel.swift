@@ -37,6 +37,14 @@ enum MeetingDeletionError: Error, LocalizedError {
     }
 }
 
+/// A flag set from inside a `@Sendable` transform and read afterwards.
+final class SendableFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.withLock { flag = true } }
+    var value: Bool { lock.withLock { flag } }
+}
+
 /// File-system operations used when deleting a meeting.
 struct MeetingFileOperations: Sendable {
     var trashItem: @Sendable (URL) throws -> Void
@@ -395,12 +403,16 @@ final class AppModel {
         for id in Set(matches.keys).union(redo) {
             let emails = matches[id] ?? []
             do {
-                guard var meeting = try await repository.meeting(id: id),
-                      meeting.attendeeEmails.isEmpty || redo.contains(id),
-                      meeting.attendeeEmails != emails else { continue }
-                meeting.attendeeEmails = emails
-                try await persistMeeting(meeting)
-                saved += 1
+                let mayRedo = redo.contains(id)
+                let changedBox = SendableFlag()
+                try await updateMeeting(id) { meeting in
+                    guard meeting.attendeeEmails.isEmpty || mayRedo, meeting.attendeeEmails != emails else { return }
+                    meeting.attendeeEmails = emails
+                    changedBox.set()
+                }
+                if changedBox.value { saved += 1 }
+            } catch MeetingDeletionError.meetingDeleted {
+                continue
             } catch {
                 errorMessage = error.localizedDescription
                 failed = true
@@ -1073,6 +1085,26 @@ final class AppModel {
         }
     }
 
+    /// Atomic read-modify-write of the stored meeting (see
+    /// `MeetingRepository.update`), so work that took a long time (a model
+    /// run) applies only its own result to the current meeting instead of
+    /// saving a copy taken before it started and losing edits made meanwhile.
+    /// Refused like `persistMeeting` for meetings being or already deleted.
+    @discardableResult
+    private func updateMeeting(
+        _ meetingID: UUID,
+        _ transform: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting? {
+        guard !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID) else {
+            throw MeetingDeletionError.meetingDeleted
+        }
+        do {
+            return try await repository.updateMeeting(id: meetingID, transform)
+        } catch MeetingRepositoryError.meetingNotFound {
+            return nil
+        }
+    }
+
     /// Deletes a meeting after the owner confirmed twice. Nothing is lost by
     /// mistake: a folder with the meeting data (JSON) and a copy of its audio
     /// goes to the macOS Trash first, and only if that works is the meeting
@@ -1289,7 +1321,7 @@ final class AppModel {
         segmentID: UUID,
         correctedText: String
     ) async {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }),
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
               let segment = meeting.transcriptSegments.first(where: { $0.id == segmentID }) else {
             errorMessage = "That transcript segment no longer exists."
             return
@@ -1306,21 +1338,21 @@ final class AppModel {
         )
         guard normalizedText != existingText else { return }
 
-        meeting.transcriptCorrections.removeAll { $0.transcriptSegmentID == segmentID }
-        if normalizedText != segment.text {
-            meeting.transcriptCorrections.append(TranscriptSegmentCorrection(
-                meetingID: meetingID,
-                transcriptSegmentID: segmentID,
-                transcriptionID: segment.transcriptionID,
-                transcriptionVersion: segment.transcriptionVersion,
-                originalText: segment.text,
-                correctedText: normalizedText
-            ))
-        }
-        meeting.invalidateTranscriptReview(for: segment)
-        meeting.updatedAt = .now
+        let correction = normalizedText == segment.text ? nil : TranscriptSegmentCorrection(
+            meetingID: meetingID,
+            transcriptSegmentID: segmentID,
+            transcriptionID: segment.transcriptionID,
+            transcriptionVersion: segment.transcriptionVersion,
+            originalText: segment.text,
+            correctedText: normalizedText
+        )
         do {
-            try await persistMeeting(meeting)
+            try await updateMeeting(meetingID) { meeting in
+                meeting.transcriptCorrections.removeAll { $0.transcriptSegmentID == segmentID }
+                if let correction { meeting.transcriptCorrections.append(correction) }
+                meeting.invalidateTranscriptReview(for: segment)
+                meeting.updatedAt = .now
+            }
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1328,17 +1360,17 @@ final class AppModel {
     }
 
     func resetTranscriptCorrection(meetingID: UUID, segmentID: UUID) async {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }),
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
               let segment = meeting.transcriptSegments.first(where: { $0.id == segmentID }) else {
             return
         }
-        let previousCount = meeting.transcriptCorrections.count
-        meeting.transcriptCorrections.removeAll { $0.transcriptSegmentID == segmentID }
-        guard meeting.transcriptCorrections.count != previousCount else { return }
-        meeting.invalidateTranscriptReview(for: segment)
-        meeting.updatedAt = .now
+        guard meeting.transcriptCorrections.contains(where: { $0.transcriptSegmentID == segmentID }) else { return }
         do {
-            try await persistMeeting(meeting)
+            try await updateMeeting(meetingID) { meeting in
+                meeting.transcriptCorrections.removeAll { $0.transcriptSegmentID == segmentID }
+                meeting.invalidateTranscriptReview(for: segment)
+                meeting.updatedAt = .now
+            }
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1376,8 +1408,6 @@ final class AppModel {
             requestedLocaleIdentifiers: profile.localeIdentifiers,
             engines: [TranscriptionEngineMetadata(providerIdentifier: speechToText.identifier)]
         )
-        meeting.transcriptionVersions.append(run)
-        meeting.updatedAt = .now
 
         let activityID = UUID()
         transcriptionActivity = TranscriptionActivity(
@@ -1393,7 +1423,15 @@ final class AppModel {
             }
         }
         do {
-            try await persistMeeting(meeting)
+            // Start and end are applied to the meeting as stored at that
+            // moment, never by saving the copy taken here: edits made while
+            // the model runs (notes, title, other channels) are kept.
+            try await updateMeeting(meetingID) { stored in
+                stored.preserveLegacyTranscriptIfNeeded(for: recordingID)
+                stored.transcriptionVersions.append(run)
+                stored.updatedAt = .now
+            }
+            await load()
             let output = try await speechToText.transcribe(TranscriptionRequest(
                 meetingID: meetingID,
                 recordings: [recording],
@@ -1418,31 +1456,35 @@ final class AppModel {
                         sequenceNumber: sequence
                     )
                 }
-            if let runIndex = meeting.transcriptionVersions.firstIndex(where: { $0.id == run.id }) {
-                meeting.transcriptionVersions[runIndex].status = .completed
-                meeting.transcriptionVersions[runIndex].engines = output.engines.map {
-                    $0.adding(parameters: [
-                        "contextualTermCount": String(vocabulary.terms.count),
-                        "contextualTermsTruncated": String(vocabulary.isTruncated)
-                    ])
-                }
-                meeting.transcriptionVersions[runIndex].segments = assignedSegments
-                meeting.transcriptionVersions[runIndex].completedAt = .now
+            let engines = output.engines.map {
+                $0.adding(parameters: [
+                    "contextualTermCount": String(vocabulary.terms.count),
+                    "contextualTermsTruncated": String(vocabulary.isTruncated)
+                ])
             }
-            meeting.transcriptSegments.removeAll { $0.sourceRecordingID == recordingID }
-            meeting.transcriptSegments.append(contentsOf: assignedSegments)
-            meeting.transcriptSegments.sort(by: TranscriptSegment.stableOrder)
-            meeting.transcriptReviewIntervals.removeAll { $0.sourceRecordingID == recordingID }
-            meeting.transcriptReviewIntervals.append(contentsOf: output.reviewIntervals)
-            meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
-                meetingID: meeting.id,
-                recordings: meeting.audioRecordings,
-                segments: meeting.transcriptSegments,
-                alignment: meeting.channelAlignmentEstimate
-            )
-            meeting.transcriptionLocaleIdentifiers = profile.localeIdentifiers
-            meeting.updatedAt = .now
-            try await persistMeeting(meeting)
+            let reviewIntervals = output.reviewIntervals
+            let localeIdentifiers = profile.localeIdentifiers
+            try await updateMeeting(meetingID) { meeting in
+                if let runIndex = meeting.transcriptionVersions.firstIndex(where: { $0.id == run.id }) {
+                    meeting.transcriptionVersions[runIndex].status = .completed
+                    meeting.transcriptionVersions[runIndex].engines = engines
+                    meeting.transcriptionVersions[runIndex].segments = assignedSegments
+                    meeting.transcriptionVersions[runIndex].completedAt = .now
+                }
+                meeting.transcriptSegments.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.transcriptSegments.append(contentsOf: assignedSegments)
+                meeting.transcriptSegments.sort(by: TranscriptSegment.stableOrder)
+                meeting.transcriptReviewIntervals.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.transcriptReviewIntervals.append(contentsOf: reviewIntervals)
+                meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
+                    meetingID: meeting.id,
+                    recordings: meeting.audioRecordings,
+                    segments: meeting.transcriptSegments,
+                    alignment: meeting.channelAlignmentEstimate
+                )
+                meeting.transcriptionLocaleIdentifiers = localeIdentifiers
+                meeting.updatedAt = .now
+            }
             await load()
             var crossChannelAnalysisError: String?
             do {
@@ -1502,15 +1544,15 @@ final class AppModel {
         failureDescription: String?
     ) async {
         do {
-            guard var persisted = try await repository.meeting(id: meetingID),
-                  let index = persisted.transcriptionVersions.firstIndex(where: { $0.id == versionID }) else {
-                return
+            try await updateMeeting(meetingID) { persisted in
+                guard let index = persisted.transcriptionVersions.firstIndex(where: { $0.id == versionID }) else {
+                    return
+                }
+                persisted.transcriptionVersions[index].status = status
+                persisted.transcriptionVersions[index].completedAt = .now
+                persisted.transcriptionVersions[index].failureDescription = failureDescription
+                persisted.updatedAt = .now
             }
-            persisted.transcriptionVersions[index].status = status
-            persisted.transcriptionVersions[index].completedAt = .now
-            persisted.transcriptionVersions[index].failureDescription = failureDescription
-            persisted.updatedAt = .now
-            try await persistMeeting(persisted)
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1681,7 +1723,7 @@ final class AppModel {
     ) async {
         guard diarizationActivity == nil, !deletingMeetingIDs.contains(meetingID),
               let provider = diarizationProvider,
-              var meeting = meetings.first(where: { $0.id == meetingID }) else {
+              let meeting = meetings.first(where: { $0.id == meetingID }) else {
             if diarizationProvider == nil {
                 report("Local speaker diarization is unavailable.", kind: .diarizationUnavailable)
             }
@@ -1714,25 +1756,25 @@ final class AppModel {
                 }
             ))
             try Task.checkCancellation()
-            meeting.diarizationTurns.removeAll { $0.sourceRecordingID == recording.id }
-            meeting.diarizationTurns.append(contentsOf: turns)
-            // Corrections describe a specific clustering result. A fresh model
-            // run must not silently inherit mappings for clusters it recreated.
-            meeting.speakerClusterCorrections.removeAll {
-                $0.sourceRecordingID == recording.id
+            // Applied to the meeting as stored now, not to the copy taken
+            // before the model ran: notes, title or other channels edited
+            // meanwhile are kept. Only this channel's turns change.
+            let recordingID = recording.id
+            try await updateMeeting(meetingID) { meeting in
+                meeting.diarizationTurns.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.diarizationTurns.append(contentsOf: turns)
+                // Corrections describe a specific clustering result. A fresh
+                // model run must not silently inherit mappings for clusters
+                // it recreated.
+                meeting.speakerClusterCorrections.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.speakerLabels.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.speakerPersonAssignments.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.diarizationTurns.sort {
+                    if $0.startTime == $1.startTime { return $0.endTime < $1.endTime }
+                    return $0.startTime < $1.startTime
+                }
+                meeting.updatedAt = .now
             }
-            meeting.speakerLabels.removeAll {
-                $0.sourceRecordingID == recording.id
-            }
-            meeting.speakerPersonAssignments.removeAll {
-                $0.sourceRecordingID == recording.id
-            }
-            meeting.diarizationTurns.sort {
-                if $0.startTime == $1.startTime { return $0.endTime < $1.endTime }
-                return $0.startTime < $1.startTime
-            }
-            meeting.updatedAt = .now
-            try await persistMeeting(meeting)
             await load()
         } catch is CancellationError {
             // Existing turns remain untouched until a complete run is persisted.
@@ -1891,15 +1933,15 @@ final class AppModel {
     }
 
     func resetSpeakerCorrections(meetingID: UUID, sourceRecordingID: UUID) async {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
-        let previousCount = meeting.speakerClusterCorrections.count
-        meeting.speakerClusterCorrections.removeAll {
-            $0.sourceRecordingID == sourceRecordingID
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard meeting.speakerClusterCorrections.contains(where: { $0.sourceRecordingID == sourceRecordingID }) else {
+            return
         }
-        guard meeting.speakerClusterCorrections.count != previousCount else { return }
-        meeting.updatedAt = .now
         do {
-            try await persistMeeting(meeting)
+            try await updateMeeting(meetingID) { meeting in
+                meeting.speakerClusterCorrections.removeAll { $0.sourceRecordingID == sourceRecordingID }
+                meeting.updatedAt = .now
+            }
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1912,7 +1954,7 @@ final class AppModel {
         temporarySpeakerID: String,
         displayName: String
     ) async {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
         let normalizedName = displayName
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
@@ -1944,19 +1986,21 @@ final class AppModel {
             return
         }
 
-        meeting.speakerLabels.removeAll {
-            $0.sourceRecordingID == sourceRecordingID
-                && $0.canonicalTemporarySpeakerID == canonicalIdentifier
-        }
-        meeting.speakerLabels.append(MeetingSpeakerLabel(
+        let label = MeetingSpeakerLabel(
             meetingID: meetingID,
             sourceRecordingID: sourceRecordingID,
             canonicalTemporarySpeakerID: canonicalIdentifier,
             displayName: normalizedName
-        ))
-        meeting.updatedAt = .now
+        )
         do {
-            try await persistMeeting(meeting)
+            try await updateMeeting(meetingID) { meeting in
+                meeting.speakerLabels.removeAll {
+                    $0.sourceRecordingID == sourceRecordingID
+                        && $0.canonicalTemporarySpeakerID == canonicalIdentifier
+                }
+                meeting.speakerLabels.append(label)
+                meeting.updatedAt = .now
+            }
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -1968,22 +2012,24 @@ final class AppModel {
         sourceRecordingID: UUID,
         temporarySpeakerID: String
     ) async {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
         let canonicalIdentifier = SpeakerClusterResolver().canonicalTemporarySpeakerID(
             for: temporarySpeakerID,
             meetingID: meetingID,
             sourceRecordingID: sourceRecordingID,
             corrections: meeting.speakerClusterCorrections
         )
-        let previousCount = meeting.speakerLabels.count
-        meeting.speakerLabels.removeAll {
-            $0.sourceRecordingID == sourceRecordingID
-                && $0.canonicalTemporarySpeakerID == canonicalIdentifier
-        }
-        guard meeting.speakerLabels.count != previousCount else { return }
-        meeting.updatedAt = .now
+        guard meeting.speakerLabels.contains(where: {
+            $0.sourceRecordingID == sourceRecordingID && $0.canonicalTemporarySpeakerID == canonicalIdentifier
+        }) else { return }
         do {
-            try await persistMeeting(meeting)
+            try await updateMeeting(meetingID) { meeting in
+                meeting.speakerLabels.removeAll {
+                    $0.sourceRecordingID == sourceRecordingID
+                        && $0.canonicalTemporarySpeakerID == canonicalIdentifier
+                }
+                meeting.updatedAt = .now
+            }
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -2169,10 +2215,10 @@ final class AppModel {
 
     private func setProcessingState(_ state: MeetingProcessingState, meetingID: UUID) async {
         do {
-            guard var meeting = try await repository.meeting(id: meetingID) else { return }
-            meeting.processingState = state
-            meeting.updatedAt = .now
-            try await persistMeeting(meeting)
+            try await updateMeeting(meetingID) { meeting in
+                meeting.processingState = state
+                meeting.updatedAt = .now
+            }
             await load()
         } catch {
             errorMessage = error.localizedDescription
@@ -2205,24 +2251,26 @@ final class AppModel {
         for recording: AudioRecordingReference,
         meetingID: UUID
     ) async throws {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
-        meeting.transcriptSegments.removeAll { $0.sourceRecordingID == recording.id }
-        meeting.transcriptReviewIntervals.removeAll { $0.sourceRecordingID == recording.id }
-        meeting.channelAlignmentEstimate = nil
-        meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
-            meetingID: meeting.id,
-            recordings: meeting.audioRecordings,
-            segments: meeting.transcriptSegments
-        )
-        meeting.updatedAt = .now
-        try await persistMeeting(meeting)
+        let recordingID = recording.id
+        try await updateMeeting(meetingID) { meeting in
+            meeting.transcriptSegments.removeAll { $0.sourceRecordingID == recordingID }
+            meeting.transcriptReviewIntervals.removeAll { $0.sourceRecordingID == recordingID }
+            meeting.channelAlignmentEstimate = nil
+            meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
+                meetingID: meeting.id,
+                recordings: meeting.audioRecordings,
+                segments: meeting.transcriptSegments
+            )
+            meeting.updatedAt = .now
+        }
         await load()
     }
 
     private func updateAlignmentAndFindings(meetingID: UUID) async throws {
-        guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
         let microphone = meeting.audioRecordings.first { $0.channel == .microphone }
         let systemAudio = meeting.audioRecordings.first { $0.channel == .systemAudio }
+        var alignment: ChannelAlignmentEstimate?
         if let microphone, let systemAudio,
            meeting.transcriptSegments.contains(where: { $0.sourceRecordingID == microphone.id }),
            meeting.transcriptSegments.contains(where: { $0.sourceRecordingID == systemAudio.id }) {
@@ -2230,13 +2278,10 @@ final class AppModel {
                 microphone: microphone,
                 systemAudio: systemAudio
             )
-            meeting.channelAlignmentEstimate = estimate?.isReliable == true ? estimate : nil
-        } else {
-            meeting.channelAlignmentEstimate = nil
+            alignment = estimate?.isReliable == true ? estimate : nil
         }
         var acousticSimilarities: [UUID: Double] = [:]
-        if let microphone, let systemAudio,
-           let alignment = meeting.channelAlignmentEstimate {
+        if let microphone, let systemAudio, let alignment {
             acousticSimilarities = (try? await acousticLeakageAnalyzer.similarities(
                 microphone: microphone,
                 systemAudio: systemAudio,
@@ -2246,15 +2291,21 @@ final class AppModel {
                 alignment: alignment
             )) ?? [:]
         }
-        meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
-            meetingID: meeting.id,
-            recordings: meeting.audioRecordings,
-            segments: meeting.transcriptSegments,
-            alignment: meeting.channelAlignmentEstimate,
-            acousticSimilarities: acousticSimilarities
-        )
-        meeting.updatedAt = .now
-        try await persistMeeting(meeting)
+        // Applied to the stored meeting, so edits made during the analysis stay.
+        let similarities = acousticSimilarities
+        let finalAlignment = alignment
+        try await updateMeeting(meetingID) { meeting in
+            let alignment = finalAlignment
+            meeting.channelAlignmentEstimate = alignment
+            meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
+                meetingID: meeting.id,
+                recordings: meeting.audioRecordings,
+                segments: meeting.transcriptSegments,
+                alignment: alignment,
+                acousticSimilarities: similarities
+            )
+            meeting.updatedAt = .now
+        }
         await load()
     }
 

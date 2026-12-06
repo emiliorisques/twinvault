@@ -5,6 +5,14 @@ protocol MeetingRepository: Sendable {
     func meeting(id: UUID) async throws -> Meeting?
     func save(_ meeting: Meeting) async throws
     func delete(id: UUID) async throws
+    /// Reads the stored meeting, applies `change` and saves the result as
+    /// one step, so edits saved meanwhile by someone else are kept. Returns
+    /// the saved meeting; throws `MeetingRepositoryError.meetingNotFound`
+    /// (saving nothing) when it no longer exists.
+    func updateMeeting(
+        id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting
     func persons() async throws -> [Person]
     func person(id: UUID) async throws -> Person?
     func save(_ person: Person) async throws
@@ -16,6 +24,17 @@ protocol MeetingRepository: Sendable {
 }
 
 extension MeetingRepository {
+    /// Read-modify-write fallback for simple repositories (tests). The real
+    /// repositories override it with a version atomic inside their actor.
+    func updateMeeting(
+        id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        guard var meeting = try await meeting(id: id) else { throw MeetingRepositoryError.meetingNotFound }
+        try change(&meeting)
+        try await save(meeting)
+        return meeting
+    }
     func persons() async throws -> [Person] { [] }
     func person(id: UUID) async throws -> Person? { nil }
     func save(_ person: Person) async throws {
@@ -41,4 +60,5 @@ enum MeetingRepositoryError: Error, Equatable {
     case corruptStore
     case peopleUnsupported
     case externalIdentityUnsupported
+    case meetingNotFound
 }

@@ -78,6 +78,24 @@ actor SQLiteMeetingRepository: MeetingRepository {
         try transaction { try saveMeeting(meeting) }
     }
 
+    /// Atomic inside the actor: no suspension between the read and the
+    /// write, and both in one transaction.
+    func updateMeeting(
+        id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        try await prepareIfNeeded()
+        var result: Meeting?
+        try transaction {
+            guard var meeting = try meetingValue(id: id) else { throw MeetingRepositoryError.meetingNotFound }
+            try change(&meeting)
+            try saveMeeting(meeting)
+            result = meeting
+        }
+        guard let result else { throw MeetingRepositoryError.meetingNotFound }
+        return result
+    }
+
     func delete(id: UUID) async throws {
         try await prepareIfNeeded()
         let statement = try prepare("DELETE FROM meetings WHERE id = ?")

@@ -74,6 +74,17 @@ actor JSONMeetingRepository: MeetingRepository {
         try write(store)
     }
 
+    /// Atomic inside the actor: synchronous read, transform and write.
+    func updateMeeting(
+        id: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) throws -> Meeting {
+        guard var meeting = try meeting(id: id) else { throw MeetingRepositoryError.meetingNotFound }
+        try change(&meeting)
+        try save(meeting)
+        return meeting
+    }
+
     func delete(id: UUID) throws {
         var store = try load()
         store.schemaVersion = Self.currentSchemaVersion

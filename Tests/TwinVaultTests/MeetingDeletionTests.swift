@@ -312,6 +312,81 @@ final class MeetingDeletionCleanupTests: XCTestCase {
     }
 }
 
+/// Codex r4 P2: long model runs apply only their own result to the meeting
+/// as stored when they finish, so edits made meanwhile survive.
+@MainActor
+final class ConcurrentEditTests: XCTestCase {
+    private func setUp(
+        diarizer: (any DiarizationProvider)? = nil,
+        speechToText: any SpeechToTextProvider = DeletionInstantSpeechToText()
+    ) async throws -> (AppModel, DeletionTestRepository, Meeting, URL) {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "tv-edit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let repository = DeletionTestRepository()
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: speechToText, audioDirectory: directory,
+            speechTurnDetector: DeletionSpeechDetector(), diarizationProvider: diarizer
+        )
+        var meeting = reviewFixture()
+        let system = AudioRecordingReference(meetingID: meeting.id, relativePath: "system.m4a", channel: .systemAudio)
+        meeting.audioRecordings.append(system)
+        for recording in meeting.audioRecordings {
+            try Data("audio".utf8).write(to: directory.appending(path: recording.relativePath))
+        }
+        await repository.save(meeting)
+        await model.load()
+        return (model, repository, meeting, directory)
+    }
+
+    func testEditsDuringDiarizationSurvive() async throws {
+        let gate = DeletionGate()
+        let (model, repository, meeting, directory) = try await setUp(diarizer: GatedDiarizer(gate: gate))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let system = try XCTUnwrap(meeting.audioRecordings.first { $0.channel == .systemAudio })
+        let segment = meeting.transcriptSegments[0]
+
+        model.startDiarization(meetingID: meeting.id, recordingID: system.id, speakerCount: 2)
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+
+        await model.correctTranscriptSegment(meetingID: meeting.id, segmentID: segment.id, correctedText: "Editada")
+        // Another writer (e.g. a title change) while the model runs.
+        _ = try await repository.updateMeeting(id: meeting.id) { $0.title = "Título nuevo" }
+
+        await gate.open()
+        for _ in 0..<2_000 where model.activeWork(for: meeting.id) != nil { await Task.yield() }
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.title, "Título nuevo")
+        XCTAssertEqual(stored.transcriptCorrections.map(\.correctedText), ["Editada"])
+        XCTAssertEqual(stored.diarizationTurns.filter { $0.sourceRecordingID == system.id }.map(\.temporarySpeakerID), ["new"])
+    }
+
+    func testEditsDuringTranscriptionSurvive() async throws {
+        let gate = DeletionGate()
+        let (model, repository, meeting, directory) = try await setUp(speechToText: GatedSpeechToText(gate: gate))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let system = try XCTUnwrap(meeting.audioRecordings.first { $0.channel == .systemAudio })
+        let segment = meeting.transcriptSegments[0]
+
+        model.startTranscription(meetingID: meeting.id, recordingID: system.id)
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        await model.correctTranscriptSegment(meetingID: meeting.id, segmentID: segment.id, correctedText: "Editada")
+        _ = try await repository.updateMeeting(id: meeting.id) { $0.title = "Título nuevo" }
+
+        await gate.open()
+        for _ in 0..<2_000 where model.activeWork(for: meeting.id) != nil { await Task.yield() }
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.title, "Título nuevo")
+        XCTAssertEqual(stored.transcriptCorrections.map(\.correctedText), ["Editada"])
+        XCTAssertEqual(stored.transcriptSegments.filter { $0.sourceRecordingID == system.id }.map(\.text), ["tarde"])
+        XCTAssertEqual(stored.latestTranscriptionVersion(for: system.id)?.status, .completed)
+    }
+}
+
 /// Codex P2-5: «Dar por buena» is refused while a manual diarization (or
 /// any other work) can still change what the owner reviews.
 @MainActor
