@@ -146,6 +146,7 @@ private actor URLRecordingDiarizationEngine: LocalDiarizationEngine {
 
     func diarize(
         fileURL: URL,
+        tuning: LocalDiarizationTuning,
         progressHandler: (@Sendable (DiarizationProgress) -> Void)?
     ) async throws -> [LocalDiarizationEngineTurn] {
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))

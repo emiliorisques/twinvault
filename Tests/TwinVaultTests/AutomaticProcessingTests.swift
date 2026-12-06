@@ -426,6 +426,38 @@ final class AutomaticProcessingTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
     }
 
+    func testRoomCountRerunsOnlyThatChannelWithTheConfirmedNumber() async throws {
+        let directory = testDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = StepARepository()
+        let meetingID = UUID()
+        let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a")
+        let system = AudioRecordingReference(meetingID: meetingID, relativePath: "s.m4a", channel: .systemAudio)
+        let systemTurn = turn(meetingID, system.id, "speaker-1")
+        await repository.save(Meeting(
+            id: meetingID,
+            title: "Sala",
+            audioRecordings: [microphone, system],
+            diarizationTurns: [turn(meetingID, microphone.id, "speaker-1"), systemTurn],
+            status: .completed
+        ))
+        let diarizer = TwoVoiceRoomDiarizer()
+        let model = makeModel(directory: directory, repository: repository, diarizer: diarizer)
+        await model.load()
+
+        model.startDiarization(meetingID: meetingID, recordingID: microphone.id, speakerCount: 2)
+        await waitUntil { model.diarizationActivity == nil && (model.meetings.first?.diarizationTurns.count ?? 0) > 2 }
+
+        let channels = await diarizer.receivedChannels()
+        let counts = await diarizer.receivedCounts()
+        XCTAssertEqual(channels, [.microphone])
+        XCTAssertEqual(counts, [2])
+        let storedOptional = await repository.meeting(id: meetingID)
+        let stored = try XCTUnwrap(storedOptional)
+        XCTAssertEqual(stored.diarizationTurns.filter { $0.sourceRecordingID == microphone.id }.count, 4)
+        XCTAssertTrue(stored.diarizationTurns.contains(systemTurn), "call speakers untouched")
+    }
+
     func testSpeakerLabelsNameTheChannelWhenBothAreDiarized() {
         let meetingID = UUID()
         let microphone = AudioRecordingReference(meetingID: meetingID, relativePath: "m.m4a")
@@ -704,9 +736,11 @@ private actor StepADiarizer: DiarizationProvider {
 private actor TwoVoiceRoomDiarizer: DiarizationProvider {
     nonisolated let identifier = "test.room.diarizer"
     private var channels: [AudioRecordingReference.Channel] = []
+    private var counts: [Int?] = []
 
     func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
         channels.append(request.recording.channel)
+        counts.append(request.expectedSpeakerCount)
         return [(0.0, 2.5, "speaker-1"), (2.5, 5.0, "speaker-2"), (5.0, 7.5, "speaker-1"), (7.5, 10.0, "speaker-2")]
             .map { start, end, speaker in
                 DiarizationTurn(
@@ -721,6 +755,7 @@ private actor TwoVoiceRoomDiarizer: DiarizationProvider {
     }
 
     func receivedChannels() -> [AudioRecordingReference.Channel] { channels }
+    func receivedCounts() -> [Int?] { counts }
 }
 
 /// Four microphone segments, one per spoken turn.

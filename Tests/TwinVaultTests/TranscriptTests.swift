@@ -940,6 +940,7 @@ private struct FixedLocalDiarizationEngine: LocalDiarizationEngine {
 
     func diarize(
         fileURL: URL,
+        tuning: LocalDiarizationTuning,
         progressHandler: (@Sendable (DiarizationProgress) -> Void)?
     ) async throws -> [LocalDiarizationEngineTurn] {
         progressHandler?(DiarizationProgress(stage: .analyzingSpeakers, fractionCompleted: 1))

@@ -574,15 +574,20 @@ struct DiarizationProgress: Equatable, Sendable {
 struct DiarizationRequest: Sendable {
     let meetingID: UUID
     let recording: AudioRecordingReference
+    /// How many people the user says spoke on this channel («En la sala
+    /// éramos 2»). Nil lets the model decide.
+    let expectedSpeakerCount: Int?
     let progressHandler: (@Sendable (DiarizationProgress) -> Void)?
 
     init(
         meetingID: UUID,
         recording: AudioRecordingReference,
+        expectedSpeakerCount: Int? = nil,
         progressHandler: (@Sendable (DiarizationProgress) -> Void)? = nil
     ) {
         self.meetingID = meetingID
         self.recording = recording
+        self.expectedSpeakerCount = expectedSpeakerCount.map { max(1, $0) }
         self.progressHandler = progressHandler
     }
 }

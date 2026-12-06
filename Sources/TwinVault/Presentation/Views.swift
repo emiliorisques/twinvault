@@ -1195,6 +1195,29 @@ struct MeetingDetailView: View {
                                             .font(.headline)
                                             .padding(.top, 4)
                                     }
+                                    if meeting.audioRecordings.first(where: { $0.id == recordingID })?.channel == .microphone {
+                                        HStack {
+                                            Menu("En la sala éramos…") {
+                                                ForEach(1...8, id: \.self) { count in
+                                                    Button(count == 1 ? "1 persona" : "\(count) personas") {
+                                                        model.startDiarization(
+                                                            meetingID: meeting.id,
+                                                            recordingID: recordingID,
+                                                            speakerCount: count
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            .fixedSize()
+                                            .disabled(
+                                                model.transcriptionActivity != nil
+                                                    || model.transcribingMeetingID != nil
+                                            )
+                                            Text("Vuelve a separar el micrófono con ese número de personas. Se pierden los nombres y vínculos de este canal.")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                     ForEach(canonicalTemporarySpeakerIDs(recordingID), id: \.self) { identifier in
                                         HStack {
                                             VStack(alignment: .leading, spacing: 2) {

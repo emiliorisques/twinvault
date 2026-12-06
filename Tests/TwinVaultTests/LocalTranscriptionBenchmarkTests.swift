@@ -15,10 +15,16 @@ final class LocalTranscriptionBenchmarkTests: XCTestCase {
 
         let audioURL = URL(fileURLWithPath: audioPath).standardizedFileURL
         let meetingID = UUID()
+        // Optional knobs, so settings are compared on the same fixture:
+        // TWINVAULT_DIARIZATION_CHANNEL=microphone, _SPEAKERS=2,
+        // _LEVELLING=0, _SHORT_TURNS=0, _REFERENCE=turns.json
+        // ([{"start":0,"end":2.4,"speaker":"A"}, …], labelled by hand).
+        let channel: AudioRecordingReference.Channel =
+            environment["TWINVAULT_DIARIZATION_CHANNEL"] == "microphone" ? .microphone : .systemAudio
         let recording = AudioRecordingReference(
             meetingID: meetingID,
             relativePath: audioURL.lastPathComponent,
-            channel: .systemAudio
+            channel: channel
         )
         let provider = FluidAudioDiarizationProvider(
             audioDirectory: audioURL.deletingLastPathComponent(),
@@ -27,18 +33,42 @@ final class LocalTranscriptionBenchmarkTests: XCTestCase {
                 modelsDirectory: URL(fileURLWithPath: modelsPath).standardizedFileURL,
                 stabilityClusteringThreshold: environment["TWINVAULT_DIARIZATION_STABILITY_THRESHOLD"]
                     .flatMap(Double.init) ?? 1.30
-            )
+            ),
+            levelsMicrophoneGain: environment["TWINVAULT_DIARIZATION_LEVELLING"] != "0",
+            keepsShortMicrophoneTurns: environment["TWINVAULT_DIARIZATION_SHORT_TURNS"] != "0"
         )
         let startedAt = ContinuousClock.now
         let turns = try await provider.diarize(DiarizationRequest(
             meetingID: meetingID,
-            recording: recording
+            recording: recording,
+            expectedSpeakerCount: environment["TWINVAULT_DIARIZATION_SPEAKERS"].flatMap(Int.init)
         ))
+        let evaluation = try environment["TWINVAULT_DIARIZATION_REFERENCE"].map { path in
+            let reference = try JSONDecoder().decode(
+                [ReferenceSpeakerTurn].self,
+                from: Data(contentsOf: URL(fileURLWithPath: path))
+            )
+            let result = DiarizationEvaluation.evaluate(
+                hypothesis: turns.map { ($0.startTime, $0.endTime, $0.temporarySpeakerID) },
+                reference: reference
+            )
+            return DiarizationBenchmarkEvaluation(
+                errorRate: result.errorRate,
+                missedSeconds: result.missedSpeech,
+                falseAlarmSeconds: result.falseAlarmSpeech,
+                confusionSeconds: result.speakerConfusion,
+                lostTurns: result.lostTurns,
+                referenceTurns: result.referenceTurns,
+                referenceSpeakers: result.referenceSpeakerCount,
+                detectedSpeakers: result.hypothesisSpeakerCount
+            )
+        }
         try write(DiarizationBenchmarkResult(
             providerIdentifier: provider.identifier,
             elapsedSeconds: startedAt.duration(to: .now).seconds,
             speakerCount: Set(turns.map(\.temporarySpeakerID)).count,
-            turns: turns
+            turns: turns,
+            evaluation: evaluation
         ), to: URL(fileURLWithPath: outputPath).standardizedFileURL)
     }
 
@@ -293,6 +323,18 @@ private struct DiarizationBenchmarkResult: Codable {
     let elapsedSeconds: Double
     let speakerCount: Int
     let turns: [DiarizationTurn]
+    let evaluation: DiarizationBenchmarkEvaluation?
+}
+
+private struct DiarizationBenchmarkEvaluation: Codable {
+    let errorRate: Double
+    let missedSeconds: Double
+    let falseAlarmSeconds: Double
+    let confusionSeconds: Double
+    let lostTurns: Int
+    let referenceTurns: Int
+    let referenceSpeakers: Int
+    let detectedSpeakers: Int
 }
 
 private struct LanguageIdentificationBenchmarkResult: Codable {

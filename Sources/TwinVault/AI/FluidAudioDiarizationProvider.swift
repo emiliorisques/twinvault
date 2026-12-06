@@ -47,9 +47,46 @@ struct LocalDiarizationEngineTurn: Equatable, Sendable {
     }
 }
 
+/// Per-run adjustments to the local model.
+struct LocalDiarizationTuning: Equatable, Sendable {
+    /// Exact speaker count confirmed by the user; nil lets the model decide.
+    var expectedSpeakerCount: Int?
+    /// A shared-room microphone: short interjections and a quieter voice
+    /// are kept instead of being folded into the neighbouring speaker.
+    var keepsShortTurns: Bool
+
+    static let standard = LocalDiarizationTuning(expectedSpeakerCount: nil, keepsShortTurns: false)
+
+    init(expectedSpeakerCount: Int? = nil, keepsShortTurns: Bool = false) {
+        self.expectedSpeakerCount = expectedSpeakerCount
+        self.keepsShortTurns = keepsShortTurns
+    }
+
+    /// FluidAudio settings for this run, starting from its defaults.
+    func configuration(from base: OfflineDiarizerConfig = .default) -> OfflineDiarizerConfig {
+        var config = base
+        if let expectedSpeakerCount {
+            config.clustering.numSpeakers = expectedSpeakerCount
+        }
+        if keepsShortTurns {
+            // Defaults: embeddings only for ≥1 s, speech at 0.5/0.5, and
+            // zero-vote spans silently given to the surrounding speaker.
+            config.embedding.minSegmentDurationSeconds = 0.5
+            config.segmentation.speechOnsetThreshold = 0.4
+            config.segmentation.speechOffsetThreshold = 0.35
+            config.zeroVoteReembed = OfflineDiarizerConfig.ZeroVoteReembed(
+                enabled: true,
+                minDurationSeconds: 0.3
+            )
+        }
+        return config
+    }
+}
+
 protocol LocalDiarizationEngine: Sendable {
     func diarize(
         fileURL: URL,
+        tuning: LocalDiarizationTuning,
         progressHandler: (@Sendable (DiarizationProgress) -> Void)?
     ) async throws -> [LocalDiarizationEngineTurn]
 }
@@ -76,6 +113,7 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing
     }
 
     private struct Runtime: Sendable {
+        let models: OfflineDiarizerModels
         let primary: OfflineDiarizerManager
         let stability: OfflineDiarizerManager
     }
@@ -93,10 +131,21 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing
 
     func diarize(
         fileURL: URL,
+        tuning: LocalDiarizationTuning,
         progressHandler: (@Sendable (DiarizationProgress) -> Void)?
     ) async throws -> [LocalDiarizationEngineTurn] {
         progressHandler?(DiarizationProgress(stage: .preparingModel))
         let runtime = try await loadRuntime(progressHandler: progressHandler)
+        let primary: OfflineDiarizerManager
+        if tuning == .standard {
+            primary = runtime.primary
+        } else {
+            // Same loaded models; only the per-run settings differ.
+            let config = tuning.configuration()
+            try config.validate()
+            primary = OfflineDiarizerManager(config: config)
+            primary.initialize(models: runtime.models)
+        }
         try Task.checkCancellation()
         progressHandler?(DiarizationProgress(stage: .analyzingSpeakers, fractionCompleted: 0))
 
@@ -105,7 +154,7 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing
             targetSampleRate: OfflineDiarizerConfig.default.sampleRate
         )
         defer { sourceResult.source.cleanup() }
-        let prepared = try await runtime.primary.prepare(
+        let prepared = try await primary.prepare(
             audioSource: sourceResult.source,
             audioLoadingSeconds: sourceResult.loadDuration
         ) { completed, total in
@@ -115,7 +164,7 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing
             ))
         }
         try Task.checkCancellation()
-        let primaryResult = try runtime.primary.cluster(prepared)
+        let primaryResult = try primary.cluster(prepared)
         let stabilityResult = try runtime.stability.cluster(prepared)
         progressHandler?(DiarizationProgress(stage: .analyzingSpeakers, fractionCompleted: 1))
         return primaryResult.segments.map { segment in
@@ -164,7 +213,7 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing
         stabilityConfiguration.clusteringThreshold = stabilityClusteringThreshold
         let stability = OfflineDiarizerManager(config: stabilityConfiguration)
         stability.initialize(models: loadedModels)
-        let loadedRuntime = Runtime(primary: primary, stability: stability)
+        let loadedRuntime = Runtime(models: loadedModels, primary: primary, stability: stability)
         runtime = loadedRuntime
         return loadedRuntime
     }
@@ -290,13 +339,16 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
     private let audioDirectory: URL
     private let engine: any LocalDiarizationEngine
     private let levelsMicrophoneGain: Bool
+    private let keepsShortMicrophoneTurns: Bool
 
     init(
         audioDirectory: URL,
         modelsDirectory: URL,
         engine: (any LocalDiarizationEngine)? = nil,
-        levelsMicrophoneGain: Bool = true
+        levelsMicrophoneGain: Bool = true,
+        keepsShortMicrophoneTurns: Bool = true
     ) {
+        self.keepsShortMicrophoneTurns = keepsShortMicrophoneTurns
         self.audioDirectory = audioDirectory.standardizedFileURL
         self.engine = engine ?? FluidAudioOfflineDiarizationEngine(modelsDirectory: modelsDirectory)
         self.levelsMicrophoneGain = levelsMicrophoneGain
@@ -351,10 +403,21 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
                 try? FileManager.default.removeItem(at: levelledCopyDirectory)
             }
         }
-        let rawTurns = DiarizationStabilityReconciler().reconcile(try await engine.diarize(
+        let tuning = LocalDiarizationTuning(
+            expectedSpeakerCount: request.expectedSpeakerCount,
+            keepsShortTurns: recording.channel == .microphone && keepsShortMicrophoneTurns
+        )
+        let engineTurns = try await engine.diarize(
             fileURL: analysisURL,
+            tuning: tuning,
             progressHandler: request.progressHandler
-        )).filter { $0.endTime > $0.startTime }
+        )
+        // The stability pass may fold a brief speaker into a dominant one;
+        // when the user has said how many people spoke, that count wins.
+        let rawTurns = (request.expectedSpeakerCount == nil
+            ? DiarizationStabilityReconciler().reconcile(engineTurns)
+            : engineTurns
+        ).filter { $0.endTime > $0.startTime }
         guard !rawTurns.isEmpty else { throw LocalDiarizationError.noSpeechDetected }
 
         let ordered = rawTurns.sorted {

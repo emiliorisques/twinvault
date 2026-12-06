@@ -1431,7 +1431,11 @@ final class AppModel {
         }
     }
 
-    func diarizeRecording(meetingID: UUID, recordingID: UUID) async {
+    func diarizeRecording(
+        meetingID: UUID,
+        recordingID: UUID,
+        expectedSpeakerCount: Int? = nil
+    ) async {
         guard diarizationActivity == nil,
               let provider = diarizationProvider,
               var meeting = meetings.first(where: { $0.id == meetingID }) else {
@@ -1458,6 +1462,7 @@ final class AppModel {
             let turns = try await provider.diarize(DiarizationRequest(
                 meetingID: meetingID,
                 recording: recording,
+                expectedSpeakerCount: expectedSpeakerCount,
                 progressHandler: { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard self?.diarizationActivity?.id == activityID else { return }
@@ -1508,6 +1513,23 @@ final class AppModel {
         diarizationTask = Task { @MainActor [weak self] in
             defer { self?.diarizationTask = nil }
             await self?.diarizeMeeting(meetingID: meetingID)
+        }
+    }
+
+    /// «En la sala éramos N»: separates one channel again with the number of
+    /// people the user confirms. Replaces that channel's turns, names and links.
+    func startDiarization(meetingID: UUID, recordingID: UUID, speakerCount: Int) {
+        guard diarizationTask == nil, diarizationActivity == nil,
+              transcriptionTask == nil, transcriptionActivity == nil,
+              transcribingMeetingID == nil, speakerCount >= 1 else { return }
+        errorMessage = nil
+        diarizationTask = Task { @MainActor [weak self] in
+            defer { self?.diarizationTask = nil }
+            await self?.diarizeRecording(
+                meetingID: meetingID,
+                recordingID: recordingID,
+                expectedSpeakerCount: speakerCount
+            )
         }
     }
 
