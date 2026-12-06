@@ -185,4 +185,82 @@ final class MeetingApprovalTests: XCTestCase {
             XCTAssertEqual(error as? MeetingApprovalError, .notApprovable)
         }
     }
+
+    // MARK: Publishable payload (Codex P2-4)
+
+    func testChangedAttendeeEmailsInvalidateTheApprovalButNotTheHomeFingerprint() throws {
+        var meeting = readyMeeting()
+        meeting.attendeeEmails = ["ana@startup-x.com"]
+        try meeting.approve()
+        let reviewable = meeting.reviewableContentFingerprint
+        XCTAssertNotNil(meeting.approval?.payloadFingerprint)
+        XCTAssertEqual(meeting.approval?.payloadFingerprint, meeting.publishablePayloadFingerprint)
+
+        // What the e-mail backfill does after an approval.
+        meeting.attendeeEmails = ["luis@otra.com"]
+
+        XCTAssertEqual(meeting.reviewableContentFingerprint, reviewable, "Home's fingerprint is unchanged")
+        guard case .changedAfterApproval = meeting.approvalState else { return XCTFail("Expected changed") }
+        XCTAssertTrue(Meeting.awaitingCoreDelivery([meeting]).isEmpty)
+    }
+
+    func testEmailOrderCaseAndDuplicatesDoNotCount() throws {
+        var meeting = readyMeeting()
+        meeting.attendeeEmails = ["b@y.com", "a@x.com"]
+        try meeting.approve()
+        meeting.attendeeEmails = ["A@X.com", "b@y.com", "a@x.com"]
+        XCTAssertTrue(meeting.isApproved)
+    }
+
+    func testPeopleAndPlannedAttendeesAreCoveredByTheApproval() throws {
+        var base = readyMeeting()
+        try base.approve()
+        let person = UUID()
+
+        var planned = base
+        planned.plannedAttendeePersonIDs = [person]
+        XCTAssertFalse(planned.isApproved)
+
+        var participant = base
+        let link = MeetingParticipant(meetingID: base.id, personID: person)
+        participant.participants = [link]
+        XCTAssertFalse(participant.isApproved)
+
+        // The same person with a new link id and time is the same payload.
+        var relinked = participant
+        try relinked.approve()
+        relinked.participants = [MeetingParticipant(meetingID: base.id, personID: person, confirmedAt: .distantPast)]
+        XCTAssertTrue(relinked.isApproved)
+
+        // Assigning a speaker to another person changes what Core receives.
+        var assigned = participant
+        assigned.speakerPersonAssignments = [MeetingSpeakerPersonAssignment(
+            meetingID: base.id, meetingParticipantID: link.id,
+            sourceRecordingID: base.audioRecordings[0].id, canonicalTemporarySpeakerID: "speaker-1"
+        )]
+        try assigned.approve()
+        let other = MeetingParticipant(meetingID: base.id, personID: UUID())
+        assigned.participants.append(other)
+        try assigned.approve()
+        assigned.speakerPersonAssignments = [MeetingSpeakerPersonAssignment(
+            meetingID: base.id, meetingParticipantID: other.id,
+            sourceRecordingID: base.audioRecordings[0].id, canonicalTemporarySpeakerID: "speaker-1"
+        )]
+        XCTAssertFalse(assigned.isApproved)
+    }
+
+    /// Approvals saved before the payload fingerprint existed decode, but are
+    /// treated as not matching (documented choice in `MeetingApproval`).
+    func testOldApprovalWithoutPayloadFingerprintNeedsAnotherLook() throws {
+        var meeting = readyMeeting()
+        try meeting.approve()
+        let legacyJSON = #"{"approvedAt": 0, "contentFingerprint": "\#(meeting.reviewableContentFingerprint)", "coreDelivery": "pending"}"#
+        let legacy = try JSONDecoder().decode(MeetingApproval.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.payloadFingerprint)
+        meeting.approval = legacy
+        guard case .changedAfterApproval = meeting.approvalState else { return XCTFail("Expected changed") }
+        XCTAssertTrue(meeting.canBeApproved)
+        try meeting.approve()
+        XCTAssertTrue(meeting.isApproved)
+    }
 }

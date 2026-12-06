@@ -19,12 +19,28 @@ struct MeetingApproval: Codable, Equatable, Sendable {
     /// `Meeting.reviewableContentFingerprint` at approval time. If the content
     /// changes afterwards the approval no longer holds.
     let contentFingerprint: String
+    /// `Meeting.publishablePayloadFingerprint` at approval time: everything
+    /// that goes to Core, attendee e-mails and people included.
+    ///
+    /// Nil only in approvals saved before this field existed (6 Dec builds).
+    /// Such an approval is deliberately treated as *not matching*
+    /// (`changedAfterApproval`) instead of being recomputed: the e-mail
+    /// backfill may have changed the attendees since, and the owner never
+    /// saw them as part of the approval. One more «Dar por buena» fixes it.
+    let payloadFingerprint: String?
     var coreDelivery: CoreDelivery
     var sentToCoreAt: Date?
 
-    init(approvedAt: Date, contentFingerprint: String, coreDelivery: CoreDelivery = .pending, sentToCoreAt: Date? = nil) {
+    init(
+        approvedAt: Date,
+        contentFingerprint: String,
+        payloadFingerprint: String?,
+        coreDelivery: CoreDelivery = .pending,
+        sentToCoreAt: Date? = nil
+    ) {
         self.approvedAt = approvedAt
         self.contentFingerprint = contentFingerprint
+        self.payloadFingerprint = payloadFingerprint
         self.coreDelivery = coreDelivery
         self.sentToCoreAt = sentToCoreAt
     }
@@ -61,15 +77,18 @@ enum MeetingApprovalError: Error, Equatable, LocalizedError {
 enum MeetingApprovalState: Equatable, Sendable {
     case notApproved
     case approved(MeetingApproval)
-    /// Approved, then the text, notes or speakers changed: needs another look.
+    /// Approved, then the text, notes, speakers, attendees or their e-mails
+    /// changed (or the approval predates the payload fingerprint): needs
+    /// another look.
     case changedAfterApproval(MeetingApproval)
 }
 
 extension Meeting {
     var approvalState: MeetingApprovalState {
         guard let approval else { return .notApproved }
-        return approval.contentFingerprint == reviewableContentFingerprint
-            ? .approved(approval) : .changedAfterApproval(approval)
+        let contentMatches = approval.contentFingerprint == reviewableContentFingerprint
+        let payloadMatches = approval.payloadFingerprint.map { $0 == publishablePayloadFingerprint } ?? false
+        return contentMatches && payloadMatches ? .approved(approval) : .changedAfterApproval(approval)
     }
 
     var isApproved: Bool {
@@ -162,7 +181,8 @@ extension Meeting {
         }
         let approval = MeetingApproval(
             approvedAt: date,
-            contentFingerprint: candidate.reviewableContentFingerprint
+            contentFingerprint: candidate.reviewableContentFingerprint,
+            payloadFingerprint: candidate.publishablePayloadFingerprint
         )
         candidate.approval = approval
         candidate.updatedAt = date

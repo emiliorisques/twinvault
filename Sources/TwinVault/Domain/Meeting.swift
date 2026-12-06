@@ -462,3 +462,67 @@ extension Meeting {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
+
+extension Meeting {
+    /// Exact fingerprint of what an approval lets go to Company OS Core: the
+    /// reviewable content (`reviewableContentFingerprint`, which the Home list
+    /// keeps using on its own) plus the attendee e-mails (normalised, unique,
+    /// sorted), the confirmed participants, the planned attendees and which
+    /// person each detected speaker was assigned to. Ids, confirmation times
+    /// and list order are left out, so only a change of meaning counts.
+    ///
+    /// `MeetingApproval.payloadFingerprint` stores it at approval time; a
+    /// different value (for example the e-mail backfill filling in other
+    /// addresses) turns the approval into `changedAfterApproval`.
+    var publishablePayloadFingerprint: String {
+        struct Payload: Encodable {
+            let schema: Int
+            let reviewableContent: String
+            let attendeeEmails: [String]
+            let participants: [Participant]
+            let plannedAttendeePersonIDs: [String]
+            let speakerPersons: [SpeakerPerson]
+        }
+        struct Participant: Encodable, Comparable {
+            let personID: String
+            let basis: String
+            static func < (lhs: Self, rhs: Self) -> Bool {
+                (lhs.personID, lhs.basis) < (rhs.personID, rhs.basis)
+            }
+        }
+        struct SpeakerPerson: Encodable, Comparable {
+            let recordingID: String
+            let speaker: String
+            let personID: String?
+            let basis: String
+            static func < (lhs: Self, rhs: Self) -> Bool {
+                (lhs.recordingID, lhs.speaker, lhs.personID ?? "", lhs.basis)
+                    < (rhs.recordingID, rhs.speaker, rhs.personID ?? "", rhs.basis)
+            }
+        }
+        let personByParticipant = Dictionary(
+            participants.map { ($0.id, $0.personID) }, uniquingKeysWith: { first, _ in first }
+        )
+        let payload = Payload(
+            schema: 1,
+            reviewableContent: reviewableContentFingerprint,
+            attendeeEmails: Set(AttendeeEmail.normalized(attendeeEmails)).sorted(),
+            participants: participants.map {
+                Participant(personID: $0.personID.uuidString.lowercased(), basis: $0.basis.rawValue)
+            }.sorted(),
+            plannedAttendeePersonIDs: Set(plannedAttendeePersonIDs.map { $0.uuidString.lowercased() }).sorted(),
+            speakerPersons: speakerPersonAssignments.map {
+                SpeakerPerson(
+                    recordingID: $0.sourceRecordingID.uuidString.lowercased(),
+                    speaker: $0.canonicalTemporarySpeakerID,
+                    personID: personByParticipant[$0.meetingParticipantID]?.uuidString.lowercased(),
+                    basis: $0.basis.rawValue
+                )
+            }.sorted()
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(payload)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
