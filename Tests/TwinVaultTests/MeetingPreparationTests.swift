@@ -173,4 +173,48 @@ final class MeetingPreparationTests: XCTestCase {
         XCTAssertFalse(CalendarSource.looksMicrosoft(accountTitle: "iCloud", isExchange: false))
         XCTAssertFalse(CalendarSource.looksMicrosoft(accountTitle: "Subscribed Calendars", isExchange: false))
     }
+
+    // MARK: People match on exact name words (Codex P2-7)
+
+    func testANearbyNameIsNotTheSamePerson() {
+        let mari = imported("Café con Mari García", daysAgo: 10, summary: "Mari García habló de precios")
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Seguimiento", attendees: ["María García"]), meetings: [mari], now: now, ownerName: nil
+        )
+        XCTAssertTrue(prep.related.isEmpty, "«maria» must not match «mari» for a person")
+    }
+
+    /// Decision: «José García» is the same person as «María José García
+    /// López» (a given name and a surname, both exact), as Codex asked.
+    func testCompoundNamesMatchByAGivenNameAndASurname() {
+        let short = imported("Revisión de contrato", daysAgo: 12, summary: "José García enviará el borrador")
+        let titled = imported("1:1 María López", daysAgo: 20)
+        let surnames = imported("Llamada García López", daysAgo: 30)
+        let other = imported("Comida", daysAgo: 5, summary: "Pedro García y José Ruiz")
+        let prep = MeetingPreparationBuilder.build(
+            for: event("Firma", attendees: ["María José García López"]),
+            meetings: [short, titled, surnames, other], now: now, ownerName: nil
+        )
+        XCTAssertEqual(prep.related.map(\.title), ["Revisión de contrato", "1:1 María López", "Llamada García López"])
+    }
+
+    func testTwoGivenNamesAloneAreNotAFullName() {
+        let name = ["maria", "jose", "garcia", "lopez"]
+        XCTAssertNil(MeetingPreparationBuilder.fullNameMatch(name, in: MeetingPreparationBuilder.bigrams("María José y Pedro")))
+        XCTAssertEqual(
+            MeetingPreparationBuilder.fullNameMatch(name, in: MeetingPreparationBuilder.bigrams("Habló José García")),
+            ["jose", "garcia"]
+        )
+        XCTAssertNil(MeetingPreparationBuilder.fullNameMatch(
+            name, in: MeetingPreparationBuilder.bigrams("Pedro García y José Ruiz")
+        ), "words of two different people are not one full name")
+        XCTAssertNil(MeetingPreparationBuilder.fullNameMatch(["maria", "garcia"], in: MeetingPreparationBuilder.bigrams("Mari García")))
+        XCTAssertNil(MeetingPreparationBuilder.fullNameMatch(["pere"], in: ["pere pere"]))
+    }
+
+    func testCompanyWordsStillMatchNearVariants() {
+        let meeting = imported("Logistics review - Acme", daysAgo: 3)
+        let prep = MeetingPreparationBuilder.build(for: event("Logistic plan"), meetings: [meeting], now: now, ownerName: nil)
+        XCTAssertEqual(prep.related.map(\.title), ["Logistics review - Acme"])
+    }
 }

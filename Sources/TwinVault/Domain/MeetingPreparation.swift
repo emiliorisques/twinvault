@@ -108,6 +108,14 @@ enum MeetingPreparationBuilder {
         tokens(value, minLength: 4) + acronyms(value)
     }
 
+    /// Pairs of consecutive `tokens` («jose garcia»), so a full name is
+    /// matched only where its words are written together.
+    static func bigrams(_ value: String) -> Set<String> {
+        let list = tokens(value, minLength: 3)
+        guard list.count >= 2 else { return [] }
+        return Set(zip(list, list.dropFirst()).map { "\($0) \($1)" })
+    }
+
     /// Folded letter runs of at least `minLength`, without stopwords.
     private static func tokens(_ value: String, minLength: Int) -> [String] {
         fold(value)
@@ -135,14 +143,19 @@ enum MeetingPreparationBuilder {
         return words(tail).isEmpty ? nil : tail
     }
 
-    fileprivate static func searchableText(_ meeting: Meeting) -> (title: Set<String>, body: Set<String>) {
+    fileprivate static func searchableText(
+        _ meeting: Meeting
+    ) -> (title: Set<String>, body: Set<String>, titlePairs: Set<String>, bodyPairs: Set<String>) {
         var body = meeting.notes.map(\.text).joined(separator: "\n")
         if let source = meeting.importedSource {
             body += "\n" + source.summaryMarkdown + "\n" + source.ownNotes
         }
         // Three-letter words are indexed too so acronyms like «wms» and short
         // names can match.
-        return (Set(tokens(meeting.title, minLength: 3)), Set(tokens(body, minLength: 3)))
+        return (
+            Set(tokens(meeting.title, minLength: 3)), Set(tokens(body, minLength: 3)),
+            bigrams(meeting.title), bigrams(body)
+        )
     }
 
     /// The Mac owner's full name. Its words never count as a shared attendee:
@@ -154,12 +167,34 @@ enum MeetingPreparationBuilder {
 
     /// `term` or a near variant (plural, -a/-o ending) is in `words`, so
     /// «logistic» finds «logistics». Short terms must match exactly.
+    /// Only for companies, counterparts and title words: never for people,
+    /// where «maria» would find «mari» (see `fullNameMatch`).
     static func has(_ term: String, in words: Set<String>) -> Bool {
         if words.contains(term) { return true }
         guard term.count >= 5 else { return false }
         var variants = [term + "s", term + "es", term + "a", term + "o"]
         if let last = term.last, "sao".contains(last) { variants.append(String(term.dropLast())) }
         return variants.contains(where: words.contains)
+    }
+
+    /// The two name words of `person` (folded tokens in order) written
+    /// together, in that order, in a text whose consecutive word pairs are
+    /// `pairs` (see `bigrams`), when they make a full name: a word and a
+    /// later one in surname position (from the second half of the name on).
+    /// So for «María José García López» «José García», «María López» or
+    /// «García López» match, but «María José» (two given names) does not; for
+    /// a three-word name any two in order match, because «Ana García López»
+    /// and «Juan Carlos Pérez» cannot be told apart without a list of names.
+    /// Exact words only: «Mari García» is not «María García», and «Pedro
+    /// García y José Ruiz» does not contain «José García».
+    static func fullNameMatch(_ person: [String], in pairs: Set<String>) -> [String]? {
+        guard person.count >= 2 else { return nil }
+        for later in max(1, person.count / 2)..<person.count {
+            for earlier in 0..<later where pairs.contains("\(person[earlier]) \(person[later])") {
+                return [person[earlier], person[later]]
+            }
+        }
+        return nil
     }
 
     static func build(
@@ -209,6 +244,13 @@ enum MeetingPreparationBuilder {
         func distinctive(_ term: String) -> Bool {
             entries.count < 5 || Double(hits(term)) / Double(entries.count) <= 0.4
         }
+        // People are matched on exact name words, without near variants.
+        func personHits(_ term: String) -> Int {
+            entries.filter { $0.title.contains(term) || $0.body.contains(term) }.count
+        }
+        func personDistinctive(_ term: String) -> Bool {
+            entries.count < 5 || Double(personHits(term)) / Double(entries.count) <= 0.4
+        }
 
         let ownerTerms = Set(ownerName.map { tokens($0, minLength: 3) } ?? [])
         let people: [[String]] = event.attendeeNames
@@ -251,21 +293,21 @@ enum MeetingPreparationBuilder {
                 continue
             }
             for person in people {
-                if person.count >= 2, let first = person.first, let last = person.last {
-                    // Full name: first and last in the same place.
-                    if has(first, in: entry.title) && has(last, in: entry.title) {
-                        score += 4; anchored = true; terms.formUnion([first, last])
-                    } else if has(first, in: entry.body) && has(last, in: entry.body) {
-                        score += 3; anchored = true; terms.formUnion([first, last])
-                    } else if has(first, in: entry.title), distinctive(first) {
+                if person.count >= 2, let first = person.first {
+                    // Full name: two of its words, exactly, in the same place.
+                    if let pair = fullNameMatch(person, in: entry.titlePairs) {
+                        score += 4; anchored = true; terms.formUnion(pair)
+                    } else if let pair = fullNameMatch(person, in: entry.bodyPairs) {
+                        score += 3; anchored = true; terms.formUnion(pair)
+                    } else if entry.title.contains(first), personDistinctive(first) {
                         // First name alone in a title: a hint, never enough
                         // when the title names a counterpart.
                         score += 2; terms.insert(first)
                     }
-                } else if let only = person.first, has(only, in: entry.title), distinctive(only) {
+                } else if let only = person.first, entry.title.contains(only), personDistinctive(only) {
                     // A single-word name only counts in a title.
                     score += 2; terms.insert(only)
-                    if hits(only) <= 2 { anchored = true }
+                    if personHits(only) <= 2 { anchored = true }
                 }
             }
             if !counterpartTerms.isEmpty {
@@ -337,6 +379,9 @@ struct MeetingPreparationIndex {
         let meeting: Meeting
         let title: Set<String>
         let body: Set<String>
+        /// Consecutive word pairs, for full names (`MeetingPreparationBuilder.bigrams`).
+        var titlePairs: Set<String> = []
+        var bodyPairs: Set<String> = []
         /// External attendee addresses and their company domains (D4).
         var emails: Set<String> = []
         var companies: Set<String> = []
@@ -351,7 +396,8 @@ struct MeetingPreparationIndex {
             let text = MeetingPreparationBuilder.searchableText(meeting)
             let emails = AttendeeEmail.external(meeting.attendeeEmails, internalDomains: internalDomains)
             return Entry(
-                meeting: meeting, title: text.title, body: text.body, emails: emails,
+                meeting: meeting, title: text.title, body: text.body,
+                titlePairs: text.titlePairs, bodyPairs: text.bodyPairs, emails: emails,
                 companies: Set(emails.compactMap { AttendeeEmail.companyDomain(of: $0, internalDomains: internalDomains) })
             )
         }
