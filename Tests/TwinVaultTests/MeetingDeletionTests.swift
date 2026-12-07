@@ -376,6 +376,135 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertTrue(cleanup.retry().isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
+
+    // MARK: Legacy absolute entries (Codex r6 P1)
+
+    /// Older versions stored absolute paths. One directly inside the vault's
+    /// `audio` folder is migrated and removed, not forgotten.
+    func testLegacyAbsoluteEntryInsideTheVaultIsMigratedAndRemoved() async throws {
+        let file = paths.audioDirectory.appending(path: "reunion.m4a")
+        try Data("audio".utf8).write(to: file)
+        let store = root.appending(path: "pending-cleanup.json")
+        try JSONEncoder().encode([file.path]).write(to: store)
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
+        XCTAssertTrue(cleanup.unverifiedEntries().isEmpty, "it can be validated")
+
+        XCTAssertTrue(cleanup.retry().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(cleanup.load().isEmpty)
+
+        // The same through the app: nothing pending after launch.
+        try Data("audio".utf8).write(to: file)
+        try JSONEncoder().encode([file.path]).write(to: store)
+        let model = AppModel(
+            repository: DeletionTestRepository(), audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        await model.load()
+        XCTAssertFalse(model.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.path))
+    }
+
+    /// One outside the vault cannot be validated: it is not removed, it does
+    /// not vanish from the list, and the notice stays.
+    func testLegacyAbsoluteEntryOutsideTheVaultIsKeptAndStillShown() async throws {
+        let outside = root.appending(path: "fuera.m4a")
+        try Data("ajeno".utf8).write(to: outside)
+        let nested = paths.audioDirectory.appending(path: "sub/otra.m4a")
+        let store = root.appending(path: "pending-cleanup.json")
+        try JSONEncoder().encode([outside.path, nested.path]).write(to: store)
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
+
+        cleanup.retry()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertEqual(Set(cleanup.load()), [outside.path, nested.path], "kept as stored")
+        XCTAssertEqual(Set(cleanup.unverifiedEntries()), [outside.path, nested.path])
+        XCTAssertEqual(Set(cleanup.displayPaths()), [outside.path, nested.path])
+
+        let model = AppModel(
+            repository: DeletionTestRepository(), audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        await model.load()
+        XCTAssertTrue(model.hasIncompleteDeletion, "the incomplete-deletion notice stays")
+        XCTAssertTrue(model.pendingFileCleanupPaths.contains(outside.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.path))
+    }
+
+    // MARK: Links above the audio folder (Codex r6 P2)
+
+    /// The vault itself is a link to another folder that has `audio/`.
+    func testCleanupRefusesWhenTheVaultIsALink() throws {
+        let fm = FileManager.default
+        let external = root.appending(path: "otro-vault")
+        try fm.createDirectory(at: external.appending(path: "audio"), withIntermediateDirectories: true)
+        let document = external.appending(path: "audio/documento.m4a")
+        try Data("ajeno".utf8).write(to: document)
+        let vault = root.appending(path: "vault-enlazado")
+        try fm.createSymbolicLink(at: vault, withDestinationURL: external)
+        let audio = vault.appending(path: "audio")
+        let store = root.appending(path: "pending-link-vault.json")
+        try JSONEncoder().encode(["audio/documento.m4a"]).write(to: store)
+
+        for ancestor in [root, nil] as [URL?] {
+            let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [audio], trustedAncestor: ancestor)
+            cleanup.retry()
+            XCTAssertTrue(fm.fileExists(atPath: document.path), "the outside file survives (ancestor \(String(describing: ancestor)))")
+            XCTAssertEqual(
+                PendingFileCleanup.removeRegularFile(named: "documento.m4a", in: audio, trustedAncestor: ancestor),
+                .refused
+            )
+            try JSONEncoder().encode(["audio/documento.m4a"]).write(to: store)
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: external.appending(path: "audio").path), ["documento.m4a"])
+    }
+
+    /// The vault's parent is a link: checked from the trusted ancestor above it.
+    func testCleanupRefusesWhenTheVaultsParentIsALink() throws {
+        let fm = FileManager.default
+        let external = root.appending(path: "otro-padre")
+        try fm.createDirectory(at: external.appending(path: "vault/audio"), withIntermediateDirectories: true)
+        let document = external.appending(path: "vault/audio/documento.m4a")
+        try Data("ajeno".utf8).write(to: document)
+        let parent = root.appending(path: "padre-enlazado")
+        try fm.createSymbolicLink(at: parent, withDestinationURL: external)
+        let audio = parent.appending(path: "vault/audio")
+        let store = root.appending(path: "pending-link-parent.json")
+        try JSONEncoder().encode(["audio/documento.m4a", audio.appending(path: "documento.m4a").path]).write(to: store)
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [audio], trustedAncestor: root)
+
+        cleanup.retry()
+        XCTAssertTrue(fm.fileExists(atPath: document.path), "the outside file survives")
+        XCTAssertEqual(
+            PendingFileCleanup.removeRegularFile(named: "documento.m4a", in: audio, trustedAncestor: root), .refused
+        )
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: external.appending(path: "vault/audio").path), ["documento.m4a"])
+    }
+
+    /// Control: the same depth with real folders is removed through the chain.
+    func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
+        let fm = FileManager.default
+        let audio = root.appending(path: "padre-real/vault/audio")
+        try fm.createDirectory(at: audio, withIntermediateDirectories: true)
+        let file = audio.appending(path: "resto.m4a")
+        try Data("x".utf8).write(to: file)
+        let cleanup = PendingFileCleanup(
+            storeURL: root.appending(path: "pending-real.json"), allowedDirectories: [audio], trustedAncestor: root
+        )
+        try cleanup.record([file])
+        XCTAssertTrue(cleanup.retry().isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: file.path))
+        XCTAssertEqual(
+            PendingFileCleanup.removeRegularFile(named: "resto.m4a", in: audio, trustedAncestor: audio), .refused,
+            "the folder must lie strictly below the ancestor"
+        )
+    }
 }
 
 /// Codex r4 P2: long model runs apply only their own result to the meeting

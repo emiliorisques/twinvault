@@ -10,11 +10,18 @@ import Foundation
 /// The list file is not trusted, and neither is the content of the vault:
 /// - entries are stored **relative**, as `<folder>/<name>` (for example
 ///   `audio/x.m4a`), where `<folder>` is the last component of one of the
-///   allowed folders; absolute entries are ignored;
-/// - the allowed folders are never resolved: removal opens the folder's
-///   parent, then descends into the folder with
-///   `openat(..., O_DIRECTORY | O_NOFOLLOW)`, so if `audio` itself has been
-///   replaced by a symbolic link the open fails and nothing is removed;
+///   allowed folders;
+/// - earlier versions stored absolute paths. On retry, an absolute entry
+///   whose logical path (`.`/`..` removed, links **not** resolved) is a
+///   direct child of an allowed folder is migrated to the relative form.
+///   Anything that cannot be validated is never dropped: it stays listed,
+///   untouched, so the incomplete-deletion notice remains until the owner
+///   deals with it;
+/// - nothing on the way to the file is resolved: removal opens the trusted
+///   ancestor (see `trustedAncestor`), then descends component by component
+///   with `openat(..., O_DIRECTORY | O_NOFOLLOW)` down to the allowed folder,
+///   so if the vault, a folder above it or `audio` itself has been replaced
+///   by a symbolic link the open fails and nothing is removed;
 /// - on that folder descriptor, `fstatat(AT_SYMLINK_NOFOLLOW)` must report a
 ///   regular file with an expected extension, and `unlinkat` removes it.
 struct PendingFileCleanup: Sendable {
@@ -23,6 +30,14 @@ struct PendingFileCleanup: Sendable {
     let storeURL: URL
     let allowedDirectories: [URL]
     var allowedExtensions: Set<String> = Self.defaultExtensions
+    /// The folder from which the path to each allowed folder is checked
+    /// component by component without following links. It is opened as is
+    /// (links followed), so it must be one the app has reason to trust: in
+    /// production `VaultPaths.trustedAncestor` (the user's `~/Library`, so
+    /// `Application Support`, `TwinVault` and `audio`/`scripts` are all
+    /// checked); `nil` means the vault's parent (the allowed folder's
+    /// grandparent), so at least the vault and the folder are checked.
+    var trustedAncestor: URL?
 
     /// Relative entries (`audio/x.m4a`) still waiting to be removed.
     func load() -> [String] {
@@ -32,9 +47,10 @@ struct PendingFileCleanup: Sendable {
     }
 
     /// The listed entries as (unresolved) absolute paths, for display.
+    /// Entries that could not be validated are shown as stored.
     func displayPaths() -> [String] {
-        load().compactMap { entry in
-            parse(entry).map { $0.folder.appending(path: $0.name).standardizedFileURL.path }
+        load().map { entry in
+            parse(entry).map { $0.folder.appending(path: $0.name).standardizedFileURL.path } ?? entry
         }
     }
 
@@ -45,20 +61,44 @@ struct PendingFileCleanup: Sendable {
         try write(Array(Set(load() + accepted)).sorted())
     }
 
-    /// Tries to remove every listed file safely; returns the entries that
-    /// are still there and could not be removed. Invalid entries (absolute,
-    /// unknown folder, unexpected name, links) are dropped untouched.
+    /// Tries to remove every listed file safely and returns the entries
+    /// whose removal failed this time (worth retrying). Removed or absent
+    /// files and refused ones (a link, not a regular file, a linked folder on
+    /// the way) leave the list. Legacy absolute entries inside an allowed
+    /// folder are migrated first; entries that cannot be validated are kept
+    /// in the list untouched (see `unverifiedEntries()`), never dropped.
     @discardableResult
     func retry() -> [String] {
-        let remaining = load().filter { entry in
-            guard let (folder, name) = parse(entry) else { return false }
-            switch Self.removeRegularFile(named: name, in: folder, allowedExtensions: allowedExtensions) {
-            case .removed, .absent, .refused: return false
-            case .failed: return true
+        var failed: [String] = []
+        var unverified: [String] = []
+        for stored in load() {
+            let entry = migrated(stored) ?? stored
+            guard let (folder, name) = parse(entry) else {
+                unverified.append(stored)
+                continue
+            }
+            switch Self.removeRegularFile(
+                named: name, in: folder, allowedExtensions: allowedExtensions, trustedAncestor: trustedAncestor
+            ) {
+            case .removed, .absent, .refused: break
+            case .failed: failed.append(entry)
             }
         }
-        try? write(remaining)
-        return remaining
+        try? write(Array(Set(failed + unverified)).sorted())
+        return failed
+    }
+
+    /// Listed entries that are neither a valid relative entry nor a legacy
+    /// absolute path that can be migrated: kept, not acted upon.
+    func unverifiedEntries() -> [String] {
+        load().filter { parse(migrated($0) ?? $0) == nil }
+    }
+
+    /// The relative form of a legacy absolute entry, when its logical path
+    /// is directly inside an allowed folder; otherwise nil.
+    private func migrated(_ entry: String) -> String? {
+        guard entry.hasPrefix("/") else { return nil }
+        return relativeEntry(for: URL(fileURLWithPath: entry))
     }
 
     /// `audio/x.m4a` for a URL whose parent path (not resolved) is an
@@ -97,30 +137,43 @@ struct PendingFileCleanup: Sendable {
     }
 
     /// Removes the regular file `name` inside `directory` without following
-    /// any link: not the folder itself (opened from its parent with
-    /// `O_NOFOLLOW`) nor the entry.
+    /// any link below `trustedAncestor` (default: the folder's grandparent,
+    /// i.e. the vault's parent): every folder on the way is opened with
+    /// `O_NOFOLLOW`, and so is the entry.
     static func removeRegularFile(
         named name: String,
         in directory: URL,
-        allowedExtensions: Set<String> = defaultExtensions
+        allowedExtensions: Set<String> = defaultExtensions,
+        trustedAncestor: URL? = nil
     ) -> RemovalOutcome {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
               allowedExtensions.contains((name as NSString).pathExtension.lowercased()) else { return .refused }
         let folder = directory.standardizedFileURL
-        let parentDescriptor = open(
-            folder.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC
-        )
-        guard parentDescriptor >= 0 else { return errno == ENOENT ? .absent : .failed(errno) }
-        defer { close(parentDescriptor) }
-        let descriptor = openat(
-            parentDescriptor, folder.lastPathComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        )
-        guard descriptor >= 0 else {
-            switch errno {
-            case ENOENT: return .absent
-            case ELOOP, ENOTDIR: return .refused // the folder is a link or not a folder
-            default: return .failed(errno)
+        let ancestor = (trustedAncestor ?? folder.deletingLastPathComponent().deletingLastPathComponent())
+            .standardizedFileURL
+        // The components from the ancestor down to the folder, by logical
+        // path; the folder must lie strictly below the ancestor.
+        let ancestorPath = ancestor.path.trimmingTrailingSlash
+        let folderPath = folder.path.trimmingTrailingSlash
+        let prefix = ancestorPath == "/" ? "/" : ancestorPath + "/"
+        guard folderPath.hasPrefix(prefix) else { return .refused }
+        let components = folderPath.dropFirst(prefix.count).split(separator: "/").map(String.init)
+        guard !components.isEmpty, !components.contains(where: { $0 == "." || $0 == ".." }) else { return .refused }
+
+        var descriptor = open(ancestor.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else { return errno == ENOENT ? .absent : .failed(errno) }
+        for component in components {
+            let next = openat(descriptor, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let openError = errno
+            close(descriptor)
+            guard next >= 0 else {
+                switch openError {
+                case ENOENT: return .absent
+                case ELOOP, ENOTDIR: return .refused // a link or not a folder on the way
+                default: return .failed(openError)
+                }
             }
+            descriptor = next
         }
         defer { close(descriptor) }
         var info = stat()

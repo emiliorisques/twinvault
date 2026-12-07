@@ -136,7 +136,9 @@ final class AppModel {
             ?? audioDirectory.appending(path: ".pending-cleanup.json")
         var allowed = [audioDirectory]
         if let vaultPaths { allowed.append(vaultPaths.root.appending(path: "scripts", directoryHint: .isDirectory)) }
-        return PendingFileCleanup(storeURL: storeURL, allowedDirectories: allowed)
+        return PendingFileCleanup(
+            storeURL: storeURL, allowedDirectories: allowed, trustedAncestor: vaultPaths?.trustedAncestor
+        )
     }
 
     /// Retries removing leftovers of earlier deletions. Silent: what still
