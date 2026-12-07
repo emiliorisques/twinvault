@@ -585,6 +585,88 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(Set(cleanup.load()), ["audio/enlace.m4a", outside.path], "still pending after retry()")
     }
 
+    // MARK: Unreadable cleanup record (Codex r8 P1)
+
+    private enum BrokenRecord { case truncated, corrupt, noPermission }
+
+    /// The record exists but cannot be read. It is never rewritten: not by
+    /// a retry, not at launch, not by a later deletion, which warns instead;
+    /// and the deletion counts as incomplete throughout.
+    private func assertUnreadableRecordIsKept(_ kind: BrokenRecord) async throws {
+        let fm = FileManager.default
+        let store = root.appending(path: "pending-cleanup.json")
+        let old = paths.audioDirectory.appending(path: "anterior.m4a")
+        try Data("audio".utf8).write(to: old)
+        let bytes: Data
+        switch kind {
+        case .truncated: bytes = Data(#"["audio/anterior.m4a", "aud"#.utf8)
+        case .corrupt: bytes = Data("{esto no es json".utf8)
+        case .noPermission: bytes = Data(#"["audio/anterior.m4a"]"#.utf8)
+        }
+        try bytes.write(to: store)
+        if kind == .noPermission {
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: store.path)
+        }
+        defer { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: store.path) }
+        func storedBytes() throws -> Data {
+            if kind == .noPermission {
+                XCTAssertEqual(try fm.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int, 0o000)
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: store.path)
+                defer { try? fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: store.path) }
+                return try Data(contentsOf: store)
+            }
+            return try Data(contentsOf: store)
+        }
+
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
+        XCTAssertEqual(cleanup.loadState(), .unreadable)
+        let report = cleanup.retryReport()
+        XCTAssertTrue(report.unreadable)
+        XCTAssertFalse(report.isEmpty)
+        cleanup.retry()
+        XCTAssertEqual(try storedBytes(), bytes, "not modified by a retry")
+        XCTAssertThrowsError(try cleanup.record([paths.audioDirectory.appending(path: "nuevo.m4a")]))
+        XCTAssertEqual(try storedBytes(), bytes, "not overwritten by record()")
+
+        // Launch.
+        let (model, meeting, audio, _) = try await setUpModel(failingRemoval: true)
+        XCTAssertEqual(try storedBytes(), bytes, "not modified at launch")
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertTrue(model.pendingFileCleanupUnreadable)
+        XCTAssertTrue(fm.fileExists(atPath: old.path), "nothing acted upon")
+
+        // A later deletion whose audio cannot be removed.
+        await model.deleteMeeting(meetingID: meeting.id)
+        XCTAssertFalse(model.meetings.contains { $0.id == meeting.id }, "the deletion itself goes on")
+        XCTAssertEqual(try storedBytes(), bytes, "a later deletion does not overwrite the record")
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertEqual(model.unrecordedFileCleanupPaths, [audio.standardizedFileURL.path])
+        let message = try XCTUnwrap(model.errorMessage)
+        XCTAssertTrue(message.contains("registro de limpieza no está completo"), message)
+        XCTAssertTrue(message.contains(audio.standardizedFileURL.path), "the owner is told which file remains")
+        XCTAssertTrue(fm.fileExists(atPath: audio.path))
+    }
+
+    func testTruncatedCleanupRecordIsKeptAndWarned() async throws {
+        try await assertUnreadableRecordIsKept(.truncated)
+    }
+
+    func testCorruptCleanupRecordIsKeptAndWarned() async throws {
+        try await assertUnreadableRecordIsKept(.corrupt)
+    }
+
+    func testCleanupRecordWithoutPermissionIsKeptAndWarned() async throws {
+        try await assertUnreadableRecordIsKept(.noPermission)
+    }
+
+    func testMissingCleanupRecordMeansNothingPending() {
+        let cleanup = PendingFileCleanup(
+            storeURL: root.appending(path: "no-existe.json"), allowedDirectories: [paths.audioDirectory]
+        )
+        XCTAssertEqual(cleanup.loadState(), .missing)
+        XCTAssertTrue(cleanup.retryReport().isEmpty)
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default

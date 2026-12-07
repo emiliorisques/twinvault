@@ -39,11 +39,44 @@ struct PendingFileCleanup: Sendable {
     /// grandparent), so at least the vault and the folder are checked.
     var trustedAncestor: URL?
 
-    /// Relative entries (`audio/x.m4a`) still waiting to be removed.
-    func load() -> [String] {
+    /// What the list file says.
+    enum LoadState: Equatable, Sendable {
+        /// No list file: nothing pending.
+        case missing
+        /// The listed entries (possibly none).
+        case entries([String])
+        /// The file exists but cannot be read or decoded (truncated,
+        /// corrupt, no permission). Its content is unknown, so it is never
+        /// rewritten or removed, and the deletion counts as incomplete.
+        case unreadable
+    }
+
+    enum RecordError: Error, LocalizedError {
+        case unreadableRecord
+
+        var errorDescription: String? {
+            "El registro de limpieza pendiente no se puede leer; no se ha modificado para no perder las rutas que ya contiene."
+        }
+    }
+
+    func loadState() -> LoadState {
+        // Only a definite "no such file" means nothing is pending; any other
+        // failure (no permission on the file or its folder, I/O) is unknown.
+        var info = stat()
+        if lstat(storeURL.path, &info) != 0 {
+            return errno == ENOENT ? .missing : .unreadable
+        }
         guard let data = try? Data(contentsOf: storeURL),
-              let entries = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return entries
+              let entries = try? JSONDecoder().decode([String].self, from: data) else { return .unreadable }
+        return .entries(entries)
+    }
+
+    /// Relative entries (`audio/x.m4a`) still waiting to be removed; empty
+    /// both when there is no list and when it cannot be read (see
+    /// `loadState()` to tell them apart).
+    func load() -> [String] {
+        if case .entries(let entries) = loadState() { return entries }
+        return []
     }
 
     /// The listed entries as (unresolved) absolute paths, for display.
@@ -56,9 +89,18 @@ struct PendingFileCleanup: Sendable {
 
     /// Adds `urls` (those directly inside an allowed folder, by path, with
     /// an expected name) to the list as relative entries.
+    /// Throws `RecordError.unreadableRecord`, writing nothing, if the
+    /// existing list cannot be read: merging with an unknown list would
+    /// overwrite the paths it holds.
     func record(_ urls: [URL]) throws {
         let accepted = urls.compactMap(relativeEntry(for:))
-        try write(Array(Set(load() + accepted)).sorted())
+        let existing: [String]
+        switch loadState() {
+        case .missing: existing = []
+        case .entries(let entries): existing = entries
+        case .unreadable: throw RecordError.unreadableRecord
+        }
+        try write(Array(Set(existing + accepted)).sorted())
     }
 
     /// What is still pending after a retry, by reason. Every entry here
@@ -73,11 +115,14 @@ struct PendingFileCleanup: Sendable {
         /// Entries that could not be validated (outside the vault, a
         /// subfolder, malformed), kept as stored and not acted upon.
         var unverified: [String] = []
+        /// The list file cannot be read: nothing was tried and the file was
+        /// left as it is.
+        var unreadable = false
 
-        /// Every entry still pending.
+        /// Every entry still pending (none known when `unreadable`).
         var pending: [String] { Array(Set(failed + refused + unverified)).sorted() }
         /// Nothing left: every listed file was removed or is already gone.
-        var isEmpty: Bool { failed.isEmpty && refused.isEmpty && unverified.isEmpty }
+        var isEmpty: Bool { !unreadable && failed.isEmpty && refused.isEmpty && unverified.isEmpty }
     }
 
     /// Tries to remove every listed file safely (see `retryReport()`) and
@@ -97,7 +142,16 @@ struct PendingFileCleanup: Sendable {
     @discardableResult
     func retryReport() -> RetryResult {
         var result = RetryResult()
-        for stored in load() {
+        let stored: [String]
+        switch loadState() {
+        case .missing: return result
+        case .entries(let entries): stored = entries
+        case .unreadable:
+            // Unknown content: neither acted upon nor rewritten.
+            result.unreadable = true
+            return result
+        }
+        for stored in stored {
             let entry = migrated(stored) ?? stored
             guard let (folder, name) = parse(entry) else {
                 result.unverified.append(stored)

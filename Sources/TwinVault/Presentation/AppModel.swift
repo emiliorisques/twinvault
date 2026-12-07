@@ -129,7 +129,16 @@ final class AppModel {
     /// Files of deleted meetings that are still on disk (see
     /// `PendingFileCleanup`). Non-empty means a deletion is not complete yet.
     private(set) var pendingFileCleanupPaths: [String] = []
-    var hasIncompleteDeletion: Bool { !pendingFileCleanupPaths.isEmpty }
+    /// The cleanup list exists but cannot be read: which files remain is
+    /// unknown, so the deletion counts as incomplete.
+    private(set) var pendingFileCleanupUnreadable = false
+    /// Leftovers of a deletion in this session that could not be added to
+    /// the cleanup list (it was unreadable or could not be written). Kept in
+    /// memory so the notice shows them; the owner was told their paths.
+    private(set) var unrecordedFileCleanupPaths: [String] = []
+    var hasIncompleteDeletion: Bool {
+        pendingFileCleanupUnreadable || !pendingFileCleanupPaths.isEmpty || !unrecordedFileCleanupPaths.isEmpty
+    }
 
     private var pendingFileCleanup: PendingFileCleanup {
         let storeURL = vaultPaths.map { $0.root.appending(path: "pending-cleanup.json") }
@@ -145,11 +154,25 @@ final class AppModel {
     /// fails stays listed and visible through `hasIncompleteDeletion`.
     func retryPendingFileCleanup() {
         let cleanup = pendingFileCleanup
-        guard !cleanup.load().isEmpty else {
+        switch cleanup.loadState() {
+        case .missing, .entries([]):
+            pendingFileCleanupUnreadable = false
             pendingFileCleanupPaths = []
             return
+        case .unreadable:
+            // Left untouched (see `PendingFileCleanup.LoadState`).
+            pendingFileCleanupUnreadable = true
+            pendingFileCleanupPaths = []
+            return
+        case .entries:
+            pendingFileCleanupUnreadable = false
         }
         cleanup.retry()
+        refreshPendingFileCleanup(cleanup)
+    }
+
+    private func refreshPendingFileCleanup(_ cleanup: PendingFileCleanup) {
+        pendingFileCleanupUnreadable = cleanup.loadState() == .unreadable
         pendingFileCleanupPaths = cleanup.displayPaths()
     }
     private var playbackActivityID: UUID?
@@ -1309,12 +1332,21 @@ final class AppModel {
             }
         }
         if !failed.isEmpty {
-            do { try pendingFileCleanup.record(failed) } catch {
-                failures.append("La lista de limpieza pendiente no se ha podido guardar: \(error.localizedDescription)")
+            // The deletion goes on even if the leftovers cannot be recorded:
+            // the meeting is already out of the database and its copy is in
+            // the Trash, so there is nothing to roll back. What matters is
+            // that the owner is told which files remain.
+            let cleanup = pendingFileCleanup
+            var retryNote = "Se volverá a intentar al abrir TwinVault y en el próximo borrado. "
+            do { try cleanup.record(failed) } catch {
+                let paths = failed.map { $0.standardizedFileURL.path }
+                unrecordedFileCleanupPaths = Array(Set(unrecordedFileCleanupPaths + paths)).sorted()
+                retryNote = "El registro de limpieza no está completo y no se reintentará solo: "
+                    + "\(error.localizedDescription) Bórralos a mano: \(paths.joined(separator: ", ")). "
             }
-            pendingFileCleanupPaths = pendingFileCleanup.displayPaths()
+            refreshPendingFileCleanup(cleanup)
             errorMessage = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
-                + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. Se volverá a intentar al abrir TwinVault y en el próximo borrado. "
+                + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. " + retryNote
                 + failures.joined(separator: " ")
         }
         await load()
