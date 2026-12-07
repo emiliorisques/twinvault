@@ -1,5 +1,6 @@
 import AVFoundation
 import CryptoKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -12,9 +13,13 @@ protocol AudioAssetInspecting: Sendable {
 
 actor LocalAudioAssetInspector: AudioAssetInspecting {
     private let fileManager: FileManager
+    /// Runs after the hash and before the final identity check. Tests use
+    /// it to change the file while it is being inspected.
+    private let afterHashing: (@Sendable (URL) -> Void)?
 
-    init(fileManager: FileManager = .default) {
+    init(fileManager: FileManager = .default, afterHashing: (@Sendable (URL) -> Void)? = nil) {
         self.fileManager = fileManager
+        self.afterHashing = afterHashing
     }
 
     func metadata(
@@ -33,21 +38,62 @@ actor LocalAudioAssetInspector: AudioAssetInspecting {
             throw AudioAssetInspectionError.fileMissing
         }
 
-        let attributes = try fileManager.attributesOfItem(atPath: url.path)
-        guard let fileSize = attributes[.size] as? NSNumber else {
-            throw AudioAssetInspectionError.sizeUnavailable
+        // The hash is read through one descriptor, and the file's identity
+        // (device, inode, size, modification time) is checked before and
+        // after: if the file was replaced or written meanwhile, the metadata
+        // would not describe one consistent file, so none is returned.
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw errno == ENOENT ? AudioAssetInspectionError.fileMissing : AudioAssetInspectionError.unsafePath
         }
+        defer { close(descriptor) }
+        let before = try Self.identity(of: descriptor)
+        guard before.isRegularFile else { throw AudioAssetInspectionError.unsafePath }
+
         let audio = try AVAudioFile(forReading: url)
         let sampleRate = audio.fileFormat.sampleRate
         guard sampleRate > 0 else { throw AudioAssetInspectionError.durationUnavailable }
         let duration = TimeInterval(audio.length) / sampleRate
+        let hash = try sha256(of: descriptor)
+        afterHashing?(url)
+
+        var pathInfo = stat()
+        guard try Self.identity(of: descriptor) == before,
+              lstat(url.path, &pathInfo) == 0,
+              FileIdentity(pathInfo) == before else {
+            throw AudioAssetInspectionError.changedDuringInspection
+        }
 
         return AudioAssetMetadata(
-            sha256: try sha256(of: url),
+            sha256: hash,
             mimeType: Self.mimeType(forExtension: url.pathExtension),
-            byteSize: fileSize.int64Value,
+            byteSize: before.size,
             duration: duration
         )
+    }
+
+    private struct FileIdentity: Equatable {
+        let device: Int64
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let isRegularFile: Bool
+
+        init(_ info: stat) {
+            device = Int64(info.st_dev)
+            inode = UInt64(info.st_ino)
+            size = Int64(info.st_size)
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            isRegularFile = (info.st_mode & S_IFMT) == S_IFREG
+        }
+    }
+
+    private static func identity(of descriptor: Int32) throws -> FileIdentity {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw AudioAssetInspectionError.sizeUnavailable }
+        return FileIdentity(info)
     }
 
     /// MIME types of the audio formats TwinVault writes, fixed so the
@@ -70,9 +116,9 @@ actor LocalAudioAssetInspector: AudioAssetInspecting {
             ?? "application/octet-stream"
     }
 
-    private func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+    private func sha256(of descriptor: Int32) throws -> String {
+        guard lseek(descriptor, 0, SEEK_SET) == 0 else { throw AudioAssetInspectionError.sizeUnavailable }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
         var hasher = SHA256()
         while true {
             let data = try handle.read(upToCount: 1_048_576) ?? Data()
@@ -88,6 +134,7 @@ enum AudioAssetInspectionError: Error, Equatable, LocalizedError {
     case fileMissing
     case sizeUnavailable
     case durationUnavailable
+    case changedDuringInspection
 
     var errorDescription: String? {
         switch self {
@@ -95,6 +142,7 @@ enum AudioAssetInspectionError: Error, Equatable, LocalizedError {
         case .fileMissing: "The finalized local audio file is missing."
         case .sizeUnavailable: "The local audio file size is unavailable."
         case .durationUnavailable: "The local audio duration is unavailable."
+        case .changedDuringInspection: "The local audio file changed while it was being checked; nothing was recorded. Try again."
         }
     }
 }

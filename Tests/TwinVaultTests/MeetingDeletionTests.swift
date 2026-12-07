@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import XCTest
 @testable import TwinVault
@@ -628,6 +629,185 @@ final class EvidenceConcurrentEditTests: XCTestCase {
         XCTAssertEqual(stored.transcriptCorrections.map(\.correctedText), ["Editada"])
         XCTAssertEqual(stored.audioRecordings[0].assetMetadata, Self.metadata)
         XCTAssertEqual(stored.evidenceRepairRecords.count, 1)
+    }
+}
+
+/// Codex r6: evidence metadata is computed for one exact reference and one
+/// unchanged file. If the reference is replaced (same id, another file) or
+/// the file changes while it is hashed, nothing is recorded.
+@MainActor
+final class EvidenceReferenceIntegrityTests: XCTestCase {
+    private static let metadata = AudioAssetMetadata(
+        sha256: String(repeating: "c", count: 64), mimeType: "audio/x-m4a", byteSize: 10, duration: 1
+    )
+
+    private func meetingWithoutMetadata() -> Meeting {
+        var meeting = reviewFixture()
+        meeting.audioRecordings[0].assetMetadata = nil
+        return meeting
+    }
+
+    /// Same id, meeting, channel, offset and creation date; another file.
+    private func substitute(for recording: AudioRecordingReference) -> AudioRecordingReference {
+        AudioRecordingReference(
+            id: recording.id, workspaceID: recording.workspaceID, meetingID: recording.meetingID,
+            relativePath: "new.m4a", format: recording.format, channel: recording.channel,
+            meetingTimelineOffset: recording.meetingTimelineOffset, createdAt: recording.createdAt
+        )
+    }
+
+    private func makeModel(
+        repository: DeletionTestRepository,
+        audioDirectory: URL = FileManager.default.temporaryDirectory,
+        inspector: (any AudioAssetInspecting)? = nil,
+        auditor: (any EvidenceHealthAuditing)? = nil,
+        repairer: (any EvidenceRepairing)? = nil
+    ) -> AppModel {
+        AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: audioDirectory, audioAssetInspector: inspector,
+            evidenceHealthAuditor: auditor, evidenceRepairer: repairer
+        )
+    }
+
+    func testBackfillDoesNotApplyToAReferenceReplacedWithTheSameID() async throws {
+        let gate = DeletionGate()
+        let repository = DeletionTestRepository()
+        let model = makeModel(repository: repository, inspector: GatedInspector(gate: gate, metadata: Self.metadata))
+        let meeting = meetingWithoutMetadata()
+        await repository.save(meeting)
+        await model.load()
+
+        let backfill = Task { await model.completeLocalEvidence(meetingID: meeting.id) }
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        let replacement = substitute(for: meeting.audioRecordings[0])
+        _ = try await repository.updateMeeting(id: meeting.id) { $0.audioRecordings[0] = replacement }
+        await gate.open()
+        await backfill.value
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.audioRecordings[0], replacement, "the new reference is untouched")
+        XCTAssertNil(stored.audioRecordings[0].assetMetadata)
+        XCTAssertTrue(stored.evidenceRepairRecords.isEmpty)
+    }
+
+    func testRepairDoesNotApplyToAReferenceReplacedWithTheSameID() async throws {
+        let gate = DeletionGate()
+        let repository = DeletionTestRepository()
+        let model = makeModel(
+            repository: repository, auditor: EmptyAuditor(),
+            repairer: GatedRepairer(gate: gate, metadata: Self.metadata)
+        )
+        let meeting = meetingWithoutMetadata()
+        await repository.save(meeting)
+        await model.load()
+        await model.runEvidenceHealthCheck(meetingID: meeting.id)
+
+        let repair = Task { await model.repairSafeEvidenceIssues(meetingID: meeting.id) }
+        for _ in 0..<2_000 where await gate.arrivals() == 0 { await Task.yield() }
+        let replacement = substitute(for: meeting.audioRecordings[0])
+        _ = try await repository.updateMeeting(id: meeting.id) { $0.audioRecordings[0] = replacement }
+        await gate.open()
+        await repair.value
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertEqual(stored.audioRecordings[0], replacement)
+        XCTAssertNil(stored.audioRecordings[0].assetMetadata)
+        XCTAssertTrue(stored.evidenceRepairRecords.isEmpty)
+    }
+
+    // MARK: File changed while hashed
+
+    private func audioFixture() throws -> (Meeting, URL) {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "tv-hash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let file = try AVAudioFile(forWriting: directory.appending(path: "audio.wav"), settings: format.settings)
+        // Longer than the fixture's segments, so the audit has no other finding.
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 96_000))
+        buffer.frameLength = 96_000
+        try file.write(from: buffer)
+        var meeting = reviewFixture()
+        let old = meeting.audioRecordings[0]
+        meeting.audioRecordings[0] = AudioRecordingReference(
+            id: old.id, workspaceID: old.workspaceID, meetingID: old.meetingID, relativePath: "audio.wav",
+            format: "wav", channel: old.channel, meetingTimelineOffset: old.meetingTimelineOffset,
+            createdAt: old.createdAt
+        )
+        return (meeting, directory)
+    }
+
+    /// Appends bytes to the file right after it was hashed.
+    private static let appendAfterHashing: @Sendable (URL) -> Void = { url in
+        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data("cambio".utf8))
+        try? handle.close()
+    }
+
+    func testInspectorRejectsAFileChangedWhileHashed() async throws {
+        let (meeting, directory) = try audioFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let inspector = LocalAudioAssetInspector(afterHashing: Self.appendAfterHashing)
+        do {
+            _ = try await inspector.metadata(for: meeting.audioRecordings[0], in: directory)
+            XCTFail("a file changed during the hash must not produce metadata")
+        } catch {
+            XCTAssertEqual(error as? AudioAssetInspectionError, .changedDuringInspection)
+        }
+        // Control: unchanged, it works.
+        let metadata = try await LocalAudioAssetInspector().metadata(for: meeting.audioRecordings[0], in: directory)
+        XCTAssertEqual(metadata.sha256.count, 64)
+    }
+
+    func testBackfillDoesNotApplyMetadataOfAFileChangedWhileHashed() async throws {
+        let (meeting, directory) = try audioFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = DeletionTestRepository()
+        let model = makeModel(
+            repository: repository, audioDirectory: directory,
+            inspector: LocalAudioAssetInspector(afterHashing: Self.appendAfterHashing)
+        )
+        await repository.save(meeting)
+        await model.load()
+
+        await model.completeLocalEvidence(meetingID: meeting.id)
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertNil(stored.audioRecordings[0].assetMetadata)
+        XCTAssertTrue(stored.evidenceRepairRecords.isEmpty)
+        XCTAssertNotNil(model.errorMessage)
+    }
+
+    func testRepairDoesNotApplyMetadataOfAFileChangedWhileHashed() async throws {
+        let (meeting, directory) = try audioFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = DeletionTestRepository()
+        let model = makeModel(
+            repository: repository, audioDirectory: directory,
+            auditor: LocalEvidenceHealthAuditor(audioAssetInspector: LocalAudioAssetInspector()),
+            repairer: LocalEvidenceRepairer(
+                audioAssetInspector: LocalAudioAssetInspector(afterHashing: Self.appendAfterHashing)
+            )
+        )
+        await repository.save(meeting)
+        await model.load()
+        await model.runEvidenceHealthCheck(meetingID: meeting.id)
+        let report = try XCTUnwrap(model.evidenceHealthReports[meeting.id])
+        XCTAssertTrue(report.findings.contains { $0.code == .audioMetadataMissing }, "the repair has work to do")
+        XCTAssertFalse(report.findings.contains { $0.severity == .error }, "nothing else blocks the repair")
+
+        await model.repairSafeEvidenceIssues(meetingID: meeting.id)
+
+        let fetched = await repository.meeting(id: meeting.id)
+        let stored = try XCTUnwrap(fetched)
+        XCTAssertNil(stored.audioRecordings[0].assetMetadata)
+        XCTAssertTrue(stored.evidenceRepairRecords.isEmpty)
+        XCTAssertNotNil(model.errorMessage)
     }
 }
 

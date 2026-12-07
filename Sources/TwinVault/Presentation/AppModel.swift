@@ -958,11 +958,15 @@ final class AppModel {
         // Hashing an hour of audio takes a while: compute the metadata first,
         // then apply only those deltas (per recording) to the meeting as
         // stored then, so edits made meanwhile are kept.
-        var rebuilt: [UUID: AudioAssetMetadata] = [:]
+        // Each result is kept with the full reference it was computed from:
+        // it is applied only if the stored reference is still identical
+        // (same id, path, channel, format, workspace, meeting, offset and
+        // creation date), never to another file that reuses the id.
+        var rebuilt: [UUID: (reference: AudioRecordingReference, metadata: AudioAssetMetadata)] = [:]
         var failures: [String] = []
         for recording in meeting.audioRecordings where recording.assetMetadata == nil {
             do {
-                rebuilt[recording.id] = try await audioAssetInspector.metadata(for: recording, in: audioDirectory)
+                rebuilt[recording.id] = (recording, try await audioAssetInspector.metadata(for: recording, in: audioDirectory))
             } catch {
                 failures.append("\(recording.channel.displayName): \(error.localizedDescription)")
             }
@@ -978,9 +982,12 @@ final class AppModel {
                     stored.preserveLegacyTranscriptIfNeeded(for: recordingID)
                     if stored.transcriptionVersions.count != versionCount { changed.set() }
                 }
-                for (recordingID, metadata) in metadataByRecording {
-                    // Only fills metadata that is still missing.
+                for (recordingID, computed) in metadataByRecording {
+                    // Only fills metadata that is still missing, on the very
+                    // reference it was computed from.
+                    let metadata = computed.metadata
                     guard let index = stored.audioRecordings.firstIndex(where: { $0.id == recordingID }),
+                          stored.audioRecordings[index] == computed.reference,
                           stored.audioRecordings[index].assetMetadata == nil else { continue }
                     stored.audioRecordings[index].assetMetadata = metadata
                     stored.evidenceRepairRecords.append(EvidenceRepairRecord(
@@ -1354,9 +1361,15 @@ final class AppModel {
                 let records = outcome.meeting.evidenceRepairRecords.filter {
                     !originalRecordIDs.contains($0.id) && repaired.contains($0.recordingID)
                 }
+                // The references the repairer computed from: a result is
+                // applied only while the stored reference is still identical.
+                let references = Dictionary(
+                    meeting.audioRecordings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
+                )
                 try await updateMeeting(meetingID) { stored in
                     for (recordingID, value) in metadata {
                         guard let index = stored.audioRecordings.firstIndex(where: { $0.id == recordingID }),
+                              stored.audioRecordings[index] == references[recordingID],
                               stored.audioRecordings[index].assetMetadata == nil else { continue }
                         stored.audioRecordings[index].assetMetadata = value
                         stored.evidenceRepairRecords.append(
