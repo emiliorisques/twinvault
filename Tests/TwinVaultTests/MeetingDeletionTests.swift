@@ -487,6 +487,104 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: external.appending(path: "vault/audio").path), ["documento.m4a"])
     }
 
+    // MARK: Refused entries stay pending (Codex r7 P1)
+
+    /// Builds `root/<name>` as a link to an outside vault holding
+    /// `audio/documento.m4a` (or, with `linkAudio`, a real vault whose `audio`
+    /// is a link to an outside folder), and an app model over it.
+    private func linkedVault(
+        named name: String, linkAudio: Bool
+    ) throws -> (paths: VaultPaths, document: URL, model: AppModel) {
+        let fm = FileManager.default
+        let external = root.appending(path: "\(name)-fuera")
+        let vault = root.appending(path: name)
+        let document: URL
+        if linkAudio {
+            try fm.createDirectory(at: external, withIntermediateDirectories: true)
+            try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: vault.appending(path: "audio"), withDestinationURL: external)
+            document = external.appending(path: "documento.m4a")
+        } else {
+            try fm.createDirectory(at: external.appending(path: "audio"), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: vault, withDestinationURL: external)
+            document = external.appending(path: "audio/documento.m4a")
+        }
+        try Data("ajeno".utf8).write(to: document)
+        let paths = VaultPaths(root: vault, trustedAncestor: root)
+        let model = AppModel(
+            repository: DeletionTestRepository(), audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        return (paths, document, model)
+    }
+
+    private func assertRefusedEntryStaysPending(linkAudio: Bool) async throws {
+        let (paths, document, model) = try linkedVault(named: linkAudio ? "vault-audio" : "vault-link", linkAudio: linkAudio)
+        let store = paths.root.appending(path: "pending-cleanup.json")
+        let cleanup = PendingFileCleanup(
+            storeURL: store,
+            allowedDirectories: [paths.audioDirectory],
+            trustedAncestor: paths.trustedAncestor
+        )
+        try JSONEncoder().encode(["audio/documento.m4a"]).write(to: store)
+        let shown = paths.audioDirectory.appending(path: "documento.m4a").standardizedFileURL.path
+
+        // Two attempts in a row, nothing rewritten in between.
+        for attempt in 1...2 {
+            let report = cleanup.retryReport()
+            XCTAssertEqual(report.refused, ["audio/documento.m4a"], "attempt \(attempt)")
+            XCTAssertEqual(report.pending, ["audio/documento.m4a"])
+            XCTAssertFalse(report.isEmpty)
+            XCTAssertEqual(cleanup.load(), ["audio/documento.m4a"], "the entry is not forgotten")
+            XCTAssertEqual(cleanup.displayPaths(), [shown])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: document.path), "the outside file survives")
+        }
+
+        // At launch the app retries, refuses again and keeps the notice.
+        await model.load()
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertEqual(model.pendingFileCleanupPaths, [shown])
+        model.retryPendingFileCleanup()
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertEqual(cleanup.load(), ["audio/documento.m4a"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: document.path))
+    }
+
+    func testRefusedEntryStaysPendingWhenTheVaultIsALink() async throws {
+        try await assertRefusedEntryStaysPending(linkAudio: false)
+    }
+
+    func testRefusedEntryStaysPendingWhenTheAudioFolderIsALink() async throws {
+        try await assertRefusedEntryStaysPending(linkAudio: true)
+    }
+
+    /// The result tells refused, failed and unverified apart; `retry()`
+    /// still returns only failures.
+    func testRetryReportSeparatesTheReasonsAndKeepsThemAll() throws {
+        let fm = FileManager.default
+        let regular = paths.audioDirectory.appending(path: "resto.m4a")
+        try Data("x".utf8).write(to: regular)
+        let outside = root.appending(path: "fuera.m4a")
+        try Data("ajeno".utf8).write(to: outside)
+        let link = paths.audioDirectory.appending(path: "enlace.m4a")
+        try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+        let store = root.appending(path: "pending-report.json")
+        try JSONEncoder().encode(["audio/resto.m4a", "audio/enlace.m4a", outside.path]).write(to: store)
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
+
+        let report = cleanup.retryReport()
+        XCTAssertEqual(report.failed, [])
+        XCTAssertEqual(report.refused, ["audio/enlace.m4a"])
+        XCTAssertEqual(report.unverified, [outside.path])
+        XCTAssertEqual(Set(cleanup.load()), ["audio/enlace.m4a", outside.path])
+        XCTAssertFalse(fm.fileExists(atPath: regular.path))
+        XCTAssertTrue(fm.fileExists(atPath: outside.path))
+        XCTAssertEqual(cleanup.retry(), [], "no failure this time")
+        XCTAssertEqual(Set(cleanup.load()), ["audio/enlace.m4a", outside.path], "still pending after retry()")
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default

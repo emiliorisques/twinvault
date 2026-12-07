@@ -61,31 +61,58 @@ struct PendingFileCleanup: Sendable {
         try write(Array(Set(load() + accepted)).sorted())
     }
 
-    /// Tries to remove every listed file safely and returns the entries
-    /// whose removal failed this time (worth retrying). Removed or absent
-    /// files and refused ones (a link, not a regular file, a linked folder on
-    /// the way) leave the list. Legacy absolute entries inside an allowed
-    /// folder are migrated first; entries that cannot be validated are kept
-    /// in the list untouched (see `unverifiedEntries()`), never dropped.
+    /// What is still pending after a retry, by reason. Every entry here
+    /// stays in the list (and keeps the incomplete-deletion notice).
+    struct RetryResult: Equatable, Sendable {
+        /// Removal failed this time (permissions, I/O): worth retrying.
+        var failed: [String] = []
+        /// Removal was refused: the file is not a regular file, or a link
+        /// was found on the way (a linked vault, `Application Support` or
+        /// `audio`). The file may still be on disk, so it is not forgotten.
+        var refused: [String] = []
+        /// Entries that could not be validated (outside the vault, a
+        /// subfolder, malformed), kept as stored and not acted upon.
+        var unverified: [String] = []
+
+        /// Every entry still pending.
+        var pending: [String] { Array(Set(failed + refused + unverified)).sorted() }
+        /// Nothing left: every listed file was removed or is already gone.
+        var isEmpty: Bool { failed.isEmpty && refused.isEmpty && unverified.isEmpty }
+    }
+
+    /// Tries to remove every listed file safely (see `retryReport()`) and
+    /// returns only the entries whose removal **failed** this time, the ones
+    /// worth retrying. Refused and unverified entries are also kept in the
+    /// list but are not in this value: use `retryReport()` or `load()` for
+    /// everything still pending.
     @discardableResult
     func retry() -> [String] {
-        var failed: [String] = []
-        var unverified: [String] = []
+        retryReport().failed
+    }
+
+    /// Tries to remove every listed file safely. Only removed or already
+    /// absent files leave the list; failed, refused and unverified entries
+    /// stay and are returned by reason. Legacy absolute entries inside an
+    /// allowed folder are migrated first.
+    @discardableResult
+    func retryReport() -> RetryResult {
+        var result = RetryResult()
         for stored in load() {
             let entry = migrated(stored) ?? stored
             guard let (folder, name) = parse(entry) else {
-                unverified.append(stored)
+                result.unverified.append(stored)
                 continue
             }
             switch Self.removeRegularFile(
                 named: name, in: folder, allowedExtensions: allowedExtensions, trustedAncestor: trustedAncestor
             ) {
-            case .removed, .absent, .refused: break
-            case .failed: failed.append(entry)
+            case .removed, .absent: break
+            case .refused: result.refused.append(entry)
+            case .failed: result.failed.append(entry)
             }
         }
-        try? write(Array(Set(failed + unverified)).sorted())
-        return failed
+        try? write(result.pending)
+        return result
     }
 
     /// Listed entries that are neither a valid relative entry nor a legacy
@@ -131,7 +158,8 @@ struct PendingFileCleanup: Sendable {
         case removed
         case absent
         /// Not a regular file (a link, a folder, a device), an unexpected
-        /// name, or the folder itself is a link: left alone.
+        /// name, or a folder on the way is a link: left alone, and the entry
+        /// stays pending.
         case refused
         case failed(Int32)
     }
