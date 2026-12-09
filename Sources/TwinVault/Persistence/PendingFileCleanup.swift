@@ -7,6 +7,14 @@ import Foundation
 /// data: they are listed in a small local file and removed on a later try
 /// (every launch and every deletion) instead of being forgotten.
 ///
+/// The same file holds the deletion plans of the two-phase deletion
+/// (`DeletionPlan`, see `AppModel.deleteMeeting`): a meeting's files are
+/// written down before the meeting leaves the database, so they are never
+/// forgotten if the app quits halfway. Format 1 is the bare JSON list of
+/// entries; format 2 is `{"version": 2, "entries": [...], "plans": [...]}`,
+/// written only while there are plans. Both are read; an unreadable file is
+/// never rewritten.
+///
 /// The list file is not trusted, and neither is the content of the vault:
 /// - entries are stored **relative**, as `<folder>/<name>` (for example
 ///   `audio/x.m4a`), where `<folder>` is the last component of one of the
@@ -59,16 +67,131 @@ struct PendingFileCleanup: Sendable {
         }
     }
 
-    func loadState() -> LoadState {
+    // MARK: Deletion plans (two-phase deletion)
+
+    /// A deletion in progress, written before the meeting leaves the
+    /// database so its files are never forgotten, even if the app quits
+    /// halfway. `paths` are relative entries (`audio/x.m4a`,
+    /// `scripts/<id>.json`).
+    struct DeletionPlan: Codable, Equatable, Sendable {
+        enum State: String, Codable, Sendable {
+            /// Written before the Trash copy and the database deletion.
+            case prepared
+            /// The meeting is out of the database.
+            case committed
+        }
+
+        let meetingID: UUID
+        var paths: [String]
+        var state: State
+    }
+
+    /// The whole record: entries waiting to be removed and deletion plans.
+    struct Record: Equatable, Sendable {
+        var entries: [String] = []
+        var plans: [DeletionPlan] = []
+    }
+
+    enum RecordState: Equatable, Sendable {
+        case missing
+        case record(Record)
+        case unreadable
+    }
+
+    /// Format 2 (written only while there are plans); format 1 is the bare
+    /// list of entries, still read and still written when there are no
+    /// plans, so older versions of the app keep reading it.
+    private struct StoredRecordV2: Codable {
+        let version: Int
+        let entries: [String]
+        let plans: [DeletionPlan]
+    }
+
+    func loadRecord() -> RecordState {
         // Only a definite "no such file" means nothing is pending; any other
         // failure (no permission on the file or its folder, I/O) is unknown.
         var info = stat()
         if lstat(storeURL.path, &info) != 0 {
             return errno == ENOENT ? .missing : .unreadable
         }
-        guard let data = try? Data(contentsOf: storeURL),
-              let entries = try? JSONDecoder().decode([String].self, from: data) else { return .unreadable }
-        return .entries(entries)
+        guard let data = try? Data(contentsOf: storeURL) else { return .unreadable }
+        if let entries = try? JSONDecoder().decode([String].self, from: data) {
+            return .record(Record(entries: entries))
+        }
+        if let stored = try? JSONDecoder().decode(StoredRecordV2.self, from: data), stored.version == 2 {
+            return .record(Record(entries: stored.entries, plans: stored.plans))
+        }
+        return .unreadable
+    }
+
+    func loadState() -> LoadState {
+        switch loadRecord() {
+        case .missing: .missing
+        case .record(let record): .entries(record.entries)
+        case .unreadable: .unreadable
+        }
+    }
+
+    /// The deletion plans in the record (none if missing or unreadable).
+    func plans() -> [DeletionPlan] {
+        if case .record(let record) = loadRecord() { return record.plans }
+        return []
+    }
+
+    /// Phase 1: records the plan to delete `meetingID` and remove `urls`
+    /// (those inside an allowed folder; others are never removed). Throws,
+    /// writing nothing, if the record is unreadable or cannot be written:
+    /// then nothing may be deleted.
+    func prepareDeletion(meetingID: UUID, urls: [URL]) throws {
+        try modify { record in
+            record.plans.removeAll { $0.meetingID == meetingID }
+            let paths = Array(Set(urls.compactMap(relativeEntry(for:)))).sorted()
+            record.plans.append(DeletionPlan(meetingID: meetingID, paths: paths, state: .prepared))
+        }
+    }
+
+    /// Phase 2: the meeting is out of the database.
+    func commitDeletion(meetingID: UUID) throws {
+        try modify { record in
+            for index in record.plans.indices where record.plans[index].meetingID == meetingID {
+                record.plans[index].state = .committed
+            }
+        }
+    }
+
+    /// Last phase: drops the plan and lists `failed` (files that could not
+    /// be removed) as pending entries, in one write.
+    func finishDeletion(meetingID: UUID, failed: [URL]) throws {
+        try modify { record in
+            record.plans.removeAll { $0.meetingID == meetingID }
+            record.entries = Array(Set(record.entries + failed.compactMap(relativeEntry(for:)))).sorted()
+        }
+    }
+
+    /// Drops the plan without touching any file (the meeting still exists).
+    func cancelDeletion(meetingID: UUID) throws {
+        try modify { record in record.plans.removeAll { $0.meetingID == meetingID } }
+    }
+
+    /// Recovery of a plan whose meeting is no longer in the database: its
+    /// paths become pending entries, removed by the next retry.
+    func resumeDeletion(meetingID: UUID) throws {
+        try modify { record in
+            let paths = record.plans.filter { $0.meetingID == meetingID }.flatMap(\.paths)
+            record.plans.removeAll { $0.meetingID == meetingID }
+            record.entries = Array(Set(record.entries + paths)).sorted()
+        }
+    }
+
+    private func modify(_ change: (inout Record) -> Void) throws {
+        var record: Record
+        switch loadRecord() {
+        case .missing: record = Record()
+        case .record(let existing): record = existing
+        case .unreadable: throw RecordError.unreadableRecord
+        }
+        change(&record)
+        try write(record)
     }
 
     /// Relative entries (`audio/x.m4a`) still waiting to be removed; empty
@@ -94,13 +217,7 @@ struct PendingFileCleanup: Sendable {
     /// overwrite the paths it holds.
     func record(_ urls: [URL]) throws {
         let accepted = urls.compactMap(relativeEntry(for:))
-        let existing: [String]
-        switch loadState() {
-        case .missing: existing = []
-        case .entries(let entries): existing = entries
-        case .unreadable: throw RecordError.unreadableRecord
-        }
-        try write(Array(Set(existing + accepted)).sorted())
+        try modify { record in record.entries = Array(Set(record.entries + accepted)).sorted() }
     }
 
     /// What is still pending after a retry, by reason. Every entry here
@@ -143,9 +260,12 @@ struct PendingFileCleanup: Sendable {
     func retryReport() -> RetryResult {
         var result = RetryResult()
         let stored: [String]
-        switch loadState() {
+        let plans: [DeletionPlan]
+        switch loadRecord() {
         case .missing: return result
-        case .entries(let entries): stored = entries
+        case .record(let record):
+            stored = record.entries
+            plans = record.plans
         case .unreadable:
             // Unknown content: neither acted upon nor rewritten.
             result.unreadable = true
@@ -165,7 +285,8 @@ struct PendingFileCleanup: Sendable {
             case .failed: result.failed.append(entry)
             }
         }
-        try? write(result.pending)
+        // Plans are left as they are: they belong to deletions in progress.
+        try? write(Record(entries: result.pending, plans: plans))
         return result
     }
 
@@ -269,8 +390,10 @@ struct PendingFileCleanup: Sendable {
         return .removed
     }
 
-    private func write(_ entries: [String]) throws {
-        if entries.isEmpty {
+    /// Atomic write. Nothing left: the file is removed. No plans: format 1
+    /// (the bare list). Otherwise format 2.
+    private func write(_ record: Record) throws {
+        if record.entries.isEmpty && record.plans.isEmpty {
             if FileManager.default.fileExists(atPath: storeURL.path) {
                 try FileManager.default.removeItem(at: storeURL)
             }
@@ -279,7 +402,10 @@ struct PendingFileCleanup: Sendable {
         try FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        try JSONEncoder().encode(entries).write(to: storeURL, options: .atomic)
+        let data = record.plans.isEmpty
+            ? try JSONEncoder().encode(record.entries)
+            : try JSONEncoder().encode(StoredRecordV2(version: 2, entries: record.entries, plans: record.plans))
+        try data.write(to: storeURL, options: .atomic)
     }
 }
 

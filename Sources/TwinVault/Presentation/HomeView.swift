@@ -240,7 +240,7 @@ struct HomeView: View {
                         Label(
                             model.pendingFileCleanupUnreadable
                                 ? "Borrado incompleto: el registro de limpieza no se puede leer y puede haber archivos de reuniones borradas en el Mac."
-                                : "Borrado incompleto: quedan \(model.pendingFileCleanupPaths.count + model.unrecordedFileCleanupPaths.count) archivo(s) de reuniones borradas en el Mac.",
+                                : "Borrado incompleto: quedan \(model.pendingFileCleanupPaths.count) archivo(s) de reuniones borradas en el Mac.",
                             systemImage: "exclamationmark.triangle"
                         )
                         .foregroundStyle(.orange)

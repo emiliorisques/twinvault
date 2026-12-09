@@ -132,12 +132,42 @@ final class AppModel {
     /// The cleanup list exists but cannot be read: which files remain is
     /// unknown, so the deletion counts as incomplete.
     private(set) var pendingFileCleanupUnreadable = false
-    /// Leftovers of a deletion in this session that could not be added to
-    /// the cleanup list (it was unreadable or could not be written). Kept in
-    /// memory so the notice shows them; the owner was told their paths.
-    private(set) var unrecordedFileCleanupPaths: [String] = []
-    var hasIncompleteDeletion: Bool {
-        pendingFileCleanupUnreadable || !pendingFileCleanupPaths.isEmpty || !unrecordedFileCleanupPaths.isEmpty
+    var hasIncompleteDeletion: Bool { pendingFileCleanupUnreadable || !pendingFileCleanupPaths.isEmpty }
+
+    /// Points of `deleteMeeting` after which the app could quit.
+    enum DeletionPhase: Equatable, Sendable {
+        case prepared, trashed, deletedFromDatabase, committed, removedFile
+    }
+
+    /// Test seam: called after each phase of a deletion; returning true
+    /// stops the deletion right there, as if the app had quit. Always nil in
+    /// the app.
+    var deletionInterruption: (@MainActor (DeletionPhase) -> Bool)?
+
+    private func interrupted(_ phase: DeletionPhase) -> Bool {
+        deletionInterruption?(phase) ?? false
+    }
+
+    /// Finishes or cancels deletion plans left by a deletion that did not
+    /// end (the app quit halfway). A plan whose meeting is still stored is
+    /// cancelled and no file is touched, whatever its state (a `committed`
+    /// plan with its meeting still there is not expected, and files of an
+    /// existing meeting are never removed). A plan whose meeting is gone
+    /// becomes pending entries, removed by the next retry. Plans of
+    /// deletions running now are left alone. Runs at launch and before each
+    /// deletion.
+    func recoverPendingDeletions() async {
+        let cleanup = pendingFileCleanup
+        for plan in cleanup.plans() where !deletingMeetingIDs.contains(plan.meetingID) {
+            let exists: Bool
+            do { exists = try await repository.meeting(id: plan.meetingID) != nil } catch { continue }
+            guard !deletingMeetingIDs.contains(plan.meetingID) else { continue }
+            if exists {
+                try? cleanup.cancelDeletion(meetingID: plan.meetingID)
+            } else {
+                try? cleanup.resumeDeletion(meetingID: plan.meetingID)
+            }
+        }
     }
 
     private var pendingFileCleanup: PendingFileCleanup {
@@ -416,6 +446,7 @@ final class AppModel {
         reloadTemplates()
         if !pendingCleanupRetried {
             pendingCleanupRetried = true
+            await recoverPendingDeletions()
             retryPendingFileCleanup()
         }
         await refreshUpcomingEvents()
@@ -1274,10 +1305,46 @@ final class AppModel {
         }
         guard let meeting = stored ?? meetings.first(where: { $0.id == meetingID }) else { return }
         let files = FileManager.default
+        await recoverPendingDeletions()
         retryPendingFileCleanup()
+
+        // Order of a deletion (each step is durable before the next one):
+        // 0. the cleanup record must be readable, or nothing is deleted;
+        // 1. a `prepared` plan (meeting id and its files) is written to it;
+        // 2. a copy goes to the Trash;
+        // 3. the meeting leaves the database;
+        // 4. the plan is marked `committed`;
+        // 5. the files are removed; the plan is dropped and what could not be
+        //    removed stays listed as pending.
+        // If the app quits anywhere, `recoverPendingDeletions()` cancels the
+        // plan (meeting still stored; at most a duplicate copy stays in the
+        // Trash) or finishes the cleanup (meeting gone).
+        let cleanup = pendingFileCleanup
+        if cleanup.loadRecord() == .unreadable {
+            pendingFileCleanupUnreadable = true
+            errorMessage = "No se ha borrado nada: el registro de limpieza (\(cleanup.storeURL.path)) no se puede leer, "
+                + "así que no se podría anotar qué archivos quedan. Revísalo o apártalo e inténtalo de nuevo."
+            return
+        }
+
         // Everything personal that lives outside the database: audio files
         // and the script notes sidecar (`scripts/<id>.json`).
         var leftovers: [URL] = []
+        for recording in meeting.audioRecordings {
+            // Already gone, or a reference outside the audio folder that is
+            // never touched: nothing to copy or remove.
+            if let url = try? validatedAudioURL(for: recording) { leftovers.append(url) }
+        }
+        if let paths = vaultPaths {
+            let script = MeetingScriptStore.progressURL(paths, meetingID: meeting.id)
+            if files.fileExists(atPath: script.path) { leftovers.append(script) }
+        }
+        do { try cleanup.prepareDeletion(meetingID: meetingID, urls: leftovers) } catch {
+            errorMessage = "No se ha borrado nada: no se ha podido anotar el plan de borrado. \(error.localizedDescription)"
+            return
+        }
+        if interrupted(.prepared) { return }
+
         do {
             let staging = files.temporaryDirectory.appending(path: "TwinVault-\(UUID().uuidString)")
             defer {
@@ -1296,33 +1363,27 @@ final class AppModel {
             if let source = meeting.importedSource {
                 try encoder.encode(source).write(to: folder.appending(path: "origen-importado.json"))
             }
-            for recording in meeting.audioRecordings {
-                let url: URL
-                do { url = try validatedAudioURL(for: recording) } catch {
-                    // Already gone, or a reference outside the audio folder
-                    // that is never touched: nothing to copy or remove.
-                    continue
-                }
-                try files.copyItem(at: url, to: folder.appending(path: url.lastPathComponent))
-                leftovers.append(url)
-            }
-            if let paths = vaultPaths {
-                let script = MeetingScriptStore.progressURL(paths, meetingID: meeting.id)
-                if files.fileExists(atPath: script.path) {
-                    try files.copyItem(at: script, to: folder.appending(path: "guion.json"))
-                    leftovers.append(script)
-                }
+            for url in leftovers {
+                let name = url.pathExtension == "json" && url.deletingLastPathComponent().lastPathComponent == "scripts"
+                    ? "guion.json" : url.lastPathComponent
+                try files.copyItem(at: url, to: folder.appending(path: name))
             }
             try fileOperations.trashItem(folder)
+            if interrupted(.trashed) { return }
             try await repository.delete(id: meetingID)
             deletedMeetingIDs.insert(meetingID)
         } catch {
+            try? cleanup.cancelDeletion(meetingID: meetingID)
             errorMessage = "No se ha borrado nada: \(error.localizedDescription)"
             return
         }
+        if interrupted(.deletedFromDatabase) { return }
+        // If this write fails the plan stays `prepared`; with the meeting
+        // gone, recovery still finishes the cleanup.
+        try? cleanup.commitDeletion(meetingID: meetingID)
+        if interrupted(.committed) { return }
 
-        // The meeting is deleted and its copy is in the Trash. Remove the
-        // vault files one by one; whatever fails is recorded and retried.
+        // Remove the vault files one by one; whatever fails stays pending.
         var failed: [URL] = []
         var failures: [String] = []
         for url in leftovers {
@@ -1330,23 +1391,19 @@ final class AppModel {
                 failed.append(url)
                 failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
+            if interrupted(.removedFile) { return }
         }
+        var recordNote = ""
+        do { try cleanup.finishDeletion(meetingID: meetingID, failed: failed) } catch {
+            // The plan is still in the record: the next launch or deletion
+            // finishes it, failed files included.
+            recordNote = "El plan de borrado sigue anotado y se completará al abrir TwinVault o en el próximo borrado. "
+        }
+        refreshPendingFileCleanup(cleanup)
         if !failed.isEmpty {
-            // The deletion goes on even if the leftovers cannot be recorded:
-            // the meeting is already out of the database and its copy is in
-            // the Trash, so there is nothing to roll back. What matters is
-            // that the owner is told which files remain.
-            let cleanup = pendingFileCleanup
-            var retryNote = "Se volverá a intentar al abrir TwinVault y en el próximo borrado. "
-            do { try cleanup.record(failed) } catch {
-                let paths = failed.map { $0.standardizedFileURL.path }
-                unrecordedFileCleanupPaths = Array(Set(unrecordedFileCleanupPaths + paths)).sorted()
-                retryNote = "El registro de limpieza no está completo y no se reintentará solo: "
-                    + "\(error.localizedDescription) Bórralos a mano: \(paths.joined(separator: ", ")). "
-            }
-            refreshPendingFileCleanup(cleanup)
             errorMessage = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
-                + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. " + retryNote
+                + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. "
+                + "Se volverá a intentar al abrir TwinVault y en el próximo borrado. " + recordNote
                 + failures.joined(separator: " ")
         }
         await load()

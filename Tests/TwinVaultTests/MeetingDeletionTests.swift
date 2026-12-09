@@ -635,15 +635,15 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertTrue(model.pendingFileCleanupUnreadable)
         XCTAssertTrue(fm.fileExists(atPath: old.path), "nothing acted upon")
 
-        // A later deletion whose audio cannot be removed.
+        // A later deletion is blocked: the cleanup record cannot be read.
         await model.deleteMeeting(meetingID: meeting.id)
-        XCTAssertFalse(model.meetings.contains { $0.id == meeting.id }, "the deletion itself goes on")
+        XCTAssertTrue(model.meetings.contains { $0.id == meeting.id }, "the deletion is blocked")
         XCTAssertEqual(try storedBytes(), bytes, "a later deletion does not overwrite the record")
         XCTAssertTrue(model.hasIncompleteDeletion)
-        XCTAssertEqual(model.unrecordedFileCleanupPaths, [audio.standardizedFileURL.path])
+        XCTAssertTrue(fm.fileExists(atPath: audio.path) && fm.fileExists(atPath: MeetingScriptStore.progressURL(paths, meetingID: meeting.id).path), "audio and script untouched")
         let message = try XCTUnwrap(model.errorMessage)
-        XCTAssertTrue(message.contains("registro de limpieza no está completo"), message)
-        XCTAssertTrue(message.contains(audio.standardizedFileURL.path), "the owner is told which file remains")
+        XCTAssertTrue(message.localizedCaseInsensitiveContains("no se ha borrado nada"), message)
+        XCTAssertTrue(message.contains("registro de limpieza") && message.contains("no se puede leer"), "the message names the unreadable record")
         XCTAssertTrue(fm.fileExists(atPath: audio.path))
     }
 
@@ -665,6 +665,217 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         )
         XCTAssertEqual(cleanup.loadState(), .missing)
         XCTAssertTrue(cleanup.retryReport().isEmpty)
+    }
+
+    // MARK: Two-phase deletion (Codex r9 P1)
+
+    private struct DeletionFixture {
+        let repository: DeletionTestRepository
+        let model: AppModel
+        let meeting: Meeting
+        let audio: URL
+        let script: URL
+    }
+
+    private func fileOperations() -> MeetingFileOperations {
+        let trash = self.trash
+        return MeetingFileOperations(
+            trashItem: { url in
+                try FileManager.default.moveItem(at: url, to: trash.appending(path: "\(UUID().uuidString)-\(url.lastPathComponent)"))
+            },
+            removeItem: { try FileManager.default.removeItem(at: $0) }
+        )
+    }
+
+    private func makeModel(_ repository: DeletionTestRepository) -> AppModel {
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        model.fileOperations = fileOperations()
+        return model
+    }
+
+    private func addMeeting(to repository: DeletionTestRepository, title: String) async throws -> (Meeting, URL, URL) {
+        let id = UUID()
+        let recording = AudioRecordingReference(meetingID: id, relativePath: "\(id)-mic.m4a")
+        let audio = paths.audioDirectory.appending(path: recording.relativePath)
+        try Data("audio".utf8).write(to: audio)
+        let meeting = Meeting(id: id, title: title, audioRecordings: [recording], status: .completed)
+        let script = MeetingScriptStore.progressURL(paths, meetingID: id)
+        try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"notas": "privadas"}"#.utf8).write(to: script)
+        await repository.save(meeting)
+        return (meeting, audio, script)
+    }
+
+    private func deletionFixture() async throws -> DeletionFixture {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, script) = try await addMeeting(to: repository, title: "Plan")
+        let model = makeModel(repository)
+        await model.load()
+        return DeletionFixture(repository: repository, model: model, meeting: meeting, audio: audio, script: script)
+    }
+
+    private var record: PendingFileCleanup {
+        PendingFileCleanup(
+            storeURL: root.appending(path: "pending-cleanup.json"),
+            allowedDirectories: [paths.audioDirectory, paths.root.appending(path: "scripts")]
+        )
+    }
+
+    /// Deletes with the app "quitting" right after `phase`, checks the
+    /// durable state left behind, then relaunches on the same database and
+    /// vault and returns the relaunched model.
+    private func interruptedDeletion(
+        at phase: AppModel.DeletionPhase,
+        expectedState: PendingFileCleanup.DeletionPlan.State,
+        meetingStillStored: Bool
+    ) async throws -> (DeletionFixture, AppModel) {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == phase }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        let plans = record.plans()
+        XCTAssertEqual(plans.map(\.meetingID), [fixture.meeting.id], "\(phase)")
+        XCTAssertEqual(plans.first?.state, expectedState, "\(phase)")
+        XCTAssertEqual(
+            Set(plans.first?.paths ?? []),
+            ["audio/\(fixture.audio.lastPathComponent)", "scripts/\(fixture.meeting.id.uuidString).json"]
+        )
+        let stored = await fixture.repository.meeting(id: fixture.meeting.id)
+        XCTAssertEqual(stored != nil, meetingStillStored, "\(phase)")
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+        XCTAssertTrue(record.plans().isEmpty, "the plan is resolved at launch")
+        return (fixture, relaunched)
+    }
+
+    func testInterruptedAfterPreparedCancelsThePlanAndKeepsEverything() async throws {
+        let (fixture, relaunched) = try await interruptedDeletion(
+            at: .prepared, expectedState: .prepared, meetingStillStored: true
+        )
+        XCTAssertTrue(relaunched.meetings.contains { $0.id == fixture.meeting.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
+    }
+
+    func testInterruptedAfterTheTrashCopyCancelsThePlanAndKeepsEverything() async throws {
+        let (fixture, relaunched) = try await interruptedDeletion(
+            at: .trashed, expectedState: .prepared, meetingStillStored: true
+        )
+        XCTAssertTrue(relaunched.meetings.contains { $0.id == fixture.meeting.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trash.path).count, 1, "a spare copy in the Trash")
+    }
+
+    func testInterruptedAfterTheDatabaseDeletionFinishesTheCleanupAtLaunch() async throws {
+        let (fixture, relaunched) = try await interruptedDeletion(
+            at: .deletedFromDatabase, expectedState: .prepared, meetingStillStored: false
+        )
+        XCTAssertFalse(relaunched.meetings.contains { $0.id == fixture.meeting.id })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
+    }
+
+    func testInterruptedAfterCommittedFinishesTheCleanupAtLaunch() async throws {
+        let (fixture, relaunched) = try await interruptedDeletion(
+            at: .committed, expectedState: .committed, meetingStillStored: false
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
+    }
+
+    func testInterruptedHalfwayThroughTheFilesFinishesTheCleanupAtLaunch() async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .removedFile }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.audio.path), "the first file was removed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path), "the second was not")
+        XCTAssertEqual(record.plans().map(\.state), [.committed])
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
+    }
+
+    /// Recovery also runs before each deletion, not only at launch.
+    func testTheNextDeletionFinishesAnInterruptedOne() async throws {
+        let fixture = try await deletionFixture()
+        let (other, otherAudio, otherScript) = try await addMeeting(to: fixture.repository, title: "Otra")
+        await fixture.model.load()
+        fixture.model.deletionInterruption = { $0 == .committed }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+
+        fixture.model.deletionInterruption = nil
+        await fixture.model.deleteMeeting(meetingID: other.id)
+        for file in [fixture.audio, fixture.script, otherAudio, otherScript] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), file.lastPathComponent)
+        }
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertFalse(fixture.model.hasIncompleteDeletion)
+    }
+
+    /// A completed deletion leaves no plan and no record.
+    func testCompletedDeletionLeavesNoPlan() async throws {
+        let fixture = try await deletionFixture()
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        XCTAssertNil(fixture.model.errorMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
+    }
+
+    /// An unreadable record blocks the deletion before the database is
+    /// touched: the meeting, its files and the Trash are as before.
+    func testUnreadableRecordBlocksTheDeletionAndLeavesTheMeetingIntact() async throws {
+        let fixture = try await deletionFixture()
+        let bytes = Data("{roto".utf8)
+        try bytes.write(to: record.storeURL)
+
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        let stored = await fixture.repository.meeting(id: fixture.meeting.id)
+        XCTAssertNotNil(stored, "still in the database")
+        XCTAssertTrue(fixture.model.meetings.contains { $0.id == fixture.meeting.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trash.path), [], "no copy in the Trash")
+        XCTAssertEqual(try Data(contentsOf: record.storeURL), bytes)
+        XCTAssertTrue(fixture.model.hasIncompleteDeletion)
+        XCTAssertTrue(fixture.model.errorMessage?.hasPrefix("No se ha borrado nada") == true)
+    }
+
+    /// Format 1 (bare list) is read; format 2 is written only while there are
+    /// plans, then the file goes back to format 1.
+    func testRecordFormatsOneAndTwo() throws {
+        let store = root.appending(path: "pending-formats.json")
+        let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
+        try JSONEncoder().encode(["audio/viejo.m4a"]).write(to: store)
+        XCTAssertEqual(cleanup.loadRecord(), .record(.init(entries: ["audio/viejo.m4a"])))
+
+        let id = UUID()
+        try cleanup.prepareDeletion(meetingID: id, urls: [paths.audioDirectory.appending(path: "nuevo.m4a")])
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: store)) as? [String: Any]
+        XCTAssertEqual(raw?["version"] as? Int, 2)
+        XCTAssertEqual(cleanup.load(), ["audio/viejo.m4a"], "entries still read")
+        XCTAssertEqual(cleanup.plans().first?.paths, ["audio/nuevo.m4a"])
+
+        try cleanup.cancelDeletion(meetingID: id)
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: store)), ["audio/viejo.m4a"])
     }
 
     /// Control: the same depth with real folders is removed through the chain.
