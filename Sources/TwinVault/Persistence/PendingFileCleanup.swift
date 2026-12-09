@@ -79,11 +79,44 @@ struct PendingFileCleanup: Sendable {
             case prepared
             /// The meeting is out of the database.
             case committed
+            /// Recovered, but these files are no longer the ones the deleted
+            /// meeting had (replaced since): never removed, kept listed and
+            /// shown so the owner decides.
+            case held
         }
 
         let meetingID: UUID
         var paths: [String]
         var state: State
+        /// Identity of the deleted instance: its recording ids and, per
+        /// file, a fingerprint taken when the plan was written. Absent in
+        /// plans written before they existed.
+        var recordingIDs: [UUID]?
+        var files: [FileFingerprint]?
+
+        func fingerprint(for path: String) -> FileFingerprint? {
+            files?.first { $0.path == path }
+        }
+    }
+
+    /// A file's identity (device, inode, size, modification time), read
+    /// without following links.
+    struct FileFingerprint: Codable, Equatable, Sendable {
+        let path: String
+        let device: Int64
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init(path: String, _ info: stat) {
+            self.path = path
+            device = Int64(info.st_dev)
+            inode = UInt64(info.st_ino)
+            size = Int64(info.st_size)
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        }
     }
 
     /// The whole record: entries waiting to be removed and deletion plans.
@@ -142,12 +175,40 @@ struct PendingFileCleanup: Sendable {
     /// (those inside an allowed folder; others are never removed). Throws,
     /// writing nothing, if the record is unreadable or cannot be written:
     /// then nothing may be deleted.
-    func prepareDeletion(meetingID: UUID, urls: [URL]) throws {
+    /// `recordingIDs` and a fingerprint of each file identify the instance
+    /// being deleted (see `isSameInstance` and `resumeDeletion`).
+    func prepareDeletion(meetingID: UUID, recordingIDs: [UUID] = [], urls: [URL]) throws {
+        let paths = Array(Set(urls.compactMap(relativeEntry(for:)))).sorted()
+        let files = paths.compactMap(fingerprint(of:))
         try modify { record in
             record.plans.removeAll { $0.meetingID == meetingID }
-            let paths = Array(Set(urls.compactMap(relativeEntry(for:)))).sorted()
-            record.plans.append(DeletionPlan(meetingID: meetingID, paths: paths, state: .prepared))
+            record.plans.append(DeletionPlan(
+                meetingID: meetingID, paths: paths, state: .prepared, recordingIDs: recordingIDs, files: files
+            ))
         }
+    }
+
+    /// The current fingerprint of a relative entry, reached without
+    /// following links; nil if absent or not a regular file.
+    func fingerprint(of entry: String) -> FileFingerprint? {
+        guard let (folder, name) = parse(entry),
+              case .success(let descriptor) = Self.openFolder(folder, trustedAncestor: trustedAncestor) else { return nil }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        return FileFingerprint(path: entry, info)
+    }
+
+    /// Whether a stored meeting is the very instance the plan was written
+    /// for: same recording ids, and every file still exactly the original.
+    /// Plans written before identities existed count as the same instance
+    /// (the previous behaviour: cancel, never remove).
+    func isSameInstance(_ plan: DeletionPlan, recordingIDs: [UUID]) -> Bool {
+        guard let planRecordings = plan.recordingIDs, let files = plan.files else { return true }
+        guard Set(planRecordings) == Set(recordingIDs) else { return false }
+        return files.allSatisfy { fingerprint(of: $0.path) == $0 }
     }
 
     /// Phase 2: the meeting is out of the database.
@@ -173,13 +234,53 @@ struct PendingFileCleanup: Sendable {
         try modify { record in record.plans.removeAll { $0.meetingID == meetingID } }
     }
 
-    /// Recovery of a plan whose meeting is no longer in the database: its
-    /// paths become pending entries, removed by the next retry.
+    /// Finishes the plan of a deleted instance (its meeting is gone, or was
+    /// replaced by another one with the same id). Each file is removed only
+    /// if it is still exactly the original (same fingerprint); a replaced
+    /// file is never removed and the plan keeps it as `held`. Refused or
+    /// failed removals become pending entries. A plan without fingerprints
+    /// (older format) has its paths listed as pending entries, as before.
     func resumeDeletion(meetingID: UUID) throws {
+        guard case .record(let current) = loadRecord() else {
+            throw RecordError.unreadableRecord
+        }
+        guard let plan = current.plans.first(where: { $0.meetingID == meetingID }) else { return }
+        var pending: [String] = []
+        var held: [String] = []
+        if plan.files == nil {
+            pending = plan.paths
+        } else {
+            for path in plan.paths {
+                guard let expected = plan.fingerprint(for: path), let (folder, name) = parse(path) else {
+                    held.append(path)
+                    continue
+                }
+                switch Self.removeRegularFile(
+                    named: name, in: folder, allowedExtensions: allowedExtensions,
+                    trustedAncestor: trustedAncestor, expected: expected
+                ) {
+                case .removed, .absent: break
+                case .changed: held.append(path)
+                case .refused, .failed: pending.append(path)
+                }
+            }
+        }
         try modify { record in
-            let paths = record.plans.filter { $0.meetingID == meetingID }.flatMap(\.paths)
             record.plans.removeAll { $0.meetingID == meetingID }
-            record.entries = Array(Set(record.entries + paths)).sorted()
+            if !held.isEmpty {
+                record.plans.append(DeletionPlan(
+                    meetingID: meetingID, paths: held, state: .held,
+                    recordingIDs: plan.recordingIDs, files: plan.files?.filter { held.contains($0.path) }
+                ))
+            }
+            record.entries = Array(Set(record.entries + pending)).sorted()
+        }
+    }
+
+    /// Files kept by `held` plans, as (unresolved) absolute paths.
+    func heldDisplayPaths() -> [String] {
+        plans().filter { $0.state == .held }.flatMap(\.paths).map { entry in
+            parse(entry).map { $0.folder.appending(path: $0.name).standardizedFileURL.path } ?? entry
         }
     }
 
@@ -281,7 +382,7 @@ struct PendingFileCleanup: Sendable {
                 named: name, in: folder, allowedExtensions: allowedExtensions, trustedAncestor: trustedAncestor
             ) {
             case .removed, .absent: break
-            case .refused: result.refused.append(entry)
+            case .refused, .changed: result.refused.append(entry)
             case .failed: result.failed.append(entry)
             }
         }
@@ -336,6 +437,8 @@ struct PendingFileCleanup: Sendable {
         /// name, or a folder on the way is a link: left alone, and the entry
         /// stays pending.
         case refused
+        /// Not the expected file any more (another inode, size or date).
+        case changed
         case failed(Int32)
     }
 
@@ -347,10 +450,35 @@ struct PendingFileCleanup: Sendable {
         named name: String,
         in directory: URL,
         allowedExtensions: Set<String> = defaultExtensions,
-        trustedAncestor: URL? = nil
+        trustedAncestor: URL? = nil,
+        expected: FileFingerprint? = nil
     ) -> RemovalOutcome {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
               allowedExtensions.contains((name as NSString).pathExtension.lowercased()) else { return .refused }
+        let descriptor: Int32
+        switch openFolder(directory, trustedAncestor: trustedAncestor) {
+        case .success(let opened): descriptor = opened
+        case .failure(let outcome): return outcome.value
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT ? .absent : .failed(errno)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { return .refused }
+        if let expected, FileFingerprint(path: expected.path, info) != expected { return .changed }
+        guard unlinkat(descriptor, name, 0) == 0 else {
+            return errno == ENOENT ? .absent : .failed(errno)
+        }
+        return .removed
+    }
+
+    private struct OutcomeError: Error { let value: RemovalOutcome }
+
+    /// Opens `directory` from the trusted ancestor (default: the folder's
+    /// grandparent, i.e. the vault's parent), every folder on the way with
+    /// `O_NOFOLLOW`. The caller closes the descriptor.
+    private static func openFolder(_ directory: URL, trustedAncestor: URL?) -> Result<Int32, OutcomeError> {
         let folder = directory.standardizedFileURL
         let ancestor = (trustedAncestor ?? folder.deletingLastPathComponent().deletingLastPathComponent())
             .standardizedFileURL
@@ -359,35 +487,30 @@ struct PendingFileCleanup: Sendable {
         let ancestorPath = ancestor.path.trimmingTrailingSlash
         let folderPath = folder.path.trimmingTrailingSlash
         let prefix = ancestorPath == "/" ? "/" : ancestorPath + "/"
-        guard folderPath.hasPrefix(prefix) else { return .refused }
+        guard folderPath.hasPrefix(prefix) else { return .failure(OutcomeError(value: .refused)) }
         let components = folderPath.dropFirst(prefix.count).split(separator: "/").map(String.init)
-        guard !components.isEmpty, !components.contains(where: { $0 == "." || $0 == ".." }) else { return .refused }
+        guard !components.isEmpty, !components.contains(where: { $0 == "." || $0 == ".." }) else {
+            return .failure(OutcomeError(value: .refused))
+        }
 
         var descriptor = open(ancestor.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard descriptor >= 0 else { return errno == ENOENT ? .absent : .failed(errno) }
+        guard descriptor >= 0 else {
+            return .failure(OutcomeError(value: errno == ENOENT ? .absent : .failed(errno)))
+        }
         for component in components {
             let next = openat(descriptor, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             let openError = errno
             close(descriptor)
             guard next >= 0 else {
                 switch openError {
-                case ENOENT: return .absent
-                case ELOOP, ENOTDIR: return .refused // a link or not a folder on the way
-                default: return .failed(openError)
+                case ENOENT: return .failure(OutcomeError(value: .absent))
+                case ELOOP, ENOTDIR: return .failure(OutcomeError(value: .refused)) // a link or not a folder on the way
+                default: return .failure(OutcomeError(value: .failed(openError)))
                 }
             }
             descriptor = next
         }
-        defer { close(descriptor) }
-        var info = stat()
-        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-            return errno == ENOENT ? .absent : .failed(errno)
-        }
-        guard (info.st_mode & S_IFMT) == S_IFREG else { return .refused }
-        guard unlinkat(descriptor, name, 0) == 0 else {
-            return errno == ENOENT ? .absent : .failed(errno)
-        }
-        return .removed
+        return .success(descriptor)
     }
 
     /// Atomic write. Nothing left: the file is removed. No plans: format 1

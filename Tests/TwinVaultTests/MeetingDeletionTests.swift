@@ -878,6 +878,155 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: store)), ["audio/viejo.m4a"])
     }
 
+    // MARK: Safe removal in a normal deletion (Codex r10 P1)
+
+    /// A normal deletion (default removal, nothing injected but the Trash)
+    /// in a vault whose `audio` or `scripts` folder is a link to an outside
+    /// folder: the outside file survives and stays pending with the notice.
+    private func assertLinkedFolderSurvivesNormalDeletion(linking folderName: String) async throws {
+        let fm = FileManager.default
+        let vault = root.appending(path: "vault-\(folderName)")
+        let external = root.appending(path: "fuera-\(folderName)")
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        let paths = VaultPaths(root: vault, trustedAncestor: root)
+        try fm.createSymbolicLink(at: vault.appending(path: folderName), withDestinationURL: external)
+        for name in ["audio", "scripts"] where name != folderName {
+            try fm.createDirectory(at: vault.appending(path: name), withIntermediateDirectories: true)
+        }
+
+        let repository = DeletionTestRepository()
+        let id = UUID()
+        let recording = AudioRecordingReference(meetingID: id, relativePath: "\(id)-mic.m4a")
+        let audio = paths.audioDirectory.appending(path: recording.relativePath)
+        try Data("audio".utf8).write(to: audio)
+        let script = MeetingScriptStore.progressURL(paths, meetingID: id)
+        try Data(#"{"notas": "privadas"}"#.utf8).write(to: script)
+        let outside = folderName == "audio"
+            ? external.appending(path: recording.relativePath)
+            : external.appending(path: "\(id.uuidString).json")
+        XCTAssertTrue(fm.fileExists(atPath: outside.path), "the file really lives outside")
+        await repository.save(Meeting(id: id, title: "Enlace", audioRecordings: [recording], status: .completed))
+
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        let trash = self.trash
+        model.fileOperations = MeetingFileOperations(trashItem: { url in
+            try FileManager.default.moveItem(at: url, to: trash.appending(path: url.lastPathComponent))
+        })
+        XCTAssertNil(model.fileOperations.removeItem, "the default, safe removal")
+        await model.load()
+
+        await model.deleteMeeting(meetingID: id)
+
+        XCTAssertFalse(model.meetings.contains { $0.id == id }, "the meeting is deleted")
+        XCTAssertTrue(fm.fileExists(atPath: outside.path), "the outside file survives")
+        let cleanup = PendingFileCleanup(
+            storeURL: vault.appending(path: "pending-cleanup.json"),
+            allowedDirectories: [paths.audioDirectory, vault.appending(path: "scripts")],
+            trustedAncestor: root
+        )
+        let entry = folderName == "audio" ? "audio/\(recording.relativePath)" : "scripts/\(id.uuidString).json"
+        XCTAssertEqual(cleanup.load(), [entry], "pending")
+        XCTAssertTrue(cleanup.plans().isEmpty)
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertTrue(model.errorMessage?.contains("no está completo") == true)
+        // The other file, in a real folder, is removed.
+        let other = folderName == "audio" ? script : audio
+        XCTAssertFalse(fm.fileExists(atPath: other.path))
+
+        // And the next launch refuses again without forgetting it.
+        model.retryPendingFileCleanup()
+        XCTAssertTrue(fm.fileExists(atPath: outside.path))
+        XCTAssertEqual(cleanup.load(), [entry])
+    }
+
+    func testNormalDeletionWithALinkedAudioFolderKeepsTheOutsideFile() async throws {
+        try await assertLinkedFolderSurvivesNormalDeletion(linking: "audio")
+    }
+
+    func testNormalDeletionWithALinkedScriptsFolderKeepsTheOutsideFile() async throws {
+        try await assertLinkedFolderSurvivesNormalDeletion(linking: "scripts")
+    }
+
+    // MARK: Identity of the deleted instance (Codex r10 P2)
+
+    func testRemovalWithAnExpectedFingerprintRefusesAReplacedFile() throws {
+        let file = paths.audioDirectory.appending(path: "huella.m4a")
+        try Data("original".utf8).write(to: file)
+        let cleanup = PendingFileCleanup(storeURL: root.appending(path: "p.json"), allowedDirectories: [paths.audioDirectory])
+        let original = try XCTUnwrap(cleanup.fingerprint(of: "audio/huella.m4a"))
+        try FileManager.default.removeItem(at: file)
+        try Data("sustituto".utf8).write(to: file)
+        XCTAssertEqual(
+            PendingFileCleanup.removeRegularFile(named: "huella.m4a", in: paths.audioDirectory, expected: original),
+            .changed
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let current = try XCTUnwrap(cleanup.fingerprint(of: "audio/huella.m4a"))
+        XCTAssertEqual(
+            PendingFileCleanup.removeRegularFile(named: "huella.m4a", in: paths.audioDirectory, expected: current),
+            .removed
+        )
+    }
+
+    /// The meeting was deleted, and before recovery another one with the same
+    /// UUID was imported. The plan is not cancelled: the original file that is
+    /// unchanged is removed; the one replaced since is kept, listed and shown.
+    func testReimportWithTheSameIDRemovesOnlyTheOriginalFiles() async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .deletedFromDatabase }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        XCTAssertNotNil(record.plans().first?.files)
+
+        // Re-import: same meeting id, another recording, its audio written at
+        // the same path (a new file). The script notes stay the original.
+        let newRecording = AudioRecordingReference(
+            meetingID: fixture.meeting.id, relativePath: fixture.audio.lastPathComponent
+        )
+        try FileManager.default.removeItem(at: fixture.audio)
+        try Data("audio reimportado".utf8).write(to: fixture.audio)
+        await fixture.repository.save(Meeting(
+            id: fixture.meeting.id, title: "Reimportada", audioRecordings: [newRecording], status: .completed
+        ))
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+
+        XCTAssertTrue(relaunched.meetings.contains { $0.id == fixture.meeting.id }, "the new meeting stays")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path), "the replaced file is not removed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path), "the unchanged original is removed")
+        let plans = record.plans()
+        XCTAssertEqual(plans.map(\.state), [.held])
+        XCTAssertEqual(plans.first?.paths, ["audio/\(fixture.audio.lastPathComponent)"])
+        XCTAssertTrue(relaunched.hasIncompleteDeletion, "shown to the owner")
+        XCTAssertEqual(relaunched.pendingFileCleanupPaths, [fixture.audio.standardizedFileURL.path])
+
+        // Held files are never removed by later retries or recoveries.
+        relaunched.retryPendingFileCleanup()
+        await relaunched.recoverPendingDeletions()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertEqual(record.plans().map(\.state), [.held])
+    }
+
+    /// Same id and same recordings, but a file differs: not the same instance,
+    /// so nothing replaced is removed.
+    func testSameIDWithAReplacedFileIsNotTheSameInstance() async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .prepared }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        let plan = try XCTUnwrap(record.plans().first)
+        XCTAssertTrue(record.isSameInstance(plan, recordingIDs: fixture.meeting.audioRecordings.map(\.id)))
+        XCTAssertFalse(record.isSameInstance(plan, recordingIDs: [UUID()]))
+        try FileManager.default.removeItem(at: fixture.script)
+        try Data("otro guion".utf8).write(to: fixture.script)
+        XCTAssertFalse(record.isSameInstance(plan, recordingIDs: fixture.meeting.audioRecordings.map(\.id)))
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default

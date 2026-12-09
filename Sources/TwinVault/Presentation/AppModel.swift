@@ -65,12 +65,31 @@ final class SendableFlag: @unchecked Sendable {
 /// File-system operations used when deleting a meeting.
 struct MeetingFileOperations: Sendable {
     var trashItem: @Sendable (URL) throws -> Void
-    var removeItem: @Sendable (URL) throws -> Void
+    /// `nil` (the app's default): the vault's files are removed with
+    /// `PendingFileCleanup.removeRegularFile`, from the trusted ancestor
+    /// without following links and only if each file is still the one the
+    /// deletion plan fingerprinted. Tests may replace it to simulate
+    /// failures.
+    var removeItem: (@Sendable (URL) throws -> Void)?
 
     static let system = MeetingFileOperations(
         trashItem: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
-        removeItem: { try FileManager.default.removeItem(at: $0) }
+        removeItem: nil
     )
+}
+
+/// A vault file the safe removal did not remove.
+struct SafeRemovalError: Error, LocalizedError {
+    let outcome: PendingFileCleanup.RemovalOutcome
+
+    var errorDescription: String? {
+        switch outcome {
+        case .refused: "no se ha borrado porque hay un enlace en su ruta o no es un archivo normal."
+        case .changed: "no se ha borrado porque ya no es el archivo de la reunión borrada."
+        case .failed(let code): "no se ha podido borrar (\(String(cString: strerror(code))))."
+        case .removed, .absent: "borrado."
+        }
+    }
 }
 
 enum RecordingChannelStatus: Equatable {
@@ -149,22 +168,25 @@ final class AppModel {
     }
 
     /// Finishes or cancels deletion plans left by a deletion that did not
-    /// end (the app quit halfway). A plan whose meeting is still stored is
-    /// cancelled and no file is touched, whatever its state (a `committed`
-    /// plan with its meeting still there is not expected, and files of an
-    /// existing meeting are never removed). A plan whose meeting is gone
-    /// becomes pending entries, removed by the next retry. Plans of
+    /// end (the app quit halfway). A plan is cancelled, touching no file,
+    /// only when the stored meeting is the very instance it was written for
+    /// (same recording ids, every file unchanged). Otherwise (the meeting is
+    /// gone, or another one now has its id) the plan is finished, removing
+    /// only files that are still exactly the originals; replaced ones are
+    /// kept as `held` and shown. Plans of
     /// deletions running now are left alone. Runs at launch and before each
     /// deletion.
     func recoverPendingDeletions() async {
         let cleanup = pendingFileCleanup
-        for plan in cleanup.plans() where !deletingMeetingIDs.contains(plan.meetingID) {
-            let exists: Bool
-            do { exists = try await repository.meeting(id: plan.meetingID) != nil } catch { continue }
+        for plan in cleanup.plans() where plan.state != .held && !deletingMeetingIDs.contains(plan.meetingID) {
+            let stored: Meeting?
+            do { stored = try await repository.meeting(id: plan.meetingID) } catch { continue }
             guard !deletingMeetingIDs.contains(plan.meetingID) else { continue }
-            if exists {
+            if let stored, cleanup.isSameInstance(plan, recordingIDs: stored.audioRecordings.map(\.id)) {
                 try? cleanup.cancelDeletion(meetingID: plan.meetingID)
             } else {
+                // Gone, or another meeting with the same id (a re-import):
+                // only files still exactly the original ones are removed.
                 try? cleanup.resumeDeletion(meetingID: plan.meetingID)
             }
         }
@@ -187,7 +209,7 @@ final class AppModel {
         switch cleanup.loadState() {
         case .missing, .entries([]):
             pendingFileCleanupUnreadable = false
-            pendingFileCleanupPaths = []
+            pendingFileCleanupPaths = cleanup.heldDisplayPaths()
             return
         case .unreadable:
             // Left untouched (see `PendingFileCleanup.LoadState`).
@@ -203,7 +225,7 @@ final class AppModel {
 
     private func refreshPendingFileCleanup(_ cleanup: PendingFileCleanup) {
         pendingFileCleanupUnreadable = cleanup.loadState() == .unreadable
-        pendingFileCleanupPaths = cleanup.displayPaths()
+        pendingFileCleanupPaths = cleanup.displayPaths() + cleanup.heldDisplayPaths()
     }
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
@@ -1339,7 +1361,11 @@ final class AppModel {
             let script = MeetingScriptStore.progressURL(paths, meetingID: meeting.id)
             if files.fileExists(atPath: script.path) { leftovers.append(script) }
         }
-        do { try cleanup.prepareDeletion(meetingID: meetingID, urls: leftovers) } catch {
+        do {
+            try cleanup.prepareDeletion(
+                meetingID: meetingID, recordingIDs: meeting.audioRecordings.map(\.id), urls: leftovers
+            )
+        } catch {
             errorMessage = "No se ha borrado nada: no se ha podido anotar el plan de borrado. \(error.localizedDescription)"
             return
         }
@@ -1386,8 +1412,24 @@ final class AppModel {
         // Remove the vault files one by one; whatever fails stays pending.
         var failed: [URL] = []
         var failures: [String] = []
+        let plan = cleanup.plans().first { $0.meetingID == meetingID }
+        let trustedAncestor = vaultPaths?.trustedAncestor
         for url in leftovers {
-            do { try fileOperations.removeItem(url) } catch {
+            do {
+                if let removeItem = fileOperations.removeItem {
+                    try removeItem(url)
+                } else {
+                    let expected = cleanup.relativeEntry(for: url).flatMap { plan?.fingerprint(for: $0) }
+                    let outcome = PendingFileCleanup.removeRegularFile(
+                        named: url.lastPathComponent, in: url.deletingLastPathComponent(),
+                        trustedAncestor: trustedAncestor, expected: expected
+                    )
+                    switch outcome {
+                    case .removed, .absent: break
+                    default: throw SafeRemovalError(outcome: outcome)
+                    }
+                }
+            } catch {
                 failed.append(url)
                 failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
