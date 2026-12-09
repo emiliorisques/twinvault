@@ -386,7 +386,11 @@ struct PendingFileCleanup: Sendable {
     /// file is never removed and the plan keeps it as `held`. Refused or
     /// failed removals become pending entries. A plan without fingerprints
     /// (older format) has its paths listed as pending entries, as before.
-    func resumeDeletion(meetingID: UUID) throws {
+    ///
+    /// `referenced` are the entries some stored meeting uses (its audio or
+    /// its script notes): they are never removed, only dropped from the
+    /// plan, since they belong to a meeting that exists.
+    func resumeDeletion(meetingID: UUID, referenced: Set<String> = []) throws {
         guard case .record(let current) = loadRecord() else {
             throw RecordError.unreadableRecord
         }
@@ -394,9 +398,9 @@ struct PendingFileCleanup: Sendable {
         var pending: [String] = []
         var held: [String] = []
         if plan.files == nil {
-            pending = plan.paths
+            pending = plan.paths.filter { !referenced.contains($0) }
         } else {
-            for path in plan.paths {
+            for path in plan.paths where !referenced.contains(path) {
                 guard let expected = plan.fingerprint(for: path), let (folder, name) = parse(path) else {
                     held.append(path)
                     continue

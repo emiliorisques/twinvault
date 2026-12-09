@@ -168,31 +168,60 @@ final class AppModel {
     }
 
     /// Finishes or cancels deletion plans left by a deletion that did not
-    /// end (the app quit halfway). A plan is cancelled, touching no file,
-    /// only when the stored meeting is the very instance it was written for
-    /// (same recording ids, every file unchanged). Otherwise (the meeting is
-    /// gone, or another one now has its id) the plan is finished, removing
-    /// only files that are still exactly the originals; replaced ones are
-    /// kept as `held` and shown. Plans of
-    /// deletions running now are left alone. Runs at launch and before each
-    /// deletion.
+    /// end (the app quit halfway). Rules, in order:
+    /// - a `prepared` plan whose meeting is still stored is cancelled and no
+    ///   file is touched (the database deletion never happened);
+    /// - a `committed` plan whose stored meeting is the very instance it was
+    ///   written for (same recording ids, every file unchanged) is cancelled
+    ///   too;
+    /// - otherwise (the meeting is gone, or another one now has its id) the
+    ///   plan is finished, removing only files still exactly the originals;
+    ///   replaced ones are kept as `held` and shown;
+    /// - invariant: a path that any stored meeting references (its audio or
+    ///   its script notes) is never removed. If the stored meetings cannot be
+    ///   read, nothing is recovered this time.
+    /// `held` plans are never acted upon. Plans of deletions running now are
+    /// left alone. Runs at launch and before each deletion.
     func recoverPendingDeletions() async {
         let cleanup = pendingFileCleanup
         // Plans written inside the list by an earlier build move to their
         // own file first (no-op if the record cannot be read).
         try? cleanup.migrateIfNeeded()
-        for plan in cleanup.plans() where plan.state != .held && !deletingMeetingIDs.contains(plan.meetingID) {
-            let stored: Meeting?
-            do { stored = try await repository.meeting(id: plan.meetingID) } catch { continue }
-            guard !deletingMeetingIDs.contains(plan.meetingID) else { continue }
-            if let stored, cleanup.isSameInstance(plan, recordingIDs: stored.audioRecordings.map(\.id)) {
+        let plans = cleanup.plans().filter { $0.state != .held && !deletingMeetingIDs.contains($0.meetingID) }
+        guard !plans.isEmpty else { return }
+        let stored: [Meeting]
+        do { stored = try await repository.meetings() } catch { return }
+        let referenced = referencedEntries(of: stored, in: cleanup)
+        for plan in plans where !deletingMeetingIDs.contains(plan.meetingID) {
+            let meeting = stored.first { $0.id == plan.meetingID }
+            if let meeting,
+               plan.state == .prepared
+                || cleanup.isSameInstance(plan, recordingIDs: meeting.audioRecordings.map(\.id)) {
                 try? cleanup.cancelDeletion(meetingID: plan.meetingID)
             } else {
                 // Gone, or another meeting with the same id (a re-import):
-                // only files still exactly the original ones are removed.
-                try? cleanup.resumeDeletion(meetingID: plan.meetingID)
+                // only unreferenced files still exactly the originals go.
+                try? cleanup.resumeDeletion(meetingID: plan.meetingID, referenced: referenced)
             }
         }
+    }
+
+    /// The record entries (`audio/x.m4a`, `scripts/<id>.json`) that stored
+    /// meetings use.
+    private func referencedEntries(of meetings: [Meeting], in cleanup: PendingFileCleanup) -> Set<String> {
+        var entries = Set<String>()
+        for meeting in meetings {
+            for recording in meeting.audioRecordings {
+                if let entry = cleanup.relativeEntry(for: audioDirectory.appending(path: recording.relativePath)) {
+                    entries.insert(entry)
+                }
+            }
+            if let paths = vaultPaths,
+               let entry = cleanup.relativeEntry(for: MeetingScriptStore.progressURL(paths, meetingID: meeting.id)) {
+                entries.insert(entry)
+            }
+        }
+        return entries
     }
 
     private var pendingFileCleanup: PendingFileCleanup {

@@ -977,7 +977,7 @@ final class MeetingDeletionCleanupTests: XCTestCase {
     /// The meeting was deleted, and before recovery another one with the same
     /// UUID was imported. The plan is not cancelled: the original file that is
     /// unchanged is removed; the one replaced since is kept, listed and shown.
-    func testReimportWithTheSameIDRemovesOnlyTheOriginalFiles() async throws {
+    func testReimportWithTheSameIDKeepsItsFilesAndCancelsThePlan() async throws {
         let fixture = try await deletionFixture()
         fixture.model.deletionInterruption = { $0 == .deletedFromDatabase }
         await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
@@ -999,18 +999,19 @@ final class MeetingDeletionCleanupTests: XCTestCase {
 
         XCTAssertTrue(relaunched.meetings.contains { $0.id == fixture.meeting.id }, "the new meeting stays")
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path), "the replaced file is not removed")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path), "the unchanged original is removed")
-        let plans = record.plans()
-        XCTAssertEqual(plans.map(\.state), [.held])
-        XCTAssertEqual(plans.first?.paths, ["audio/\(fixture.audio.lastPathComponent)"])
-        XCTAssertTrue(relaunched.hasIncompleteDeletion, "shown to the owner")
-        XCTAssertEqual(relaunched.pendingFileCleanupPaths, [fixture.audio.standardizedFileURL.path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path), "both files of the re-imported meeting exist")
+        XCTAssertTrue(record.plans().isEmpty, "the prepared plan is cancelled")
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertEqual(relaunched.pendingFileCleanupPaths, [])
 
-        // Held files are never removed by later retries or recoveries.
+        // And they stay that way after later retries and recoveries.
         relaunched.retryPendingFileCleanup()
         await relaunched.recoverPendingDeletions()
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
-        XCTAssertEqual(record.plans().map(\.state), [.held])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+        XCTAssertEqual(relaunched.pendingFileCleanupPaths, [])
     }
 
     /// Same id and same recordings, but a file differs: not the same instance,
@@ -1335,6 +1336,96 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         )
         XCTAssertEqual(record.load(), ["audio/\(recording.relativePath)"], "pending, with the notice")
         XCTAssertTrue(model.hasIncompleteDeletion)
+    }
+
+    // MARK: Recovery never removes what a stored meeting uses (Codex r11 P1-b)
+
+    /// Interrupted right after `prepared`; only the script notes change
+    /// meanwhile, so the identity no longer matches. The meeting is still
+    /// stored, so the plan is cancelled and its unchanged audio survives.
+    func testPreparedPlanOfAStoredMeetingIsCancelledAtLaunchEvenIfAFileChanged() async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .prepared }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        try FileManager.default.removeItem(at: fixture.script)
+        try Data(#"{"notas": "editadas"}"#.utf8).write(to: fixture.script)
+        let plan = try XCTUnwrap(record.plans().first)
+        XCTAssertFalse(record.isSameInstance(plan, recordingIDs: fixture.meeting.audioRecordings.map(\.id)))
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+
+        XCTAssertTrue(relaunched.meetings.contains { $0.id == fixture.meeting.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path), "the original audio survives")
+        XCTAssertEqual(try Data(contentsOf: fixture.script), Data(#"{"notas": "editadas"}"#.utf8))
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+    }
+
+    /// The prepared rule on its own: the stored meeting no longer references
+    /// the audio (so the reference invariant does not protect it), yet its
+    /// plan is only `prepared`, so it is cancelled and nothing is removed.
+    func testPreparedPlanIsCancelledEvenForAFileTheMeetingNoLongerReferences() async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .prepared }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        _ = try await fixture.repository.updateMeeting(id: fixture.meeting.id) { $0.audioRecordings = [] }
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+    }
+
+    /// A `committed` plan (meeting gone) whose audio path another stored
+    /// meeting now uses: that file is not removed; the unreferenced script
+    /// notes are.
+    func testCommittedPlanDoesNotRemoveAPathAStoredMeetingReferences() async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .committed }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+        XCTAssertEqual(record.plans().map(\.state), [.committed])
+        let otherID = UUID()
+        await fixture.repository.save(Meeting(
+            id: otherID, title: "Usa el mismo audio",
+            audioRecordings: [AudioRecordingReference(meetingID: otherID, relativePath: fixture.audio.lastPathComponent)],
+            status: .completed
+        ))
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path), "referenced: not removed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path), "unreferenced original: removed")
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertTrue(record.load().isEmpty)
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+    }
+
+    /// A `held` plan whose file a stored meeting references: never removed.
+    func testHeldPlanDoesNotRemoveAPathAStoredMeetingReferences() async throws {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, _) = try await addMeeting(to: repository, title: "Viva")
+        let entry = "audio/\(audio.lastPathComponent)"
+        let fingerprint = try XCTUnwrap(record.fingerprint(of: entry))
+        let plan = PendingFileCleanup.DeletionPlan(
+            meetingID: UUID(), paths: [entry], state: .held, recordingIDs: [], files: [fingerprint]
+        )
+        struct Plans: Encodable { let version = 1; let plans: [PendingFileCleanup.DeletionPlan] }
+        try JSONEncoder().encode(Plans(plans: [plan])).write(to: plansFile)
+        XCTAssertEqual(record.plans().map(\.state), [.held])
+
+        let model = makeModel(repository)
+        await model.load()
+        model.retryPendingFileCleanup()
+        await model.recoverPendingDeletions()
+
+        XCTAssertTrue(model.meetings.contains { $0.id == meeting.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path), "a held file is never removed")
+        XCTAssertEqual(record.plans().map(\.state), [.held])
     }
 
     /// Control: the same depth with real folders is removed through the chain.
