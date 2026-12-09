@@ -1395,7 +1395,11 @@ final class AppModel {
             for url in leftovers {
                 let name = url.pathExtension == "json" && url.deletingLastPathComponent().lastPathComponent == "scripts"
                     ? "guion.json" : url.lastPathComponent
-                try files.copyItem(at: url, to: folder.appending(path: name))
+                // Read through the safe chain: a file reached through a link
+                // (a linked `audio`/`scripts` folder, or the file itself) is
+                // not copied, so no outside data ends up in the copy; it is
+                // not removed either (the removal refuses it too).
+                try copyVaultFile(url, to: folder.appending(path: name))
             }
             try fileOperations.trashItem(folder)
             if interrupted(.trashed) { return }
@@ -1452,6 +1456,34 @@ final class AppModel {
                 + failures.joined(separator: " ")
         }
         await load()
+    }
+
+    /// Copies a vault file read through `PendingFileCleanup.openRegularFile`
+    /// (no link followed from the trusted ancestor). Returns false, copying
+    /// nothing, if it is absent or reached through a link.
+    @discardableResult
+    private func copyVaultFile(_ url: URL, to destination: URL) throws -> Bool {
+        switch PendingFileCleanup.openRegularFile(
+            named: url.lastPathComponent, in: url.deletingLastPathComponent(),
+            trustedAncestor: vaultPaths?.trustedAncestor
+        ) {
+        case .success(let descriptor):
+            let source = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let output = try FileHandle(forWritingTo: destination)
+            defer { try? output.close() }
+            while let chunk = try source.read(upToCount: 1 << 20), !chunk.isEmpty {
+                try output.write(contentsOf: chunk)
+            }
+            return true
+        case .failure(let error):
+            if case .failed(let code) = error.value {
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            return false
+        }
     }
 
     func runEvidenceHealthCheck(meetingID: UUID) async {

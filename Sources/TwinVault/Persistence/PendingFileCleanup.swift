@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -50,6 +51,10 @@ struct PendingFileCleanup: Sendable {
     /// Where deletion plans are kept; nil means `pending-deletions.json`
     /// next to the list (`.pending-deletions.json` if the list is hidden).
     var plansStoreURL: URL?
+    /// Test seam: runs before each file of the record is written or
+    /// removed; throwing simulates a failed write (disk full, I/O). Always
+    /// nil in the app.
+    var beforeWrite: (@Sendable (URL) throws -> Void)?
 
     var plansURL: URL {
         plansStoreURL ?? storeURL.deletingLastPathComponent().appending(
@@ -118,14 +123,25 @@ struct PendingFileCleanup: Sendable {
         let size: Int64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
+        /// SHA-256 of the content, read through a descriptor opened without
+        /// following links. Absent in plans written before it existed: such
+        /// a fingerprint cannot prove the content, so its file is never
+        /// removed (it is held and shown instead).
+        var sha256: String?
 
-        init(path: String, _ info: stat) {
+        init(path: String, _ info: stat, sha256: String? = nil) {
             self.path = path
             device = Int64(info.st_dev)
             inode = UInt64(info.st_ino)
             size = Int64(info.st_size)
             modifiedSeconds = info.st_mtimespec.tv_sec
             modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            self.sha256 = sha256
+        }
+
+        func sameMetadata(as other: FileFingerprint) -> Bool {
+            device == other.device && inode == other.inode && size == other.size
+                && modifiedSeconds == other.modifiedSeconds && modifiedNanoseconds == other.modifiedNanoseconds
         }
     }
 
@@ -261,11 +277,74 @@ struct PendingFileCleanup: Sendable {
         guard let (folder, name) = parse(entry),
               case .success(let descriptor) = Self.openFolder(folder, trustedAncestor: trustedAncestor) else { return nil }
         defer { close(descriptor) }
-        var info = stat()
-        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+        guard case .success(let fingerprint) = Self.hashedFingerprint(path: entry, named: name, in: descriptor) else {
             return nil
         }
-        return FileFingerprint(path: entry, info)
+        return fingerprint
+    }
+
+    /// Opens the regular file `name` in `directory` for reading, from the
+    /// trusted ancestor without following any link (folders or the file).
+    /// The caller closes the descriptor.
+    static func openRegularFile(
+        named name: String, in directory: URL, trustedAncestor: URL?
+    ) -> Result<Int32, OutcomeError> {
+        let folder: Int32
+        switch openFolder(directory, trustedAncestor: trustedAncestor) {
+        case .success(let opened): folder = opened
+        case .failure(let outcome): return .failure(outcome)
+        }
+        defer { close(folder) }
+        let file = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard file >= 0 else {
+            switch errno {
+            case ENOENT: return .failure(OutcomeError(value: .absent))
+            case ELOOP: return .failure(OutcomeError(value: .refused))
+            default: return .failure(OutcomeError(value: .failed(errno)))
+            }
+        }
+        var info = stat()
+        guard fstat(file, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(file)
+            return .failure(OutcomeError(value: .refused))
+        }
+        return .success(file)
+    }
+
+    /// Metadata and SHA-256 of `name` in the folder descriptor, read through
+    /// one descriptor opened with `O_NOFOLLOW`; `.changed` if the metadata
+    /// moved while hashing.
+    private static func hashedFingerprint(
+        path: String, named name: String, in folder: Int32
+    ) -> Result<FileFingerprint, OutcomeError> {
+        let file = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard file >= 0 else {
+            switch errno {
+            case ENOENT: return .failure(OutcomeError(value: .absent))
+            case ELOOP: return .failure(OutcomeError(value: .refused))
+            default: return .failure(OutcomeError(value: .failed(errno)))
+            }
+        }
+        defer { close(file) }
+        var before = stat()
+        guard fstat(file, &before) == 0 else { return .failure(OutcomeError(value: .failed(errno))) }
+        guard (before.st_mode & S_IFMT) == S_IFREG else { return .failure(OutcomeError(value: .refused)) }
+        var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(file, $0.baseAddress, $0.count) }
+            if count < 0 { return .failure(OutcomeError(value: .failed(errno))) }
+            if count == 0 { break }
+            buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[0..<count])) }
+        }
+        var after = stat()
+        guard fstat(file, &after) == 0 else { return .failure(OutcomeError(value: .failed(errno))) }
+        let first = FileFingerprint(path: path, before)
+        guard first.sameMetadata(as: FileFingerprint(path: path, after)) else {
+            return .failure(OutcomeError(value: .changed))
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return .success(FileFingerprint(path: path, before, sha256: digest))
     }
 
     /// Whether a stored meeting is the very instance the plan was written
@@ -533,14 +612,30 @@ struct PendingFileCleanup: Sendable {
             return errno == ENOENT ? .absent : .failed(errno)
         }
         guard (info.st_mode & S_IFMT) == S_IFREG else { return .refused }
-        if let expected, FileFingerprint(path: expected.path, info) != expected { return .changed }
+        if let expected {
+            // The content must be proven: no hash (older plans) or another
+            // hash or metadata means it is not the original file.
+            guard expected.sha256 != nil, FileFingerprint(path: expected.path, info).sameMetadata(as: expected) else {
+                return .changed
+            }
+            switch hashedFingerprint(path: expected.path, named: name, in: descriptor) {
+            case .success(let current): guard current == expected else { return .changed }
+            case .failure(let outcome): return outcome.value
+            }
+            // Still the very file that was hashed when it is unlinked.
+            var again = stat()
+            guard fstatat(descriptor, name, &again, AT_SYMLINK_NOFOLLOW) == 0 else {
+                return errno == ENOENT ? .absent : .failed(errno)
+            }
+            guard FileFingerprint(path: expected.path, again).sameMetadata(as: expected) else { return .changed }
+        }
         guard unlinkat(descriptor, name, 0) == 0 else {
             return errno == ENOENT ? .absent : .failed(errno)
         }
         return .removed
     }
 
-    private struct OutcomeError: Error { let value: RemovalOutcome }
+    struct OutcomeError: Error { let value: RemovalOutcome }
 
     /// Opens `directory` from the trusted ancestor (default: the folder's
     /// grandparent, i.e. the vault's parent), every folder on the way with
@@ -580,26 +675,48 @@ struct PendingFileCleanup: Sendable {
         return .success(descriptor)
     }
 
-    /// Atomic writes: first the plans file, then the list, which is always
-    /// a bare `[String]` (format 1, what every version reads). An empty
-    /// file is removed instead.
+    /// Atomic writes of the two files. The list is always a bare
+    /// `[String]` (format 1, what every version reads); an empty file is
+    /// removed instead.
+    ///
+    /// Order: normally the **list first**, then the plans. Transitions only
+    /// ever move paths from a plan to the list, so if the second write
+    /// fails the plan is still there (recovery redoes it) and the path may
+    /// be in both, which is harmless. Only while migrating a format-2 list
+    /// (plans inside it) are the **plans first**: rewriting that list first
+    /// would drop its plans if the plans write then failed.
     private func write(_ record: Record) throws {
         try FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        if record.plans.isEmpty {
-            if FileManager.default.fileExists(atPath: plansURL.path) {
-                try FileManager.default.removeItem(at: plansURL)
-            }
+        if needsMigration() {
+            try writePlans(record.plans)
+            try writeList(record.entries)
         } else {
-            try JSONEncoder().encode(StoredPlans(version: 1, plans: record.plans)).write(to: plansURL, options: .atomic)
+            try writeList(record.entries)
+            try writePlans(record.plans)
         }
-        if record.entries.isEmpty {
+    }
+
+    private func writeList(_ entries: [String]) throws {
+        try beforeWrite?(storeURL)
+        if entries.isEmpty {
             if FileManager.default.fileExists(atPath: storeURL.path) {
                 try FileManager.default.removeItem(at: storeURL)
             }
         } else {
-            try JSONEncoder().encode(record.entries).write(to: storeURL, options: .atomic)
+            try JSONEncoder().encode(entries).write(to: storeURL, options: .atomic)
+        }
+    }
+
+    private func writePlans(_ plans: [DeletionPlan]) throws {
+        try beforeWrite?(plansURL)
+        if plans.isEmpty {
+            if FileManager.default.fileExists(atPath: plansURL.path) {
+                try FileManager.default.removeItem(at: plansURL)
+            }
+        } else {
+            try JSONEncoder().encode(StoredPlans(version: 1, plans: plans)).write(to: plansURL, options: .atomic)
         }
     }
 }

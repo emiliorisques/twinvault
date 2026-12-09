@@ -1137,6 +1137,206 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(record.plans().map(\.meetingID), [id])
     }
 
+    // MARK: Write order (Codex r11 P1-a)
+
+    private struct WriteFailure: Error {}
+
+    private func failingRecord(on url: URL) -> PendingFileCleanup {
+        var cleanup = record
+        cleanup.beforeWrite = { if $0 == url { throw WriteFailure() } }
+        return cleanup
+    }
+
+    /// The deletion stopped after `committed`; then finishing fails on one of
+    /// the two writes. After a restart nothing is lost: the files are removed.
+    private func assertFinishSurvivesAFailedWrite(failingOn url: URL) async throws {
+        let fixture = try await deletionFixture()
+        fixture.model.deletionInterruption = { $0 == .committed }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        XCTAssertThrowsError(try failingRecord(on: url).finishDeletion(meetingID: fixture.meeting.id, failed: [fixture.audio]))
+        let entry = "audio/\(fixture.audio.lastPathComponent)"
+        XCTAssertTrue(
+            !record.plans().isEmpty || record.load().contains(entry),
+            "either the plan survives or the entry is listed"
+        )
+        XCTAssertEqual(record.plans().map(\.meetingID), [fixture.meeting.id], "the plan is dropped only after the list")
+
+        let relaunched = makeModel(fixture.repository)
+        await relaunched.load()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertTrue(record.plans().isEmpty)
+        XCTAssertTrue(record.load().isEmpty)
+        XCTAssertFalse(relaunched.hasIncompleteDeletion)
+    }
+
+    func testFinishWithTheListWriteFailingLosesNothing() async throws {
+        try await assertFinishSurvivesAFailedWrite(failingOn: record.storeURL)
+    }
+
+    func testFinishWithThePlansWriteFailingLosesNothing() async throws {
+        try await assertFinishSurvivesAFailedWrite(failingOn: record.plansURL)
+    }
+
+    /// Migration keeps plans → list: a failure on either write leaves the
+    /// plan somewhere, and the next launch finishes it.
+    func testMigrationWithAFailedWriteLosesNothing() async throws {
+        for failing in [record.plansURL, record.storeURL] {
+            try? FileManager.default.removeItem(at: record.plansURL)
+            let repository = DeletionTestRepository()
+            let (meeting, audio, script) = try await addMeeting(to: repository, title: "Antigua")
+            try await repository.delete(id: meeting.id)
+            try legacyV2(entries: [], plans: [[
+                "meetingID": meeting.id.uuidString,
+                "paths": ["audio/\(audio.lastPathComponent)", "scripts/\(meeting.id.uuidString).json"],
+                "state": "committed"
+            ]]).write(to: record.storeURL)
+
+            XCTAssertThrowsError(try failingRecord(on: failing).migrateIfNeeded())
+            XCTAssertEqual(record.plans().map(\.meetingID), [meeting.id], "plan kept (failing \(failing.lastPathComponent))")
+
+            let model = makeModel(repository)
+            await model.load()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: script.path))
+            XCTAssertTrue(record.plans().isEmpty)
+            XCTAssertFalse(model.hasIncompleteDeletion)
+        }
+    }
+
+    // MARK: Content identity (Codex r11 P2-a)
+
+    /// Same inode, same size, modification time put back: only the content
+    /// differs. The hash catches it and the file is not removed.
+    func testSameMetadataWithDifferentContentIsNotRemoved() throws {
+        let file = paths.audioDirectory.appending(path: "contenido.m4a")
+        try Data("AAAAAAAA".utf8).write(to: file)
+        let cleanup = record
+        let original = try XCTUnwrap(cleanup.fingerprint(of: "audio/contenido.m4a"))
+        XCTAssertNotNil(original.sha256)
+
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: Data("BBBBBBBB".utf8))
+        try handle.close()
+        var times = [
+            timespec(tv_sec: original.modifiedSeconds, tv_nsec: original.modifiedNanoseconds),
+            timespec(tv_sec: original.modifiedSeconds, tv_nsec: original.modifiedNanoseconds)
+        ]
+        XCTAssertEqual(utimensat(AT_FDCWD, file.path, &times, 0), 0)
+        let tampered = try XCTUnwrap(cleanup.fingerprint(of: "audio/contenido.m4a"))
+        XCTAssertTrue(tampered.sameMetadata(as: original), "inode, size and time are the same")
+        XCTAssertNotEqual(tampered.sha256, original.sha256)
+
+        XCTAssertEqual(
+            PendingFileCleanup.removeRegularFile(named: "contenido.m4a", in: paths.audioDirectory, expected: original),
+            .changed
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    /// A plan written by the previous build has fingerprints without a hash.
+    /// It still decodes; since its content cannot be proven, its files are
+    /// held (kept and shown), never removed.
+    func testLegacyPlanWithoutHashDecodesAndHoldsItsFiles() async throws {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, _) = try await addMeeting(to: repository, title: "Sin hash")
+        try await repository.delete(id: meeting.id)
+        var info = stat()
+        XCTAssertEqual(lstat(audio.path, &info), 0)
+        let entry = "audio/\(audio.lastPathComponent)"
+        let file: [String: Any] = [
+            "path": entry, "device": Int64(info.st_dev), "inode": UInt64(info.st_ino), "size": Int64(info.st_size),
+            "modifiedSeconds": info.st_mtimespec.tv_sec, "modifiedNanoseconds": info.st_mtimespec.tv_nsec
+        ]
+        try JSONSerialization.data(withJSONObject: ["version": 1, "plans": [[
+            "meetingID": meeting.id.uuidString, "paths": [entry], "state": "committed",
+            "recordingIDs": meeting.audioRecordings.map(\.id.uuidString), "files": [file]
+        ]]]).write(to: plansFile)
+
+        let plan = try XCTUnwrap(record.plans().first, "decodes")
+        XCTAssertNil(plan.files?.first?.sha256)
+
+        let model = makeModel(repository)
+        await model.load()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path), "not removed without a hash")
+        XCTAssertEqual(record.plans().map(\.state), [.held])
+        XCTAssertTrue(model.hasIncompleteDeletion)
+    }
+
+    // MARK: Trash copy without following links (Codex r11 P2-b)
+
+    private func trashContents() throws -> [String: Data] {
+        var result: [String: Data] = [:]
+        let enumerator = FileManager.default.enumerator(at: trash, includingPropertiesForKeys: nil)
+        while let url = enumerator?.nextObject() as? URL {
+            if let data = try? Data(contentsOf: url) { result[url.lastPathComponent] = data }
+        }
+        return result
+    }
+
+    func testTrashCopySkipsALinkedAudioFolder() async throws {
+        let fm = FileManager.default
+        let vault = root.appending(path: "vault-copia")
+        let external = root.appending(path: "fuera-copia")
+        try fm.createDirectory(at: vault.appending(path: "scripts"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: vault.appending(path: "audio"), withDestinationURL: external)
+        let vaultPaths = VaultPaths(root: vault, trustedAncestor: root)
+        let repository = DeletionTestRepository()
+        let id = UUID()
+        let recording = AudioRecordingReference(meetingID: id, relativePath: "\(id)-mic.m4a")
+        try Data("datos de fuera".utf8).write(to: external.appending(path: recording.relativePath))
+        await repository.save(Meeting(id: id, title: "Copia", audioRecordings: [recording], status: .completed))
+        let model = AppModel(
+            repository: repository, audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: vaultPaths.audioDirectory
+        )
+        model.vaultPaths = vaultPaths
+        let trash = self.trash
+        model.fileOperations = MeetingFileOperations(trashItem: { url in
+            try FileManager.default.moveItem(at: url, to: trash.appending(path: url.lastPathComponent))
+        })
+        await model.load()
+
+        await model.deleteMeeting(meetingID: id)
+
+        let copied = try trashContents()
+        XCTAssertNil(copied[recording.relativePath], "the outside audio is not copied")
+        XCTAssertFalse(copied.values.contains(Data("datos de fuera".utf8)))
+        XCTAssertNotNil(copied["reunion.json"], "the meeting itself is copied")
+        XCTAssertTrue(fm.fileExists(atPath: external.appending(path: recording.relativePath).path))
+    }
+
+    func testTrashCopySkipsAFileThatIsALink() async throws {
+        let fm = FileManager.default
+        let repository = DeletionTestRepository()
+        let id = UUID()
+        let recording = AudioRecordingReference(meetingID: id, relativePath: "\(id)-mic.m4a")
+        let outside = root.appending(path: "ajeno.m4a")
+        try Data("datos ajenos".utf8).write(to: outside)
+        try fm.createSymbolicLink(
+            at: paths.audioDirectory.appending(path: recording.relativePath), withDestinationURL: outside
+        )
+        await repository.save(Meeting(id: id, title: "Enlace", audioRecordings: [recording], status: .completed))
+        let model = makeModel(repository)
+        model.fileOperations = MeetingFileOperations(trashItem: fileOperations().trashItem)
+        await model.load()
+
+        await model.deleteMeeting(meetingID: id)
+
+        let copied = try trashContents()
+        XCTAssertFalse(copied.values.contains(Data("datos ajenos".utf8)), "nothing from outside is copied")
+        XCTAssertTrue(fm.fileExists(atPath: outside.path), "the outside file survives")
+        XCTAssertNotNil(
+            try? fm.destinationOfSymbolicLink(atPath: paths.audioDirectory.appending(path: recording.relativePath).path),
+            "the link is not removed"
+        )
+        XCTAssertEqual(record.load(), ["audio/\(recording.relativePath)"], "pending, with the notice")
+        XCTAssertTrue(model.hasIncompleteDeletion)
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default
