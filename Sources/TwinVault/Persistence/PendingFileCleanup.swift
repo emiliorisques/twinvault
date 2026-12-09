@@ -10,10 +10,11 @@ import Foundation
 /// The same file holds the deletion plans of the two-phase deletion
 /// (`DeletionPlan`, see `AppModel.deleteMeeting`): a meeting's files are
 /// written down before the meeting leaves the database, so they are never
-/// forgotten if the app quits halfway. Format 1 is the bare JSON list of
-/// entries; format 2 is `{"version": 2, "entries": [...], "plans": [...]}`,
-/// written only while there are plans. Both are read; an unreadable file is
-/// never rewritten.
+/// forgotten if the app quits halfway. The list (`pending-cleanup.json`) is
+/// always the bare JSON list of entries; plans live in their own file
+/// (`pending-deletions.json`, `{"version": 1, "plans": [...]}`). A list in
+/// the short-lived format 2 (an object with the plans inside) is still read
+/// and migrated. An unreadable file is never rewritten.
 ///
 /// The list file is not trusted, and neither is the content of the vault:
 /// - entries are stored **relative**, as `<folder>/<name>` (for example
@@ -46,6 +47,15 @@ struct PendingFileCleanup: Sendable {
     /// checked); `nil` means the vault's parent (the allowed folder's
     /// grandparent), so at least the vault and the folder are checked.
     var trustedAncestor: URL?
+    /// Where deletion plans are kept; nil means `pending-deletions.json`
+    /// next to the list (`.pending-deletions.json` if the list is hidden).
+    var plansStoreURL: URL?
+
+    var plansURL: URL {
+        plansStoreURL ?? storeURL.deletingLastPathComponent().appending(
+            path: storeURL.lastPathComponent.hasPrefix(".") ? ".pending-deletions.json" : "pending-deletions.json"
+        )
+    }
 
     /// What the list file says.
     enum LoadState: Equatable, Sendable {
@@ -131,30 +141,87 @@ struct PendingFileCleanup: Sendable {
         case unreadable
     }
 
-    /// Format 2 (written only while there are plans); format 1 is the bare
-    /// list of entries, still read and still written when there are no
-    /// plans, so older versions of the app keep reading it.
-    private struct StoredRecordV2: Codable {
+    /// The plans file: `{"version": 1, "plans": [...]}`.
+    private struct StoredPlans: Codable {
+        let version: Int
+        let plans: [DeletionPlan]
+    }
+
+    /// Format 2 of the list, written only by one earlier build: the list and
+    /// the plans in one object. Older versions read the list as `[String]`
+    /// and could overwrite it, losing the plans, so it is no longer written:
+    /// it is read and migrated (see `write`).
+    private struct LegacyRecordV2: Codable {
         let version: Int
         let entries: [String]
         let plans: [DeletionPlan]
     }
 
-    func loadRecord() -> RecordState {
-        // Only a definite "no such file" means nothing is pending; any other
+    private enum FileContent {
+        case missing
+        case data(Data)
+        case unreadable
+    }
+
+    private static func read(_ url: URL) -> FileContent {
+        // Only a definite "no such file" means nothing is there; any other
         // failure (no permission on the file or its folder, I/O) is unknown.
         var info = stat()
-        if lstat(storeURL.path, &info) != 0 {
+        if lstat(url.path, &info) != 0 {
             return errno == ENOENT ? .missing : .unreadable
         }
-        guard let data = try? Data(contentsOf: storeURL) else { return .unreadable }
-        if let entries = try? JSONDecoder().decode([String].self, from: data) {
-            return .record(Record(entries: entries))
+        guard let data = try? Data(contentsOf: url) else { return .unreadable }
+        return .data(data)
+    }
+
+    /// The list and the plans, from both files. Unreadable if either file
+    /// is: its content is unknown, so nothing is rewritten and deletions are
+    /// blocked. Plans of a format-2 list are merged in (the plans file wins
+    /// for the same meeting).
+    func loadRecord() -> RecordState {
+        var record = Record()
+        var found = false
+        switch Self.read(storeURL) {
+        case .missing: break
+        case .unreadable: return .unreadable
+        case .data(let data):
+            found = true
+            if let entries = try? JSONDecoder().decode([String].self, from: data) {
+                record.entries = entries
+            } else if let legacy = try? JSONDecoder().decode(LegacyRecordV2.self, from: data), legacy.version == 2 {
+                record.entries = legacy.entries
+                record.plans = legacy.plans
+            } else {
+                return .unreadable
+            }
         }
-        if let stored = try? JSONDecoder().decode(StoredRecordV2.self, from: data), stored.version == 2 {
-            return .record(Record(entries: stored.entries, plans: stored.plans))
+        switch Self.read(plansURL) {
+        case .missing: break
+        case .unreadable: return .unreadable
+        case .data(let data):
+            found = true
+            guard let stored = try? JSONDecoder().decode(StoredPlans.self, from: data), stored.version == 1 else {
+                return .unreadable
+            }
+            let ids = Set(stored.plans.map(\.meetingID))
+            record.plans = stored.plans + record.plans.filter { !ids.contains($0.meetingID) }
         }
-        return .unreadable
+        return found ? .record(record) : .missing
+    }
+
+    /// Whether the list is still in format 2 (plans inside it).
+    func needsMigration() -> Bool {
+        guard case .data(let data) = Self.read(storeURL) else { return false }
+        return (try? JSONDecoder().decode([String].self, from: data)) == nil
+            && (try? JSONDecoder().decode(LegacyRecordV2.self, from: data)) != nil
+    }
+
+    /// Moves the plans of a format-2 list to the plans file, then rewrites
+    /// the list as `[String]`. Idempotent: if it stops between the two
+    /// writes, both files hold the plans and the next run merges them.
+    func migrateIfNeeded() throws {
+        guard needsMigration() else { return }
+        try modify { _ in }
     }
 
     func loadState() -> LoadState {
@@ -513,22 +580,27 @@ struct PendingFileCleanup: Sendable {
         return .success(descriptor)
     }
 
-    /// Atomic write. Nothing left: the file is removed. No plans: format 1
-    /// (the bare list). Otherwise format 2.
+    /// Atomic writes: first the plans file, then the list, which is always
+    /// a bare `[String]` (format 1, what every version reads). An empty
+    /// file is removed instead.
     private func write(_ record: Record) throws {
-        if record.entries.isEmpty && record.plans.isEmpty {
-            if FileManager.default.fileExists(atPath: storeURL.path) {
-                try FileManager.default.removeItem(at: storeURL)
-            }
-            return
-        }
         try FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        let data = record.plans.isEmpty
-            ? try JSONEncoder().encode(record.entries)
-            : try JSONEncoder().encode(StoredRecordV2(version: 2, entries: record.entries, plans: record.plans))
-        try data.write(to: storeURL, options: .atomic)
+        if record.plans.isEmpty {
+            if FileManager.default.fileExists(atPath: plansURL.path) {
+                try FileManager.default.removeItem(at: plansURL)
+            }
+        } else {
+            try JSONEncoder().encode(StoredPlans(version: 1, plans: record.plans)).write(to: plansURL, options: .atomic)
+        }
+        if record.entries.isEmpty {
+            if FileManager.default.fileExists(atPath: storeURL.path) {
+                try FileManager.default.removeItem(at: storeURL)
+            }
+        } else {
+            try JSONEncoder().encode(record.entries).write(to: storeURL, options: .atomic)
+        }
     }
 }
 

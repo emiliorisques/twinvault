@@ -178,6 +178,9 @@ final class AppModel {
     /// deletion.
     func recoverPendingDeletions() async {
         let cleanup = pendingFileCleanup
+        // Plans written inside the list by an earlier build move to their
+        // own file first (no-op if the record cannot be read).
+        try? cleanup.migrateIfNeeded()
         for plan in cleanup.plans() where plan.state != .held && !deletingMeetingIDs.contains(plan.meetingID) {
             let stored: Meeting?
             do { stored = try await repository.meeting(id: plan.meetingID) } catch { continue }
@@ -1344,7 +1347,7 @@ final class AppModel {
         let cleanup = pendingFileCleanup
         if cleanup.loadRecord() == .unreadable {
             pendingFileCleanupUnreadable = true
-            errorMessage = "No se ha borrado nada: el registro de limpieza (\(cleanup.storeURL.path)) no se puede leer, "
+            errorMessage = "No se ha borrado nada: el registro de limpieza (\(cleanup.storeURL.path) o \(cleanup.plansURL.path)) no se puede leer, "
                 + "así que no se podría anotar qué archivos quedan. Revísalo o apártalo e inténtalo de nuevo."
             return
         }

@@ -859,8 +859,8 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertTrue(fixture.model.errorMessage?.hasPrefix("No se ha borrado nada") == true)
     }
 
-    /// Format 1 (bare list) is read; format 2 is written only while there are
-    /// plans, then the file goes back to format 1.
+    /// `pending-cleanup.json` stays a bare list (format 1) even while there are
+    /// plans; plans live in `pending-deletions.json`.
     func testRecordFormatsOneAndTwo() throws {
         let store = root.appending(path: "pending-formats.json")
         let cleanup = PendingFileCleanup(storeURL: store, allowedDirectories: [paths.audioDirectory])
@@ -869,8 +869,8 @@ final class MeetingDeletionCleanupTests: XCTestCase {
 
         let id = UUID()
         try cleanup.prepareDeletion(meetingID: id, urls: [paths.audioDirectory.appending(path: "nuevo.m4a")])
-        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: store)) as? [String: Any]
-        XCTAssertEqual(raw?["version"] as? Int, 2)
+        let list = try JSONDecoder().decode([String].self, from: Data(contentsOf: store))
+        XCTAssertEqual(list, ["audio/viejo.m4a"], "pending-cleanup.json never holds an object")
         XCTAssertEqual(cleanup.load(), ["audio/viejo.m4a"], "entries still read")
         XCTAssertEqual(cleanup.plans().first?.paths, ["audio/nuevo.m4a"])
 
@@ -1025,6 +1025,116 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         try FileManager.default.removeItem(at: fixture.script)
         try Data("otro guion".utf8).write(to: fixture.script)
         XCTAssertFalse(record.isSameInstance(plan, recordingIDs: fixture.meeting.audioRecordings.map(\.id)))
+    }
+
+    // MARK: Plans in their own file (Codex r10 P2)
+
+    private var plansFile: URL { root.appending(path: "pending-deletions.json") }
+
+    /// `pending-cleanup.json` is absent or a bare list at every phase.
+    private func assertListIsABareList(_ context: String) {
+        guard let data = try? Data(contentsOf: record.storeURL) else { return }
+        XCTAssertNotNil(try? JSONDecoder().decode([String].self, from: data), "an object in the list: \(context)")
+    }
+
+    func testDeletionKeepsTheListABareListAndPlansInTheirOwnFile() async throws {
+        let fixture = try await deletionFixture()
+        // An older entry that is never acted upon (outside the vault), so the
+        // list exists throughout.
+        let older = root.appending(path: "fuera/anterior.m4a").path
+        try JSONEncoder().encode([older]).write(to: record.storeURL)
+        var seen: [AppModel.DeletionPhase: Int] = [:]
+        fixture.model.deletionInterruption = { [self] phase in
+            self.assertListIsABareList("\(phase)")
+            XCTAssertEqual(try? Data(contentsOf: record.storeURL), try? JSONEncoder().encode([older]))
+            let object = (try? JSONSerialization.jsonObject(with: Data(contentsOf: plansFile))) as? [String: Any]
+            if phase != .removedFile || seen[.removedFile] == nil {
+                XCTAssertEqual(object?["version"] as? Int, 1, "plans file at \(phase)")
+                XCTAssertEqual((object?["plans"] as? [Any])?.count, 1)
+            }
+            seen[phase, default: 0] += 1
+            return false
+        }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        XCTAssertEqual(Set(seen.keys), [.prepared, .trashed, .deletedFromDatabase, .committed, .removedFile])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plansFile.path), "no plan left")
+        assertListIsABareList("end")
+        XCTAssertEqual(record.load(), [older])
+    }
+
+    func testUnreadablePlansFileBlocksDeletionWithoutRewritingIt() async throws {
+        let fixture = try await deletionFixture()
+        let bytes = Data(#"{"version": 1, "plans": [tru"#.utf8)
+        try bytes.write(to: plansFile)
+        try JSONEncoder().encode(["audio/anterior.m4a"]).write(to: record.storeURL)
+        let list = try Data(contentsOf: record.storeURL)
+
+        XCTAssertEqual(record.loadRecord(), .unreadable)
+        record.retry()
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        let stored = await fixture.repository.meeting(id: fixture.meeting.id)
+        XCTAssertNotNil(stored, "nothing deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.audio.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.script.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trash.path), [])
+        XCTAssertEqual(try Data(contentsOf: plansFile), bytes, "the plans file is not rewritten")
+        XCTAssertEqual(try Data(contentsOf: record.storeURL), list, "nor the list")
+        XCTAssertTrue(fixture.model.hasIncompleteDeletion)
+        XCTAssertTrue(fixture.model.errorMessage?.hasPrefix("No se ha borrado nada") == true)
+        XCTAssertTrue(fixture.model.errorMessage?.contains(plansFile.lastPathComponent) == true)
+    }
+
+    private func legacyV2(entries: [String], plans: [[String: Any]]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["version": 2, "entries": entries, "plans": plans])
+    }
+
+    /// A list written in format 2 by the earlier build: at launch its plans
+    /// move to their own file, the list becomes a bare list, and recovery
+    /// finishes the deletion whose meeting is gone.
+    func testLaunchMigratesAFormatTwoListAndFinishesItsPlan() async throws {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, script) = try await addMeeting(to: repository, title: "Antigua")
+        try await repository.delete(id: meeting.id)
+        let leftover = paths.audioDirectory.appending(path: "anterior.m4a")
+        try Data("x".utf8).write(to: leftover)
+        try legacyV2(entries: ["audio/anterior.m4a"], plans: [[
+            "meetingID": meeting.id.uuidString,
+            "paths": ["audio/\(audio.lastPathComponent)", "scripts/\(meeting.id.uuidString).json"],
+            "state": "committed"
+        ]]).write(to: record.storeURL)
+        XCTAssertTrue(record.needsMigration())
+        XCTAssertEqual(record.plans().map(\.meetingID), [meeting.id], "format 2 is still read")
+
+        let model = makeModel(repository)
+        await model.load()
+
+        for file in [audio, script, leftover] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), file.lastPathComponent)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plansFile.path))
+        XCTAssertFalse(model.hasIncompleteDeletion)
+    }
+
+    /// Migration writes the plans file first, then the list. Stopped between
+    /// the two, both hold the plan; the next run merges it once.
+    func testMigrationIsIdempotentWhenStoppedBetweenItsTwoWrites() throws {
+        let id = UUID()
+        let plan: [String: Any] = ["meetingID": id.uuidString, "paths": ["audio/a.m4a"], "state": "prepared"]
+        try legacyV2(entries: ["audio/b.m4a"], plans: [plan]).write(to: record.storeURL)
+        try JSONSerialization.data(withJSONObject: ["version": 1, "plans": [plan]]).write(to: plansFile)
+
+        XCTAssertEqual(record.plans().map(\.meetingID), [id], "merged once")
+        try record.migrateIfNeeded()
+        XCTAssertFalse(record.needsMigration())
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: record.storeURL)), ["audio/b.m4a"])
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: plansFile)) as? [String: Any]
+        XCTAssertEqual(object?["version"] as? Int, 1)
+        XCTAssertEqual((object?["plans"] as? [Any])?.count, 1)
+        try record.migrateIfNeeded()
+        XCTAssertEqual(record.plans().map(\.meetingID), [id])
     }
 
     /// Control: the same depth with real folders is removed through the chain.
