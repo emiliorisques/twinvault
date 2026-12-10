@@ -614,7 +614,8 @@ actor WhisperKitAcousticLanguageIdentifier: AcousticLanguageIdentifying {
             observations: observations.sorted { $0.startTime < $1.startTime },
             source: source,
             reusedWindowCount: plan.reusedWindowCount,
-            totalWindowCount: windows.count
+            totalWindowCount: windows.count,
+            speechWindows: windows
         )
     }
 
@@ -697,9 +698,16 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             parameters["liveLanguageDroppedSampleRatio"] = String(format: "%.4f", evidence.droppedSampleRatio)
             parameters["liveLanguageEvidenceReliable"] = String(evidence.isReliable)
         }
-        return Self.annotated(
+        let routed = Self.annotated(
             try await route(request, recording: recording, observations: identification.observations),
             parameters: parameters
+        )
+        return TranscriptionOutput(
+            segments: routed.segments,
+            reviewIntervals: routed.reviewIntervals,
+            unavailableLocaleIdentifiers: routed.unavailableLocaleIdentifiers,
+            engines: routed.engines,
+            speechActivity: identification.speechWindows
         )
     }
 

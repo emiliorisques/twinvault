@@ -2367,9 +2367,9 @@ final class AppModel {
                 if self?.transcriptionActivity?.id == activityID { self?.transcriptionActivity = nil }
                 engineFinished()
             }
-            let output: TranscriptionOutput
+            let rawOutput: TranscriptionOutput
             do {
-                output = try await speechToText.transcribe(TranscriptionRequest(
+                rawOutput = try await speechToText.transcribe(TranscriptionRequest(
                 meetingID: meetingID,
                 recordings: [recording],
                 localeIdentifiers: profile.localeIdentifiers,
@@ -2388,6 +2388,25 @@ final class AppModel {
                 throw error
             }
             try Task.checkCancellation()
+            // Fix 2: likely Whisper hallucinations (repeated short phrases
+            // without voice activity, text after the call ended) are removed
+            // before saving, counted and kept as silent review intervals.
+            let filter = SilenceHallucinationFilter.apply(
+                segments: rawOutput.segments,
+                speechWindows: rawOutput.speechActivity,
+                diarizationTurns: (started ?? meeting).diarizationTurns,
+                channel: recording.channel,
+                recordingDuration: recording.assetMetadata?.duration,
+                meetingID: meetingID,
+                recordingID: recordingID
+            )
+            let output = TranscriptionOutput(
+                segments: filter.segments,
+                reviewIntervals: (rawOutput.reviewIntervals + filter.reviewIntervals).sorted { $0.startTime < $1.startTime },
+                unavailableLocaleIdentifiers: rawOutput.unavailableLocaleIdentifiers,
+                engines: rawOutput.engines.map { $0.adding(parameters: filter.parameters) },
+                speechActivity: rawOutput.speechActivity
+            )
             let assignedSegments = output.segments
                 .sorted(by: TranscriptSegment.stableOrder)
                 .enumerated()

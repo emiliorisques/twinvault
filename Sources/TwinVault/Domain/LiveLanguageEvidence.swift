@@ -33,6 +33,9 @@ struct LanguageIdentificationResult: Equatable, Sendable {
     let source: LanguageEvidenceSource
     let reusedWindowCount: Int
     let totalWindowCount: Int
+    /// The speech windows the analysis planned (voice activity evidence for
+    /// the hallucination filter); nil when the identifier does not say.
+    var speechWindows: [SpeechTurn]? = nil
 }
 
 /// Decides, per file-planned language window, whether live observations can be

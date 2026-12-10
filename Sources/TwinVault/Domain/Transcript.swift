@@ -281,17 +281,22 @@ struct TranscriptionOutput: Equatable, Sendable {
     /// Requested locales that the provider could not use for this run.
     let unavailableLocaleIdentifiers: [String]
     let engines: [TranscriptionEngineMetadata]
+    /// Speech windows (voice activity) the provider measured on the
+    /// recording, for the hallucination filter. Nil when it did not.
+    let speechActivity: [SpeechTurn]?
 
     init(
         segments: [TranscriptSegment],
         reviewIntervals: [TranscriptReviewInterval] = [],
         unavailableLocaleIdentifiers: [String] = [],
-        engines: [TranscriptionEngineMetadata]? = nil
+        engines: [TranscriptionEngineMetadata]? = nil,
+        speechActivity: [SpeechTurn]? = nil
     ) {
         self.segments = segments
         self.reviewIntervals = reviewIntervals
         self.unavailableLocaleIdentifiers = unavailableLocaleIdentifiers
         self.engines = engines ?? TranscriptionEngineMetadata.uniqueProviders(from: segments)
+        self.speechActivity = speechActivity
     }
 }
 
