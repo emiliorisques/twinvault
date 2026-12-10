@@ -1841,6 +1841,61 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         record.load().contains(entry) || heldPaths().contains(entry)
     }
 
+    // MARK: finishDeletion never mixes directions in one write (Codex r15 P1)
+
+    /// `finishDeletion` with one failed file (plan → list) and one new
+    /// temporary name (→ held), failing each record write in turn (k-th
+    /// write: both writes of both steps). Every path is always in the list
+    /// or a plan, and after a relaunch the failed file is listed or held and
+    /// the temporary name held; no file is removed.
+    func testFinishDeletionWithAFailedWriteKeepsEveryPath() async throws {
+        let failedEntry = "audio/fallo.m4a"
+        let temporaryEntry = "audio/" + PendingFileCleanup.temporaryPrefix + "fin.m4a"
+        for failingWrite in 1...6 {
+            try? FileManager.default.removeItem(at: record.plansURL)
+            try? FileManager.default.removeItem(at: record.storeURL)
+            let failedFile = paths.audioDirectory.appending(path: "fallo.m4a")
+            let temporary = paths.audioDirectory.appending(path: PendingFileCleanup.temporaryPrefix + "fin.m4a")
+            try Data("original".utf8).write(to: failedFile)
+            let meetingID = UUID()
+            try record.prepareDeletion(meetingID: meetingID, urls: [failedFile])
+            try record.commitDeletion(meetingID: meetingID)
+            // The file changed after the plan: a later resume holds it.
+            try Data("otro contenido".utf8).write(to: failedFile)
+            try Data("apartado".utf8).write(to: temporary)
+            let label = "failing write \(failingWrite)"
+
+            var cleanup = record
+            let counter = WriteCounter(failingAt: failingWrite)
+            cleanup.beforeWrite = { _ in try counter.tick() }
+            let finished = (try? cleanup.finishDeletion(meetingID: meetingID, failed: [failedFile], held: [temporary])) != nil
+
+            XCTAssertTrue(inListOrPlan(failedEntry), label)
+            if finished {
+                XCTAssertEqual(record.load(), [failedEntry], label)
+                XCTAssertEqual(record.plans().filter { $0.meetingID == meetingID }.map(\.paths), [[temporaryEntry]], label)
+                XCTAssertNil(record.plans().first { $0.meetingID == PendingFileCleanup.strayPlanID }, "unstaged (\(label))")
+            }
+            // A temporary name is tracked once its first write succeeded; if
+            // that write failed, finishing throws and the launch scan finds it.
+            if failingWrite > 2 { XCTAssertTrue(inListOrPlan(temporaryEntry), label) }
+
+            let model = makeModel(DeletionTestRepository())
+            await model.load()
+            XCTAssertTrue(record.load().contains(failedEntry) || heldPaths().contains(failedEntry), "after relaunch (\(label))")
+            XCTAssertTrue(heldPaths().contains(temporaryEntry), "after relaunch (\(label))")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: failedFile.path), label)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: temporary.path), label)
+            XCTAssertTrue(model.hasIncompleteDeletion, label)
+            try FileManager.default.removeItem(at: failedFile)
+            try FileManager.default.removeItem(at: temporary)
+        }
+    }
+
+    private func inListOrPlan(_ entry: String) -> Bool {
+        record.load().contains(entry) || record.plans().contains { $0.paths.contains(entry) }
+    }
+
     // MARK: Unreadable record clears every collection (Codex r14 P2)
 
     /// Valid with a retryable entry, then the record becomes unreadable: no
@@ -2510,4 +2565,20 @@ private final class DeletionPlayback: AudioPlaybackService {
     var isPlaying = false
     func play(fileURL: URL, startTime: TimeInterval) async throws {}
     func stop() {}
+}
+
+/// Fails the n-th call of `tick()` (1-based).
+private final class WriteCounter: @unchecked Sendable {
+    struct Failure: Error {}
+    private let lock = NSLock()
+    private var count = 0
+    private let failingAt: Int
+    init(failingAt: Int) { self.failingAt = failingAt }
+    func tick() throws {
+        lock.lock()
+        count += 1
+        let current = count
+        lock.unlock()
+        if current == failingAt { throw Failure() }
+    }
 }

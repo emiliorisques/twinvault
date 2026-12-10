@@ -389,14 +389,22 @@ struct PendingFileCleanup: Sendable {
     /// Failed files keep the plan's fingerprint as entry identity. `held`
     /// files (no fingerprint could prove them, or left under a temporary
     /// name) go to a `held` plan: never removed, shown to the owner.
+    ///
+    /// Two writes, each moving paths one way only (see `write`): held paths
+    /// new to the record (temporary names) are first staged in the stray
+    /// plan (plans gain: plans first); then the plan → list move of failed
+    /// files (list first), which also moves the staged names into this
+    /// meeting's held plan.
     func finishDeletion(meetingID: UUID, failed: [URL], held: [URL] = []) throws {
+        let heldEntries = held.compactMap(relativeEntry(for:))
+        let staged = try stageNewPaths(heldEntries)
         try modify { record in
             let plan = record.plans.first { $0.meetingID == meetingID }
             record.plans.removeAll { $0.meetingID == meetingID }
             let entries = failed.compactMap(relativeEntry(for:))
             record.entries = Array(Set(record.entries + entries)).sorted()
             Self.addFingerprints(entries.compactMap { plan?.fingerprint(for: $0) }, to: &record)
-            let heldEntries = held.compactMap(relativeEntry(for:))
+            Self.unstage(staged, in: &record)
             if !heldEntries.isEmpty {
                 record.plans.append(DeletionPlan(
                     meetingID: meetingID, paths: heldEntries, state: .held, recordingIDs: plan?.recordingIDs,
@@ -404,6 +412,29 @@ struct PendingFileCleanup: Sendable {
                 ))
             }
         }
+    }
+
+    /// First write of a two-way transition: adds to the stray `held` plan
+    /// the `entries` no plan has yet, and returns them. The stray plan is
+    /// never touched by `cancelDeletion` or `resumeDeletion` of a meeting,
+    /// so a crash before the second write leaves them held there.
+    private func stageNewPaths(_ entries: [String]) throws -> [String] {
+        guard !entries.isEmpty else { return [] }
+        guard case .record(let current) = loadRecord() else { throw RecordError.unreadableRecord }
+        let planned = Set(current.plans.flatMap(\.paths))
+        let staged = entries.filter { !planned.contains($0) }
+        if !staged.isEmpty {
+            try modify { record in Self.hold(staged, for: Self.strayPlanID, in: &record) }
+        }
+        return staged
+    }
+
+    /// Second write: takes the staged entries out of the stray plan (the
+    /// caller holds them in its own plan in the same write).
+    private static func unstage(_ staged: [String], in record: inout Record) {
+        guard !staged.isEmpty, let index = record.plans.firstIndex(where: { $0.meetingID == strayPlanID }) else { return }
+        record.plans[index].paths.removeAll { staged.contains($0) }
+        if record.plans[index].paths.isEmpty { record.plans.remove(at: index) }
     }
 
     private static func addFingerprints(_ fingerprints: [FileFingerprint], to record: inout Record) {
@@ -493,14 +524,13 @@ struct PendingFileCleanup: Sendable {
             }
         }
         // Temporary names left by this pass are new to the record: they are
-        // held in a write of their own (plans gain only, so plans first),
-        // before the plan → list move below (list first). One write mixing
-        // both directions would have no safe order.
-        if !stranded.isEmpty {
-            try modify { record in Self.hold(stranded, for: meetingID, in: &record) }
-        }
+        // staged in the stray plan in a write of their own (plans gain only,
+        // so plans first), before the plan → list move below (list first).
+        // One write mixing both directions would have no safe order.
+        let staged = try stageNewPaths(stranded)
         try modify { record in
             record.plans.removeAll { $0.meetingID == meetingID }
+            Self.unstage(staged, in: &record)
             if !held.isEmpty {
                 record.plans.append(DeletionPlan(
                     meetingID: meetingID, paths: held, state: .held,
@@ -910,6 +940,10 @@ struct PendingFileCleanup: Sendable {
         let fingerprints = record.entryFingerprints.filter { listed.contains($0.path) }
         let planned = Set(previous.plans.flatMap(\.paths))
         let plansGain = record.plans.contains { $0.paths.contains { !planned.contains($0) } }
+        // No transition may also move a path from a plan to the list in the
+        // same write: then neither order would be safe (split it in two).
+        assert(!plansGain || !record.entries.contains { planned.contains($0) && !previous.entries.contains($0) },
+               "a single write both adds plan paths and moves plan paths to the list")
         if plansGain || needsMigration() {
             let stillListed = listed.union(previous.entries)
             try writePlans(record.plans, entryFingerprints: record.entryFingerprints.filter { stillListed.contains($0.path) })
