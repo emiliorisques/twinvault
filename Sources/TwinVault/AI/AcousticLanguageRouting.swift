@@ -137,6 +137,99 @@ enum AutomaticRoutingReason: String, Equatable, Sendable {
     /// Production only: ES/EN was confident, but an unsupported language
     /// reached the caution confidence: the whole recording goes multilingual.
     case confidentSpanishEnglishWithUnsupportedLanguage
+    /// Production only: trusted minority Catalan, but an unsupported language
+    /// reached the caution confidence. Hybrid would let the fast engine take
+    /// that language, so the whole recording goes multilingual.
+    case minorityCatalanWithUnsupportedLanguage
+    /// Production only: ES/EN was confident and Catalan was heard only at
+    /// low confidence, but so spread out that the regional passes would
+    /// exceed `UncertainCatalanRegionBudget`: one whole-file multilingual
+    /// pass instead of many regional ones. Regions are never truncated.
+    case uncertainCatalanTooSpreadForRegions
+}
+
+/// Work budget of the low-confidence Catalan hybrid route
+/// (`confidentSpanishEnglishWithUncertainCatalan`). Checked on the regions
+/// it would decode, after merging overlapping context windows.
+///
+/// - `maximumContextShare` 0.25: the alternative is one whole-file Whisper
+///   pass (100 % of the recording). Regional decoding is less efficient per
+///   second than a single pass (each window is padded to a 30 s Whisper
+///   chunk and pays its own setup), and Parakeet plus the mismatch and gap
+///   repairs still run on top; at a quarter of the recording the hybrid is
+///   still clearly cheaper, beyond that the saving is too small to justify
+///   a transcript stitched from two engines on weak evidence.
+/// - `maximumRegions` 20: weak hits are noise-prone. Real code-switching in
+///   an hour-long meeting gives a handful of Catalan stretches; more than 20
+///   separate weak hits means the language ID is not localising Catalan,
+///   and the honest route is the engine that handles the three languages
+///   everywhere. 20 regions of at least 20 s of context are also already
+///   ≥ 400 s of Whisper work.
+enum UncertainCatalanRegionBudget {
+    static let maximumContextShare = 0.25
+    static let maximumRegions = 20
+
+    /// Whether `regions` fit for a recording whose speech evidence spans
+    /// `recordingDuration` seconds.
+    static func fits(_ regions: [TranscriptionRegion], recordingDuration: TimeInterval) -> Bool {
+        guard !regions.isEmpty, recordingDuration > 0, regions.count <= maximumRegions else { return false }
+        let context = RegionalDecodeWindowPlanner.windows(for: regions)
+            .reduce(0) { $0 + ($1.contextEndTime - $1.contextStartTime) }
+        return context <= maximumContextShare * recordingDuration
+    }
+}
+
+/// One decode of the regional Whisper pass: a context window in one
+/// language and the regions (cores) whose text it provides.
+struct RegionalDecodeWindow: Equatable, Sendable {
+    let contextStartTime: TimeInterval
+    let contextEndTime: TimeInterval
+    let languageCode: String
+    let regions: [TranscriptionRegion]
+
+    /// Whether a decoded segment belongs to one of the cores (same midpoint
+    /// rule as a single region).
+    func keeps(startTime: TimeInterval, endTime: TimeInterval) -> Bool {
+        let midpoint = (startTime + endTime) / 2
+        return regions.contains { midpoint >= $0.startTime && midpoint <= $0.endTime }
+    }
+}
+
+/// Merges regions of the same language whose context windows overlap or
+/// touch, so the same audio is never decoded twice. The cores stay as they
+/// are: only text whose midpoint falls inside one of them is kept, exactly
+/// as with one decode per region.
+enum RegionalDecodeWindowPlanner {
+    static func windows(for regions: [TranscriptionRegion]) -> [RegionalDecodeWindow] {
+        var windows: [RegionalDecodeWindow] = []
+        let byLanguage = Dictionary(grouping: regions, by: \.languageCode)
+        for language in byLanguage.keys.sorted() {
+            let sorted = byLanguage[language]!.sorted {
+                ($0.contextStartTime, $0.startTime) < ($1.contextStartTime, $1.startTime)
+            }
+            var current: RegionalDecodeWindow?
+            for region in sorted {
+                if let open = current, region.contextStartTime <= open.contextEndTime {
+                    current = RegionalDecodeWindow(
+                        contextStartTime: open.contextStartTime,
+                        contextEndTime: max(open.contextEndTime, region.contextEndTime),
+                        languageCode: language,
+                        regions: open.regions + [region]
+                    )
+                } else {
+                    if let open = current { windows.append(open) }
+                    current = RegionalDecodeWindow(
+                        contextStartTime: region.contextStartTime,
+                        contextEndTime: region.contextEndTime,
+                        languageCode: language,
+                        regions: [region]
+                    )
+                }
+            }
+            if let open = current { windows.append(open) }
+        }
+        return windows.sorted { ($0.contextStartTime, $0.languageCode) < ($1.contextStartTime, $1.languageCode) }
+    }
 }
 
 /// What the router does when the evidence is insufficient to trust.
@@ -156,8 +249,10 @@ struct AutomaticRoutingDecision: Equatable, Sendable {
     /// Minimum confidence of the Catalan observations that become regional
     /// passes on `.hybridCatalanRegions`: the trusted ones (0.8), or every
     /// Catalan observation when Catalan was only heard at low confidence.
+    static let uncertainCatalanRegionMinimumConfidence: Double = 0
+
     var catalanRegionMinimumConfidence: Double {
-        reason == .confidentSpanishEnglishWithUncertainCatalan ? 0 : 0.8
+        reason == .confidentSpanishEnglishWithUncertainCatalan ? Self.uncertainCatalanRegionMinimumConfidence : 0.8
     }
 }
 
@@ -243,6 +338,14 @@ struct ConservativeLanguageRouter: Sendable {
             if share >= catalanDominanceThreshold {
                 return AutomaticRoutingDecision(target: .multilingual, reason: .catalanDetected)
             }
+            // Production: hybrid runs the fast engine outside the Catalan
+            // regions, so the unsupported-language guard applies here too.
+            if uncertainEvidencePolicy == .fastWithRepair,
+               fastEngineBlocker(observations: observations) == .unsupportedLanguage {
+                return AutomaticRoutingDecision(
+                    target: .multilingual, reason: .minorityCatalanWithUnsupportedLanguage
+                )
+            }
             return AutomaticRoutingDecision(
                 target: .hybridCatalanRegions,
                 reason: .minorityCatalanDetected
@@ -262,6 +365,16 @@ struct ConservativeLanguageRouter: Sendable {
                     target: .multilingual, reason: .confidentSpanishEnglishWithUnsupportedLanguage
                 )
             case .catalan:
+                let regions = CatalanTranscriptionRegionPlanner.regions(
+                    from: observations,
+                    minimumConfidence: AutomaticRoutingDecision.uncertainCatalanRegionMinimumConfidence
+                )
+                let span = observations.map(\.endTime).max() ?? 0
+                guard UncertainCatalanRegionBudget.fits(regions, recordingDuration: span) else {
+                    return AutomaticRoutingDecision(
+                        target: .multilingual, reason: .uncertainCatalanTooSpreadForRegions
+                    )
+                }
                 return AutomaticRoutingDecision(
                     target: .hybridCatalanRegions, reason: .confidentSpanishEnglishWithUncertainCatalan
                 )

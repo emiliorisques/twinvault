@@ -222,7 +222,9 @@ actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyi
         )
 
         var retained: [WhisperEngineSegment] = []
-        for region in regions {
+        // Overlapping or touching contexts of one language are decoded once;
+        // each kept segment still has its midpoint inside one of the cores.
+        for region in RegionalDecodeWindowPlanner.windows(for: regions) {
             try Task.checkCancellation()
             let buffer = try AudioProcessor.loadAudio(
                 fromPath: audioPath,
@@ -244,8 +246,7 @@ actor LocalWhisperKitEngine: WhisperTranscribingEngine, WhisperLanguageIdentifyi
                 )
             )
             retained.append(contentsOf: map(results, offset: region.contextStartTime).compactMap {
-                let midpoint = ($0.startTime + $0.endTime) / 2
-                guard midpoint >= region.startTime, midpoint <= region.endTime else { return nil }
+                guard region.keeps(startTime: $0.startTime, endTime: $0.endTime) else { return nil }
                 return WhisperEngineSegment(
                     startTime: $0.startTime,
                     endTime: $0.endTime,

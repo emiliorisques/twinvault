@@ -459,3 +459,249 @@ private actor GuardRegionalProvider: RegionalSpeechToTextProvider {
         })
     }
 }
+
+// MARK: - Unsupported guard on every fast-engine exit; weak Catalan budget (Codex mejoras-r3)
+
+final class CatalanRegionBudgetTests: XCTestCase {
+    private func observation(
+        _ start: TimeInterval, _ end: TimeInterval, _ code: String, _ confidence: Double
+    ) -> AcousticLanguageObservation {
+        AcousticLanguageObservation(startTime: start, endTime: end, languageCode: code, confidence: confidence)
+    }
+
+    private func region(
+        _ start: TimeInterval, _ end: TimeInterval, context: (TimeInterval, TimeInterval), _ language: String = "ca"
+    ) -> TranscriptionRegion {
+        TranscriptionRegion(
+            startTime: start, endTime: end, contextStartTime: context.0, contextEndTime: context.1, languageCode: language
+        )
+    }
+
+    /// Codex r3 P2: Spanish, trusted minority Catalan and German at 0.35.
+    private var catalanAndSomeGerman: [AcousticLanguageObservation] {
+        [observation(0, 100, "es", 0.95), observation(100, 110, "ca", 0.9), observation(110, 120, "de", 0.35)]
+    }
+
+    /// Codex r3 P3: 45 minutes, a 1.3 s Catalan hit at 0.05 every 12 s,
+    /// confident Spanish in between.
+    private var spreadWeakCatalan: [AcousticLanguageObservation] {
+        stride(from: 0.0, to: 2_700, by: 12).flatMap {
+            [observation($0, $0 + 1.3, "ca", 0.05), observation($0 + 1.3, $0 + 12, "es", 0.95)]
+        }
+    }
+
+    /// Three weak hits in 45 minutes; the first two have overlapping contexts.
+    private var scatteredWeakCatalan: [AcousticLanguageObservation] {
+        stride(from: 0.0, to: 2_700, by: 10).map { observation($0, $0 + 10, "es", 0.95) } + [
+            observation(600, 601.3, "ca", 0.05),
+            observation(610, 611.3, "ca", 0.1),
+            observation(2_000, 2_001.3, "ca", 0.2)
+        ]
+    }
+
+    // MARK: P2
+
+    func testTrustedMinorityCatalanWithGermanAtCautionGoesMultilingualInProduction() {
+        XCTAssertEqual(
+            ConservativeLanguageRouter.production.fastEngineBlocker(observations: catalanAndSomeGerman),
+            .unsupportedLanguage
+        )
+        XCTAssertEqual(ConservativeLanguageRouter.production.decision(for: catalanAndSomeGerman), AutomaticRoutingDecision(
+            target: .multilingual, reason: .minorityCatalanWithUnsupportedLanguage
+        ))
+        // The default router keeps its behaviour.
+        XCTAssertEqual(ConservativeLanguageRouter().decision(for: catalanAndSomeGerman), AutomaticRoutingDecision(
+            target: .hybridCatalanRegions, reason: .minorityCatalanDetected
+        ))
+        // Without German, trusted minority Catalan still goes hybrid.
+        XCTAssertEqual(
+            ConservativeLanguageRouter.production.decision(for: Array(catalanAndSomeGerman.prefix(2))),
+            AutomaticRoutingDecision(target: .hybridCatalanRegions, reason: .minorityCatalanDetected)
+        )
+    }
+
+    func testTrustedMinorityCatalanWithGermanNeverReachesTheFastEngine() async throws {
+        let fast = BudgetFastProvider(identifier: "test.fast")
+        let multilingual = BudgetRegionalProvider()
+        let provider = RoutingSpeechToTextProvider(
+            languageIdentifier: BudgetObservations(observations: catalanAndSomeGerman),
+            fastProvider: fast,
+            multilingualProvider: multilingual,
+            router: .production
+        )
+        let output = try await provider.transcribe(budgetRequest())
+        XCTAssertEqual(output.engines.first?.parameters["languageRouteReason"], "minorityCatalanWithUnsupportedLanguage")
+        let fastCalls = await fast.calls
+        XCTAssertEqual(fastCalls, 0)
+        let wholeFile = await multilingual.wholeFileCalls
+        XCTAssertEqual(wholeFile, 1)
+    }
+
+    // MARK: P3 budget
+
+    func testBudgetConstants() {
+        XCTAssertEqual(UncertainCatalanRegionBudget.maximumContextShare, 0.25)
+        XCTAssertEqual(UncertainCatalanRegionBudget.maximumRegions, 20)
+    }
+
+    func testSpreadWeakCatalanExceedsTheBudgetAndGoesMultilingual() async throws {
+        let regions = CatalanTranscriptionRegionPlanner.regions(from: spreadWeakCatalan, minimumConfidence: 0)
+        XCTAssertEqual(regions.count, 225)
+        let windows = RegionalDecodeWindowPlanner.windows(for: regions)
+        XCTAssertEqual(windows.count, 1, "overlapping contexts are one decode, not 225")
+        XCTAssertEqual(windows.first?.regions.count, 225)
+        XCTAssertFalse(UncertainCatalanRegionBudget.fits(regions, recordingDuration: 2_700))
+        XCTAssertEqual(ConservativeLanguageRouter.production.decision(for: spreadWeakCatalan), AutomaticRoutingDecision(
+            target: .multilingual, reason: .uncertainCatalanTooSpreadForRegions
+        ))
+        XCTAssertEqual(ConservativeLanguageRouter().decision(for: spreadWeakCatalan).reason, .confidentSpanishEnglish)
+
+        let fast = BudgetFastProvider(identifier: "test.fast")
+        let multilingual = BudgetRegionalProvider()
+        let provider = RoutingSpeechToTextProvider(
+            languageIdentifier: BudgetObservations(observations: spreadWeakCatalan),
+            fastProvider: fast,
+            multilingualProvider: multilingual,
+            router: .production
+        )
+        let output = try await provider.transcribe(budgetRequest())
+        XCTAssertEqual(output.engines.first?.parameters["languageRouteReason"], "uncertainCatalanTooSpreadForRegions")
+        let fastCalls = await fast.calls
+        XCTAssertEqual(fastCalls, 0)
+        let wholeFile = await multilingual.wholeFileCalls
+        XCTAssertEqual(wholeFile, 1, "one whole-file pass")
+        let regional = await multilingual.regionCalls
+        XCTAssertTrue(regional.isEmpty, "no regional pass, nothing truncated")
+    }
+
+    func testTooManyRegionsExceedTheBudgetEvenWithLittleContext() {
+        // 21 isolated cores, each with a small context, in a long recording.
+        let many = (0..<21).map { index -> TranscriptionRegion in
+            let start = Double(index) * 500
+            return region(start, start + 1, context: (start, start + 20))
+        }
+        XCTAssertFalse(UncertainCatalanRegionBudget.fits(many, recordingDuration: 100_000))
+        XCTAssertTrue(UncertainCatalanRegionBudget.fits(Array(many.prefix(20)), recordingDuration: 100_000))
+        XCTAssertFalse(UncertainCatalanRegionBudget.fits([], recordingDuration: 100))
+    }
+
+    func testScatteredWeakCatalanStaysHybridWithMergedContexts() async throws {
+        let decision = ConservativeLanguageRouter.production.decision(for: scatteredWeakCatalan)
+        XCTAssertEqual(decision, AutomaticRoutingDecision(
+            target: .hybridCatalanRegions, reason: .confidentSpanishEnglishWithUncertainCatalan
+        ))
+        let regions = CatalanTranscriptionRegionPlanner.regions(
+            from: scatteredWeakCatalan, minimumConfidence: decision.catalanRegionMinimumConfidence
+        )
+        XCTAssertEqual(regions.map(\.startTime), [600, 610, 2_000])
+        XCTAssertTrue(UncertainCatalanRegionBudget.fits(regions, recordingDuration: 2_700))
+        let windows = RegionalDecodeWindowPlanner.windows(for: regions)
+        XCTAssertEqual(windows.map(\.regions.count), [2, 1])
+        XCTAssertEqual(windows.first?.contextStartTime, 590)
+        XCTAssertEqual(windows.first?.contextEndTime ?? 0, 621.3, accuracy: 1e-9)
+
+        let fast = BudgetFastProvider(identifier: "test.fast")
+        let multilingual = BudgetRegionalProvider()
+        let provider = RoutingSpeechToTextProvider(
+            languageIdentifier: BudgetObservations(observations: scatteredWeakCatalan),
+            fastProvider: fast,
+            multilingualProvider: multilingual,
+            router: .production
+        )
+        let output = try await provider.transcribe(budgetRequest())
+        XCTAssertEqual(output.engines.first?.parameters["languageRouteReason"], "confidentSpanishEnglishWithUncertainCatalan")
+        let wholeFile = await multilingual.wholeFileCalls
+        XCTAssertEqual(wholeFile, 0)
+        let regional = await multilingual.regionCalls
+        XCTAssertEqual(regional.first?.map(\.startTime), [600, 610, 2_000])
+    }
+
+    // MARK: P3 context merge
+
+    func testOverlappingContextsAreMergedAndCoresKept() {
+        let a = region(10, 12, context: (0, 22))
+        let b = region(20, 21, context: (10, 31))      // overlaps a
+        let c = region(41, 42, context: (31, 52))      // touches b
+        let d = region(100, 101, context: (90, 111))   // separate
+        let english = region(15, 16, context: (5, 26), "en") // other language
+        let windows = RegionalDecodeWindowPlanner.windows(for: [d, english, c, a, b])
+
+        XCTAssertEqual(windows.count, 3)
+        XCTAssertEqual(windows[0], RegionalDecodeWindow(
+            contextStartTime: 0, contextEndTime: 52, languageCode: "ca", regions: [a, b, c]
+        ))
+        XCTAssertEqual(windows[1].languageCode, "en")
+        XCTAssertEqual(windows[1].regions, [english])
+        XCTAssertEqual(windows[2].regions, [d])
+        // Only text inside a core is kept, as with one decode per region.
+        XCTAssertTrue(windows[0].keeps(startTime: 10.5, endTime: 11.5))
+        XCTAssertTrue(windows[0].keeps(startTime: 41, endTime: 42))
+        XCTAssertFalse(windows[0].keeps(startTime: 30, endTime: 34), "between cores: context only")
+        // Each second of audio is decoded once per language.
+        let decoded = windows.filter { $0.languageCode == "ca" }.reduce(0) { $0 + ($1.contextEndTime - $1.contextStartTime) }
+        XCTAssertEqual(decoded, 52 + 21)
+    }
+
+    private func budgetRequest() -> TranscriptionRequest {
+        let meetingID = UUID()
+        return TranscriptionRequest(
+            meetingID: meetingID,
+            recordings: [AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a")],
+            localeIdentifiers: ["es-ES", "ca-ES", "en-US"]
+        )
+    }
+}
+
+private struct BudgetObservations: AcousticLanguageIdentifying {
+    let identifier = "test.budget-language-id"
+    let observations: [AcousticLanguageObservation]
+    func identifyLanguages(
+        in recording: AudioRecordingReference,
+        progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> [AcousticLanguageObservation] { observations }
+}
+
+private actor BudgetFastProvider: SpeechToTextProvider {
+    nonisolated let identifier: String
+    private(set) var calls = 0
+
+    init(identifier: String) { self.identifier = identifier }
+
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        calls += 1
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: [TranscriptSegment(
+            meetingID: request.meetingID, startTime: 0, endTime: 100,
+            text: "vamos a revisar el presupuesto con el equipo y lo cerramos",
+            sourceRecordingID: recording.id, providerIdentifier: identifier
+        )])
+    }
+}
+
+private actor BudgetRegionalProvider: RegionalSpeechToTextProvider {
+    nonisolated let identifier = "test.whisper"
+    private(set) var wholeFileCalls = 0
+    private(set) var regionCalls: [[TranscriptionRegion]] = []
+
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        wholeFileCalls += 1
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: [TranscriptSegment(
+            meetingID: request.meetingID, startTime: 0, endTime: 100,
+            text: "anem a revisar el pressupost amb l'equip", sourceRecordingID: recording.id,
+            providerIdentifier: identifier
+        )])
+    }
+
+    func transcribe(_ request: TranscriptionRequest, regions: [TranscriptionRegion]) async throws -> TranscriptionOutput {
+        regionCalls.append(regions)
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: regions.map {
+            TranscriptSegment(
+                meetingID: request.meetingID, startTime: $0.startTime, endTime: $0.endTime,
+                text: "doncs ho tanquem dimarts amb l'equip", sourceRecordingID: recording.id,
+                providerIdentifier: identifier, localeIdentifier: $0.languageCode
+            )
+        })
+    }
+}
