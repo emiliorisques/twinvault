@@ -79,7 +79,7 @@ final class LocalOllamaModelGuardTests: XCTestCase {
             ["remote_host": "https://ollama.com:443", "details": ["family": "gptoss"]],
             ["remote_model": "gpt-oss:120b"],
             ["details": ["family": "gptoss", "remote_host": "https://ollama.com:443"]],
-            ["details": ["parent_model": "gpt-oss:120b-cloud"]]
+            ["details": ["parent_model": "gpt-oss:120b-cloud"], "capabilities": ["completion"]]
         ]
         for show in variants {
             let fake = FakeOllama(model: model)
@@ -102,7 +102,28 @@ final class LocalOllamaModelGuardTests: XCTestCase {
 
     func testEmptyRemoteFieldsAreNotRemote() async throws {
         let fake = FakeOllama(model: model)
-        fake.show = .json(["remote_host": "", "remote_model": NSNull(), "details": ["family": "qwen3moe"]])
+        fake.show = .json([
+            "remote_host": "", "remote_model": NSNull(), "details": ["family": "qwen3moe"], "template": "{{ .Prompt }}"
+        ])
+        _ = try await provider(fake).generateSummary(request)
+        XCTAssertEqual(fake.paths().last, "POST /api/chat")
+    }
+
+    func testATagsEntryWhoseParentIsACloudModelIsRefused() async throws {
+        for (key, parent) in [("parent_model", "x:cloud"), ("parent_model", "gpt-oss:120b-cloud"),
+                              ("parent_name", "glm-4.6:cloud")] {
+            let fake = FakeOllama(model: model)
+            var entry = FakeOllama.tagsEntry(name: model, size: 20_000_000_000)
+            entry["details"] = ["format": "gguf", "family": "gptoss", key: parent]
+            fake.tags = .json(["models": [entry]])
+            await assertRefused(try provider(fake), .modelNotLocal(model))
+            XCTAssertEqual(fake.paths(), ["POST /api/show", "GET /api/tags"], "\(key)=\(parent)")
+        }
+        // A local parent is fine.
+        let fake = FakeOllama(model: model)
+        var entry = FakeOllama.tagsEntry(name: model, size: 20_000_000_000)
+        entry["details"] = ["format": "gguf", "parent_model": "qwen3:8b"]
+        fake.tags = .json(["models": [entry]])
         _ = try await provider(fake).generateSummary(request)
         XCTAssertEqual(fake.paths().last, "POST /api/chat")
     }
@@ -166,6 +187,44 @@ final class LocalOllamaModelGuardTests: XCTestCase {
         }
     }
 
+    func testJSONErrorObjectsOrIncompleteMetadataWithA2xxAreRefused() async throws {
+        let entry = FakeOllama.tagsEntry(name: model, size: 20_000_000_000)
+        let cases: [(String, (FakeOllama) -> Void)] = [
+            ("show 200 error", { $0.show = .json(["error": "cannot inspect model"]) }),
+            ("show 200 error beside fields", {
+                $0.show = .json(["error": "x", "details": ["family": "qwen3moe"], "capabilities": ["completion"]])
+            }),
+            ("show without details", { $0.show = .json(["capabilities": ["completion"], "template": "t"]) }),
+            ("show details not an object", { $0.show = .json(["details": "qwen3moe", "template": "t"]) }),
+            ("show details only", { $0.show = .json(["details": ["family": "qwen3moe"]]) }),
+            ("show content keys null", { $0.show = .json(["details": [:], "modelfile": NSNull()]) }),
+            ("show empty object", { $0.show = .json([:]) }),
+            ("tags 200 error", { $0.tags = .json(["error": "cannot list models"]) }),
+            ("tags error beside models", { $0.tags = .json(["error": "x", "models": [entry]]) }),
+            ("tags non-object entry", { $0.tags = .json(["models": [entry, "qwen3:8b"]]) }),
+            ("tags entry without name", { $0.tags = .json(["models": [entry, ["size": 1]]]) }),
+            ("tags entry with numeric name", { $0.tags = .json(["models": [entry, ["name": 7, "model": 7]]]) })
+        ]
+        for (label, configure) in cases {
+            let fake = FakeOllama(model: model)
+            configure(fake)
+            do {
+                _ = try await provider(fake).generateSummary(request)
+                XCTFail("\(label) must fail")
+            } catch {
+                XCTAssertEqual(error as? LocalSummaryError, .modelNotLocal(model), label)
+            }
+            XCTAssertFalse(fake.paths().contains("POST /api/chat"), label)
+        }
+        // Minimal valid show: details plus one content key.
+        for key in LocalOllamaModelGuard.showContentKeys {
+            let fake = FakeOllama(model: model)
+            fake.show = .json(["details": ["family": "qwen3moe"], key: key == "capabilities" ? ["completion"] : "x"])
+            _ = try await provider(fake).generateSummary(request)
+            XCTAssertEqual(fake.paths().last, "POST /api/chat", key)
+        }
+    }
+
     // MARK: The answer is checked too
 
     func testAResponseFromAnotherModelIsDiscarded() async throws {
@@ -208,7 +267,7 @@ final class LocalOllamaModelGuardTests: XCTestCase {
         ])
 
         // And through the tags list on a third call.
-        fake.show = .json(["details": ["family": "qwen3moe"]])
+        fake.show = .json(["details": ["family": "qwen3moe"], "capabilities": ["completion"]])
         var entry = FakeOllama.tagsEntry(name: model, size: 384)
         entry["remote_host"] = "https://ollama.com:443"
         fake.tags = .json(["models": [entry]])

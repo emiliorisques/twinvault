@@ -68,18 +68,15 @@ struct LocalOllamaModelGuard: Sendable {
         show.setValue("application/json", forHTTPHeaderField: "Content-Type")
         show.httpBody = try JSONSerialization.data(withJSONObject: ["model": model], options: [.sortedKeys])
         let shown = try await Self.metadata(show, baseURL: baseURL, transport: transport, refused: refused)
-        if Self.hasRemoteFields(shown) { throw refused }
-        if let details = shown["details"] as? [String: Any],
-           let parent = details["parent_model"] as? String, Self.nameLooksRemote(parent) {
-            throw refused
-        }
+        guard Self.isShowResponse(shown), !Self.hasRemoteFields(shown) else { throw refused }
+        if Self.parentLooksRemote(shown["details"]) { throw refused }
 
         var tags = URLRequest(
             url: try Self.endpoint("api/tags", baseURL: baseURL), timeoutInterval: Self.metadataTimeout
         )
         tags.httpMethod = "GET"
         let listed = try await Self.metadata(tags, baseURL: baseURL, transport: transport, refused: refused)
-        guard let models = listed["models"] as? [[String: Any]] else { throw refused }
+        guard let models = Self.tagsModels(listed) else { throw refused }
         let wanted = Self.normalized(model)
         let matches = models.filter { entry in
             [entry["name"], entry["model"]].contains { ($0 as? String).map(Self.normalized) == wanted }
@@ -90,6 +87,7 @@ struct LocalOllamaModelGuard: Sendable {
             for name in [entry["name"], entry["model"]].compactMap({ $0 as? String }) where Self.nameLooksRemote(name) {
                 throw refused
             }
+            if Self.parentLooksRemote(entry["details"]) { throw refused }
             guard let size = Self.int64(entry["size"]), size >= Self.minimumLocalModelBytes else { throw refused }
         }
     }
@@ -110,6 +108,47 @@ struct LocalOllamaModelGuard: Sendable {
     }
 
     // MARK: Rules
+
+    /// Fields of every real `/api/show` answer for an installed model
+    /// besides `details`; at least one must be present.
+    static let showContentKeys = ["modelfile", "template", "model_info", "capabilities"]
+
+    /// The minimal `/api/show` schema: no `error` key (Ollama reports
+    /// failures as `{"error": …}`, normally with an error status, but a 2xx
+    /// must not make it pass), `details` as an object (always present for
+    /// an installed model: format, family, parameter size, quantization),
+    /// and at least one of `showContentKeys`, which only a model with a
+    /// manifest on disk has. Fewer keys are required so that an Ollama
+    /// version that drops one of them still works; anything less is not
+    /// enough to say what the model is.
+    static func isShowResponse(_ object: [String: Any]) -> Bool {
+        object["error"] == nil
+            && object["details"] is [String: Any]
+            && showContentKeys.contains { object[$0] != nil && !(object[$0] is NSNull) }
+    }
+
+    /// The `/api/tags` entries, or nil unless there is no `error` key and
+    /// `models` is an array of objects each with a string `name` or `model`.
+    static func tagsModels(_ object: [String: Any]) -> [[String: Any]]? {
+        guard object["error"] == nil, let array = object["models"] as? [Any] else { return nil }
+        var models: [[String: Any]] = []
+        for element in array {
+            guard let entry = element as? [String: Any],
+                  entry["name"] is String || entry["model"] is String else { return nil }
+            models.append(entry)
+        }
+        return models
+    }
+
+    /// True when `details` has a `parent_*` string (Ollama sets
+    /// `parent_model` for a model created or copied from another) that
+    /// names a cloud model, as in `x:cloud`.
+    static func parentLooksRemote(_ details: Any?) -> Bool {
+        guard let details = details as? [String: Any] else { return false }
+        return details.contains { key, value in
+            key.lowercased().hasPrefix("parent") && (value as? String).map(nameLooksRemote) == true
+        }
+    }
 
     /// True when `cloud` is a component of the name or tag, as in
     /// `gpt-oss:120b-cloud`, `glm-4.6:cloud` or `cloud/model`.
