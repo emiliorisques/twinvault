@@ -404,7 +404,9 @@ struct PendingFileCleanup: Sendable {
             let entries = failed.compactMap(relativeEntry(for:))
             record.entries = Array(Set(record.entries + entries)).sorted()
             Self.addFingerprints(entries.compactMap { plan?.fingerprint(for: $0) }, to: &record)
-            Self.unstage(staged, in: &record)
+            // Every path this plan holds leaves the stray plan, also ones
+            // staged by an earlier attempt that failed after staging.
+            Self.unstage(staged + heldEntries, in: &record)
             if !heldEntries.isEmpty {
                 record.plans.append(DeletionPlan(
                     meetingID: meetingID, paths: heldEntries, state: .held, recordingIDs: plan?.recordingIDs,
@@ -530,7 +532,7 @@ struct PendingFileCleanup: Sendable {
         let staged = try stageNewPaths(stranded)
         try modify { record in
             record.plans.removeAll { $0.meetingID == meetingID }
-            Self.unstage(staged, in: &record)
+            Self.unstage(staged + stranded, in: &record)
             if !held.isEmpty {
                 record.plans.append(DeletionPlan(
                     meetingID: meetingID, paths: held, state: .held,
@@ -932,6 +934,23 @@ struct PendingFileCleanup: Sendable {
     /// - List first otherwise: plan → list moves (pending entries), and
     ///   entries added to the list.
     /// A single transition never moves paths both ways (see `resumeDeletion`).
+    /// Whether going from `previous` to `next` both adds a path to the
+    /// plans and moves one from the plans to the list: no write order is
+    /// safe for that. A move is a path that **leaves** every plan and
+    /// **appears** in the list; entries are compared in their relative form
+    /// (legacy absolute entries normalized as `retryReport` does), so a path
+    /// that only changes representation, or stays in a plan, is no move.
+    func mixesDirections(_ next: Record, replacing previous: Record) -> Bool {
+        let normalize = { (entry: String) in self.migrated(entry) ?? entry }
+        let oldPlanned = Set(previous.plans.flatMap(\.paths).map(normalize))
+        let newPlanned = Set(next.plans.flatMap(\.paths).map(normalize))
+        guard !newPlanned.subtracting(oldPlanned).isEmpty else { return false }
+        let oldListed = Set(previous.entries.map(normalize))
+        let newListed = Set(next.entries.map(normalize))
+        let leftPlans = oldPlanned.subtracting(newPlanned)
+        return !newListed.subtracting(oldListed).intersection(leftPlans).isEmpty
+    }
+
     private func write(_ record: Record, replacing previous: Record) throws {
         try FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
@@ -942,7 +961,7 @@ struct PendingFileCleanup: Sendable {
         let plansGain = record.plans.contains { $0.paths.contains { !planned.contains($0) } }
         // No transition may also move a path from a plan to the list in the
         // same write: then neither order would be safe (split it in two).
-        assert(!plansGain || !record.entries.contains { planned.contains($0) && !previous.entries.contains($0) },
+        assert(!mixesDirections(record, replacing: previous),
                "a single write both adds plan paths and moves plan paths to the list")
         if plansGain || needsMigration() {
             let stillListed = listed.union(previous.entries)

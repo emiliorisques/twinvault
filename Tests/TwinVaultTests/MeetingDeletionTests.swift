@@ -1892,6 +1892,97 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         }
     }
 
+    // MARK: The mixed-write check ignores normalization (Codex r16 P2)
+
+    /// Legacy absolute entries for `a` and `b`; a plan holds `audio/a.m4a`,
+    /// which a stored meeting references. The retry keeps `a` (now in its
+    /// relative form) and holds `b`: no path left a plan, so this is no
+    /// mixed write (the Debug `assert` does not fire) and the state is right.
+    func testNormalizedReferencedEntryIsNoPlanToListMove() throws {
+        let a = paths.audioDirectory.appending(path: "a.m4a")
+        let b = paths.audioDirectory.appending(path: "b.m4a")
+        try Data("a".utf8).write(to: a)
+        try Data("b".utf8).write(to: b)
+        let meetingID = UUID()
+        try record.prepareDeletion(meetingID: meetingID, urls: [a])
+        try JSONEncoder().encode([a.path, b.path]).write(to: record.storeURL)
+
+        let report = record.retryReport(referenced: ["audio/a.m4a"])
+
+        XCTAssertFalse(report.writeFailed)
+        XCTAssertEqual(report.inUse, ["audio/a.m4a"])
+        XCTAssertEqual(report.held, ["audio/b.m4a"])
+        XCTAssertEqual(record.load(), ["audio/a.m4a"])
+        XCTAssertEqual(record.plans().first { $0.meetingID == meetingID }?.paths, ["audio/a.m4a"])
+        XCTAssertEqual(record.plans().first { $0.meetingID == PendingFileCleanup.strayPlanID }?.paths, ["audio/b.m4a"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: a.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: b.path))
+    }
+
+    /// The detection itself: a real mixed write is caught; a change of
+    /// representation, a path that stays planned, or a one-way move is not.
+    func testMixedDirectionDetection() {
+        typealias Record = PendingFileCleanup.Record
+        func plan(_ id: UUID, _ paths: [String], _ state: PendingFileCleanup.DeletionPlan.State = .committed)
+            -> PendingFileCleanup.DeletionPlan {
+            PendingFileCleanup.DeletionPlan(meetingID: id, paths: paths, state: state)
+        }
+        let meeting = UUID()
+        let stray = PendingFileCleanup.strayPlanID
+        let absoluteA = paths.audioDirectory.appending(path: "a.m4a").path
+
+        // plan → list and → held in one write: mixed.
+        XCTAssertTrue(record.mixesDirections(
+            Record(entries: ["audio/x.m4a"], plans: [plan(stray, ["audio/t.m4a"], .held)]),
+            replacing: Record(entries: [], plans: [plan(meeting, ["audio/x.m4a"])])
+        ))
+        // Codex r16 case: `a` normalized and still planned, `b` held.
+        XCTAssertFalse(record.mixesDirections(
+            Record(entries: ["audio/a.m4a"], plans: [plan(meeting, ["audio/a.m4a"]), plan(stray, ["audio/b.m4a"], .held)]),
+            replacing: Record(entries: [absoluteA, "audio/b.m4a"], plans: [plan(meeting, ["audio/a.m4a"])])
+        ))
+        // A planned path newly listed but kept in its plan: no move.
+        XCTAssertFalse(record.mixesDirections(
+            Record(entries: ["audio/x.m4a"], plans: [plan(meeting, ["audio/x.m4a"]), plan(stray, ["audio/t.m4a"], .held)]),
+            replacing: Record(entries: [], plans: [plan(meeting, ["audio/x.m4a"])])
+        ))
+        // plan → list only, and → held only: one way each.
+        XCTAssertFalse(record.mixesDirections(
+            Record(entries: ["audio/x.m4a"], plans: []),
+            replacing: Record(entries: [], plans: [plan(meeting, ["audio/x.m4a"])])
+        ))
+        XCTAssertFalse(record.mixesDirections(
+            Record(entries: [], plans: [plan(stray, ["audio/t.m4a"], .held)]),
+            replacing: Record(entries: ["audio/t.m4a"], plans: [])
+        ))
+    }
+
+    /// `finishDeletion` failing after its staging write, then run again:
+    /// the temporary name is held once, in the meeting's plan, and the
+    /// stray plan does not keep a duplicate.
+    func testFinishDeletionRetriedAfterStagingLeavesNoDuplicate() throws {
+        let failedFile = paths.audioDirectory.appending(path: "fallo.m4a")
+        let temporary = paths.audioDirectory.appending(path: PendingFileCleanup.temporaryPrefix + "otra.m4a")
+        let temporaryEntry = "audio/" + temporary.lastPathComponent
+        try Data("original".utf8).write(to: failedFile)
+        try Data("apartado".utf8).write(to: temporary)
+        let meetingID = UUID()
+        try record.prepareDeletion(meetingID: meetingID, urls: [failedFile])
+        try record.commitDeletion(meetingID: meetingID)
+
+        var failing = record
+        let counter = WriteCounter(failingAt: 3)
+        failing.beforeWrite = { _ in try counter.tick() }
+        XCTAssertThrowsError(try failing.finishDeletion(meetingID: meetingID, failed: [failedFile], held: [temporary]))
+        XCTAssertEqual(record.plans().first { $0.meetingID == PendingFileCleanup.strayPlanID }?.paths, [temporaryEntry], "staged")
+
+        try record.finishDeletion(meetingID: meetingID, failed: [failedFile], held: [temporary])
+
+        XCTAssertNil(record.plans().first { $0.meetingID == PendingFileCleanup.strayPlanID })
+        XCTAssertEqual(record.plans().map(\.paths), [[temporaryEntry]])
+        XCTAssertEqual(record.load(), ["audio/fallo.m4a"])
+    }
+
     private func inListOrPlan(_ entry: String) -> Bool {
         record.load().contains(entry) || record.plans().contains { $0.paths.contains(entry) }
     }
