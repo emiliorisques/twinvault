@@ -469,7 +469,10 @@ struct PendingFileCleanup: Sendable {
         var held: [String] = []
         var stranded: [String] = []
         if plan.files == nil {
-            pending = plan.paths.filter { !referenced.contains($0) }
+            // Written before fingerprints existed: nothing can prove these
+            // files are the deleted meeting's, so they are held, not listed
+            // for automatic removal.
+            held = plan.paths.filter { !referenced.contains($0) }
         } else {
             for path in plan.paths where !referenced.contains(path) {
                 guard let expected = plan.fingerprint(for: path), let (folder, name) = parse(path) else {
@@ -572,12 +575,16 @@ struct PendingFileCleanup: Sendable {
         var unreadable = false
         /// Entries whose path a stored meeting uses: skipped, kept listed.
         var inUse: [String] = []
+        /// Entries with no SHA-256 identity (listed by older builds, or
+        /// refused before they could be fingerprinted): never removed; moved
+        /// from the list to a `held` plan, shown for manual review.
+        var held: [String] = []
 
         /// Every entry still pending (none known when `unreadable`).
         var pending: [String] { Array(Set(failed + refused + unverified + inUse)).sorted() }
         /// Nothing left: every listed file was removed or is already gone.
         var isEmpty: Bool {
-            !unreadable && failed.isEmpty && refused.isEmpty && unverified.isEmpty && inUse.isEmpty
+            !unreadable && failed.isEmpty && refused.isEmpty && unverified.isEmpty && inUse.isEmpty && held.isEmpty
         }
     }
 
@@ -598,9 +605,11 @@ struct PendingFileCleanup: Sendable {
     @discardableResult
     ///
     /// Entries in `referenced` (used by a stored meeting) are skipped and
-    /// kept. An entry with a known fingerprint is removed only if the file
-    /// still matches it; an entry without one (listed by an older build) is
-    /// removed as before: a regular file reached without links.
+    /// kept. An entry is removed only if the file still matches its known
+    /// fingerprint (metadata and SHA-256). An entry without one (listed by an
+    /// older build, or refused through a link before it could be hashed) is
+    /// never removed: whatever is at that path now may be another file, so
+    /// it moves to a `held` plan for the owner to review.
     func retryReport(referenced: Set<String> = []) -> RetryResult {
         var result = RetryResult()
         let stored: [String]
@@ -626,9 +635,22 @@ struct PendingFileCleanup: Sendable {
                 result.inUse.append(entry)
                 continue
             }
+            guard let expected = Self.knownFingerprint(for: entry, in: current), expected.sha256 != nil else {
+                // No identity: nothing is removed. Only looked at, without
+                // following links: gone → dropped; blocked by a link or not
+                // a regular file → kept listed (refused); a regular file →
+                // held, since it may not be the deleted meeting's.
+                switch Self.probe(named: name, in: folder, trustedAncestor: trustedAncestor) {
+                case .absent: break
+                case .removed: result.held.append(entry)
+                case .failed: result.failed.append(entry)
+                default: result.refused.append(entry)
+                }
+                continue
+            }
             switch Self.removeRegularFile(
                 named: name, in: folder, allowedExtensions: allowedExtensions, trustedAncestor: trustedAncestor,
-                expected: Self.knownFingerprint(for: entry, in: current)
+                expected: expected
             ) {
             case .removed, .absent: break
             case .refused, .changed: result.refused.append(entry)
@@ -641,7 +663,7 @@ struct PendingFileCleanup: Sendable {
         // Plans are left as they are (they belong to deletions in progress),
         // except for temporary names left by this retry, which are held.
         current.entries = result.pending
-        Self.hold(stranded, for: Self.strayPlanID, in: &current)
+        Self.hold(stranded + result.held, for: Self.strayPlanID, in: &current)
         let listed = Set(current.entries)
         current.entryFingerprints = current.entryFingerprints.filter { listed.contains($0.path) }
         try? write(current)
@@ -743,6 +765,22 @@ struct PendingFileCleanup: Sendable {
     }
 
     struct OutcomeError: Error { let value: RemovalOutcome }
+
+    /// What is at `name` in `directory`, reached without following links,
+    /// touching nothing: `.removed` stands for "a regular file is there".
+    private static func probe(named name: String, in directory: URL, trustedAncestor: URL?) -> RemovalOutcome {
+        let descriptor: Int32
+        switch openFolder(directory, trustedAncestor: trustedAncestor) {
+        case .success(let opened): descriptor = opened
+        case .failure(let outcome): return outcome.value
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT ? .absent : .failed(errno)
+        }
+        return (info.st_mode & S_IFMT) == S_IFREG ? .removed : .refused
+    }
 
     /// Points of a verified removal, for tests (`stage` parameter).
     enum RemovalStage: Sendable {

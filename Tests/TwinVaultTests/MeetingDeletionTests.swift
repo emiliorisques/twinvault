@@ -390,7 +390,7 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertTrue(cleanup.unverifiedEntries().isEmpty, "it can be validated")
 
         XCTAssertTrue(cleanup.retry().isEmpty)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "no SHA-256 identity: held, not removed")
         XCTAssertTrue(cleanup.load().isEmpty)
 
         // The same through the app: nothing pending after launch.
@@ -403,8 +403,8 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         )
         model.vaultPaths = paths
         await model.load()
-        XCTAssertFalse(model.hasIncompleteDeletion)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(model.hasIncompleteDeletion, "held, shown for manual review")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.path))
     }
 
@@ -579,7 +579,7 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(report.refused, ["audio/enlace.m4a"])
         XCTAssertEqual(report.unverified, [outside.path])
         XCTAssertEqual(Set(cleanup.load()), ["audio/enlace.m4a", outside.path])
-        XCTAssertFalse(fm.fileExists(atPath: regular.path))
+        XCTAssertTrue(fm.fileExists(atPath: regular.path), "no SHA-256 identity: held, not removed")
         XCTAssertTrue(fm.fileExists(atPath: outside.path))
         XCTAssertEqual(cleanup.retry(), [], "no failure this time")
         XCTAssertEqual(Set(cleanup.load()), ["audio/enlace.m4a", outside.path], "still pending after retry()")
@@ -1112,11 +1112,11 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         await model.load()
 
         for file in [audio, script, leftover] {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), file.lastPathComponent)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), file.lastPathComponent)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: record.storeURL.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: plansFile.path))
-        XCTAssertFalse(model.hasIncompleteDeletion)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plansFile.path), "held plans")
+        XCTAssertTrue(model.hasIncompleteDeletion)
     }
 
     /// Migration writes the plans file first, then the list. Stopped between
@@ -1199,10 +1199,10 @@ final class MeetingDeletionCleanupTests: XCTestCase {
 
             let model = makeModel(repository)
             await model.load()
-            XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: script.path))
-            XCTAssertTrue(record.plans().isEmpty)
-            XCTAssertFalse(model.hasIncompleteDeletion)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: script.path))
+            XCTAssertEqual(record.plans().map(\.state), [.held])
+            XCTAssertTrue(model.hasIncompleteDeletion)
         }
     }
 
@@ -1703,6 +1703,63 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertNotNil(stored.entryFingerprints.first?.sha256)
         // The list itself stays a bare list.
         XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: record.storeURL)), ["audio/anotado.m4a"])
+    }
+
+    // MARK: No removal without SHA-256 identity (Codex r13 P1)
+
+    /// A link blocks `audio/x.m4a`, so it stays listed without identity. The
+    /// link is then replaced by a real folder holding a new `x.m4a`: the
+    /// retry does not remove it; it is held for manual review.
+    func testLinkReplacedByARealFolderDoesNotLoseTheNewFile() async throws {
+        let fm = FileManager.default
+        let vault = root.appending(path: "vault-cambia")
+        let external = root.appending(path: "fuera-cambia")
+        try fm.createDirectory(at: vault.appending(path: "scripts"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: vault.appending(path: "audio"), withDestinationURL: external)
+        try Data("de fuera".utf8).write(to: external.appending(path: "x.m4a"))
+        let paths = VaultPaths(root: vault, trustedAncestor: root)
+        let cleanup = PendingFileCleanup(
+            storeURL: vault.appending(path: "pending-cleanup.json"),
+            allowedDirectories: [paths.audioDirectory, vault.appending(path: "scripts")],
+            trustedAncestor: root
+        )
+        try cleanup.record([paths.audioDirectory.appending(path: "x.m4a")])
+        XCTAssertEqual(cleanup.load(), ["audio/x.m4a"])
+        XCTAssertEqual(cleanup.retryReport().refused, ["audio/x.m4a"], "blocked by the link, kept")
+
+        try fm.removeItem(at: vault.appending(path: "audio"))
+        try fm.createDirectory(at: vault.appending(path: "audio"), withIntermediateDirectories: true)
+        let newFile = vault.appending(path: "audio/x.m4a")
+        try Data("archivo nuevo".utf8).write(to: newFile)
+
+        let report = cleanup.retryReport()
+        XCTAssertEqual(report.held, ["audio/x.m4a"])
+        XCTAssertEqual(try Data(contentsOf: newFile), Data("archivo nuevo".utf8), "the new file survives")
+        XCTAssertEqual(cleanup.load(), [])
+        XCTAssertEqual(cleanup.plans().first { $0.meetingID == PendingFileCleanup.strayPlanID }?.paths, ["audio/x.m4a"])
+        XCTAssertTrue(fm.fileExists(atPath: external.appending(path: "x.m4a").path))
+
+        // Held: later retries never remove it.
+        cleanup.retry()
+        XCTAssertTrue(fm.fileExists(atPath: newFile.path))
+    }
+
+    /// A legacy plan without `files` (older format) is held, not turned into
+    /// self-removing entries.
+    func testLegacyPlanWithoutFilesIsHeld() throws {
+        let file = paths.audioDirectory.appending(path: "plan-viejo.m4a")
+        try Data("x".utf8).write(to: file)
+        let id = UUID()
+        try JSONSerialization.data(withJSONObject: ["version": 1, "plans": [[
+            "meetingID": id.uuidString, "paths": ["audio/plan-viejo.m4a"], "state": "committed"
+        ]]]).write(to: plansFile)
+
+        try record.resumeDeletion(meetingID: id)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(record.plans().map(\.state), [.held])
+        XCTAssertEqual(record.load(), [])
     }
 
     /// Control: the same depth with real folders is removed through the chain.
