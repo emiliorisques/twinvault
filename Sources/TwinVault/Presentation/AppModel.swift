@@ -848,6 +848,8 @@ final class AppModel {
             sourceRecordingID: sourceRecordingID,
             corrections: meeting.speakerClusterCorrections
         )
+        let unlinkedVoice = MeetingVoice(sourceRecordingID: sourceRecordingID, speakerID: canonicalIdentifier)
+        let unlinkedPersonIDs = VoiceNaming.assignedPersonID(of: unlinkedVoice, in: meeting).map { Set([$0]) } ?? []
         let removedParticipantIDs = Set(meeting.speakerPersonAssignments.compactMap { assignment in
             assignment.sourceRecordingID == sourceRecordingID
                 && assignment.canonicalTemporarySpeakerID == canonicalIdentifier
@@ -870,11 +872,13 @@ final class AppModel {
         do {
             try await persistMeeting(meeting)
             await load()
-            // The name was wrong or withdrawn: its voiceprint goes too.
+            // The name was wrong or withdrawn: its voiceprint goes too. Only
+            // that person's, and only if the voice is not named as them again
+            // by now (re-checked in the store's transaction): a newer name
+            // given meanwhile keeps its voiceprint.
             if let store = voiceprintStore {
-                try? await store.deleteVoiceprints(
-                    meetingID: meetingID, sourceRecordingID: sourceRecordingID,
-                    temporarySpeakerID: canonicalIdentifier
+                try? await store.pruneVoiceprintsOfUnnamedVoice(
+                    meetingID: meetingID, voice: unlinkedVoice, personIDs: unlinkedPersonIDs
                 )
                 voiceprints = (try? await store.voiceprints()) ?? voiceprints
             }
@@ -1079,12 +1083,10 @@ final class AppModel {
               ),
               embedding.speechDuration >= VoiceIdentityPolicy.minimumSpeechForVoiceprint else { return }
         do {
-            try await store.deleteVoiceprints(
-                meetingID: meetingID, sourceRecordingID: sourceRecordingID, temporarySpeakerID: canonical
-            )
-            // Refused if the name was removed or «No es una voz» was given
-            // while this was pending.
-            let result = try await store.addVoiceprintOfNamedVoice(
+            // Replaces the voice's earlier voiceprints in the same step as
+            // the name check: refused, touching nothing, if the name was
+            // removed or changed or «No es una voz» was given meanwhile.
+            let result = try await store.replaceVoiceprintOfNamedVoice(
                 Voiceprint(
                     personID: personID, vector: embedding.vector, sourceMeetingID: meetingID,
                     sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical

@@ -208,13 +208,20 @@ protocol VoiceprintStore: Sendable {
     /// always is.
     @discardableResult
     func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult
-    /// The voiceprint of a voice the owner just named: like `addVoiceprint`,
-    /// and also only while that voice is still named as the voiceprint's
-    /// person and not marked «No es una voz», checked in the same step as
-    /// the insert (`.sourceVoiceNoLongerNamed` otherwise). A name removed or
-    /// a «No es una voz» given while the insert was pending wins.
+    /// The voiceprint of a voice the owner just named, replacing the ones
+    /// taken from that voice before. All in one step, and only while that
+    /// voice is still named as the voiceprint's person and not marked «No es
+    /// una voz»: otherwise no voiceprint is touched and the result is
+    /// `.sourceVoiceNoLongerNamed`. A name removed or changed, or a «No es
+    /// una voz», given while this was pending wins, and a later name's
+    /// voiceprint is never removed by an earlier, stale naming.
     @discardableResult
-    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult
+    func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult
+    /// After a name is removed: removes the voice's voiceprints of
+    /// `personIDs` (the people unlinked), re-checking the stored meeting in
+    /// the same step: a person the voice is named as again by then keeps
+    /// them, and voiceprints of anyone else (a newer name) are never touched.
+    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws
     func deleteVoiceprints(personID: UUID) async throws
     /// Removes voiceprints taken from one voice (when its name is removed).
     func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws
@@ -230,12 +237,22 @@ protocol VoiceprintStore: Sendable {
 }
 
 extension VoiceprintStore {
-    /// For stores that cannot see the meeting (test wrappers forwarding to a
-    /// real store): only the meeting check of `addVoiceprint` applies. The
-    /// SQLite repository and `InMemoryVoiceprintStore` implement the full check.
+    /// Only for stores that cannot see the meeting (test wrappers forwarding
+    /// to a real store): not atomic and without the name check. The SQLite
+    /// repository and `InMemoryVoiceprintStore` implement the guarded version.
     @discardableResult
-    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
-        try await addVoiceprint(voiceprint, cap: cap)
+    func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        if let meetingID = voiceprint.sourceMeetingID, let recordingID = voiceprint.sourceRecordingID,
+           let speakerID = voiceprint.sourceTemporarySpeakerID {
+            try await deleteVoiceprints(meetingID: meetingID, sourceRecordingID: recordingID, temporarySpeakerID: speakerID)
+        }
+        return try await addVoiceprint(voiceprint, cap: cap)
+    }
+
+    /// Only for test wrappers (see above): removes the voice's voiceprints
+    /// without re-checking the meeting.
+    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws {
+        try await deleteVoiceprints(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID, temporarySpeakerID: voice.speakerID)
     }
 }
 
@@ -249,7 +266,7 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
     /// `meetingExists` plays the role of the meetings table; meetings passed
     /// to `deleteMeeting(id:)` never exist again. `sourceVoiceIsNamed` plays
     /// the role of the meeting's assignments and decisions for
-    /// `addVoiceprintOfNamedVoice` (see `VoiceNaming.voiceprintSourceIsStillNamed`).
+    /// `replaceVoiceprintOfNamedVoice` (see `VoiceNaming.voiceprintSourceIsStillNamed`).
     init(
         meetingExists: @escaping @Sendable (UUID) async -> Bool = { _ in true },
         sourceVoiceIsNamed: @escaping @Sendable (Voiceprint) async -> Bool = { _ in true }
@@ -277,20 +294,47 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
     @discardableResult
     func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async -> VoiceDataWriteResult {
         if let source = voiceprint.sourceMeetingID, !(await exists(source)) { return .sourceMeetingGone }
+        append(voiceprint, cap: cap)
+        return .saved
+    }
+
+    private func append(_ voiceprint: Voiceprint, cap: Int) {
         prints.append(voiceprint)
         let own = prints.filter { $0.personID == voiceprint.personID }
             .sorted { $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt > $1.createdAt }
         let kept = Set(own.prefix(max(1, cap)).map(\.id))
         prints.removeAll { $0.personID == voiceprint.personID && !kept.contains($0.id) }
+    }
+
+    /// Mirrors the SQLite semantics, with the closures answering for the
+    /// meeting: checks first; only then removes the voice's earlier
+    /// voiceprints and appends, with no suspension in between.
+    @discardableResult
+    func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async -> VoiceDataWriteResult {
+        if let source = voiceprint.sourceMeetingID, !(await exists(source)) { return .sourceMeetingGone }
+        guard await sourceVoiceIsNamed(voiceprint) else { return .sourceVoiceNoLongerNamed }
+        if let source = voiceprint.sourceMeetingID, deletedMeetingIDs.contains(source) { return .sourceMeetingGone }
+        if let meetingID = voiceprint.sourceMeetingID, let recordingID = voiceprint.sourceRecordingID,
+           let speakerID = voiceprint.sourceTemporarySpeakerID {
+            prints.removeAll {
+                $0.sourceMeetingID == meetingID && $0.sourceRecordingID == recordingID
+                    && $0.sourceTemporarySpeakerID == speakerID
+            }
+        }
+        append(voiceprint, cap: cap)
         return .saved
     }
 
-    /// Mirrors the SQLite check, with the closures answering for the meeting.
-    @discardableResult
-    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async -> VoiceDataWriteResult {
-        if let source = voiceprint.sourceMeetingID, !(await exists(source)) { return .sourceMeetingGone }
-        guard await sourceVoiceIsNamed(voiceprint) else { return .sourceVoiceNoLongerNamed }
-        return await addVoiceprint(voiceprint, cap: cap)
+    /// Mirrors the SQLite semantics: a voiceprint of the unlinked people
+    /// goes unless its voice is named as that person again.
+    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async {
+        let candidates = prints.filter {
+            $0.sourceMeetingID == meetingID && $0.sourceRecordingID == voice.sourceRecordingID
+                && $0.sourceTemporarySpeakerID == voice.speakerID && personIDs.contains($0.personID)
+        }
+        var doomed = Set<UUID>()
+        for candidate in candidates where !(await sourceVoiceIsNamed(candidate)) { doomed.insert(candidate.id) }
+        prints.removeAll { doomed.contains($0.id) }
     }
 
     func deleteVoiceprints(personID: UUID) { prints.removeAll { $0.personID == personID } }

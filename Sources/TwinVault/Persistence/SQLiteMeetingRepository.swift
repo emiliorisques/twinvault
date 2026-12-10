@@ -439,7 +439,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
 
         // «No es una voz»: the voice's voiceprints go in this same write, so
         // a voiceprint insert pending meanwhile is either removed here or
-        // refused afterwards (`addVoiceprintOfNamedVoice`).
+        // refused afterwards (`replaceVoiceprintOfNamedVoice`).
         for decision in meeting.voiceNamingDecisions where decision.kind == .notAVoice {
             let discard = try prepare("""
                 DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
@@ -1013,15 +1013,17 @@ extension SQLiteMeetingRepository: VoiceprintStore {
         return result
     }
 
-    /// The source voice is checked in the same transaction as the insert
-    /// (`BEGIN IMMEDIATE`, so no meeting save interleaves): still named as
-    /// that person in `speaker_person_assignments` and not marked «No es una
-    /// voz» in the meeting payload. Marking «No es una voz» removes the
-    /// voice's voiceprints in the meeting's own save (`saveMeeting`), so
-    /// either the insert runs first and is removed there, or it runs after
-    /// and is refused here.
+    /// The source voice is checked in the same transaction as the
+    /// replacement (`BEGIN IMMEDIATE`, so no meeting save interleaves):
+    /// still named as that person in `speaker_person_assignments` and not
+    /// marked «No es una voz» in the meeting payload. Only then are the
+    /// voice's earlier voiceprints deleted and the new one inserted; when the
+    /// check fails no voiceprint is touched. Marking «No es una voz» removes
+    /// the voice's voiceprints in the meeting's own save (`saveMeeting`), so
+    /// either this runs first and is removed there, or it runs after and is
+    /// refused here.
     @discardableResult
-    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+    func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
         guard let meetingID = voiceprint.sourceMeetingID else { return try await addVoiceprint(voiceprint, cap: cap) }
         try await prepareIfNeeded()
         var result = VoiceDataWriteResult.saved
@@ -1034,9 +1036,45 @@ extension SQLiteMeetingRepository: VoiceprintStore {
                 result = .sourceVoiceNoLongerNamed
                 return
             }
+            if let recordingID = voiceprint.sourceRecordingID, let speakerID = voiceprint.sourceTemporarySpeakerID {
+                let previous = try prepare("""
+                    DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
+                        AND source_temporary_speaker_id = ?
+                    """)
+                defer { sqlite3_finalize(previous) }
+                bind(meetingID.uuidString, to: 1, in: previous)
+                bind(recordingID.uuidString, to: 2, in: previous)
+                bind(speakerID, to: 3, in: previous)
+                try stepDone(previous)
+            }
             result = try insertVoiceprint(voiceprint, cap: cap)
         }
         return result
+    }
+
+    /// In one transaction with a re-read of the stored assignments: deletes
+    /// the voice's voiceprints of `personIDs`, except those of the person the
+    /// voice is named as by now. Voiceprints of other people are never
+    /// touched, so a newer name keeps its voiceprint.
+    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws {
+        try await prepareIfNeeded()
+        try transaction {
+            // A deleted meeting has no voiceprints left (see `delete(id:)`).
+            guard let meeting = try meetingValue(id: meetingID) else { return }
+            let current = VoiceNaming.assignedPersonID(of: voice, in: meeting)
+            for personID in personIDs where personID != current {
+                let statement = try prepare("""
+                    DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
+                        AND source_temporary_speaker_id = ? AND person_id = ?
+                    """)
+                defer { sqlite3_finalize(statement) }
+                bind(meetingID.uuidString, to: 1, in: statement)
+                bind(voice.sourceRecordingID.uuidString, to: 2, in: statement)
+                bind(voice.speakerID, to: 3, in: statement)
+                bind(personID.uuidString, to: 4, in: statement)
+                try stepDone(statement)
+            }
+        }
     }
 
     /// Inside a transaction: the conditional insert and the per-person cap.

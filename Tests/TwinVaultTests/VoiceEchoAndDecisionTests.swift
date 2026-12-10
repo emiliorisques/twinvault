@@ -361,9 +361,9 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
                        sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2")
         }
         // Named as Ana: saved. Not named as Bea: refused.
-        let saved = try await fixture.repository.addVoiceprintOfNamedVoice(print(ana), cap: 12)
+        let saved = try await fixture.repository.replaceVoiceprintOfNamedVoice(print(ana), cap: 12)
         XCTAssertEqual(saved, .saved)
-        let otherPerson = try await fixture.repository.addVoiceprintOfNamedVoice(print(bea), cap: 12)
+        let otherPerson = try await fixture.repository.replaceVoiceprintOfNamedVoice(print(bea), cap: 12)
         XCTAssertEqual(otherPerson, .sourceVoiceNoLongerNamed)
 
         // The save that records «No es una voz» removes the voice's prints,
@@ -374,13 +374,13 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         try await fixture.repository.save(meeting)
         let afterMark = try await fixture.repository.voiceprints()
         XCTAssertTrue(afterMark.isEmpty)
-        let late = try await fixture.repository.addVoiceprintOfNamedVoice(print(ana), cap: 12)
+        let late = try await fixture.repository.replaceVoiceprintOfNamedVoice(print(ana), cap: 12)
         XCTAssertEqual(late, .sourceVoiceNoLongerNamed)
         let none = try await fixture.repository.voiceprints()
         XCTAssertTrue(none.isEmpty)
 
         // A voiceprint with no source voice is not restricted.
-        let free = try await fixture.repository.addVoiceprintOfNamedVoice(Voiceprint(personID: bea.id, vector: vector(0)), cap: 12)
+        let free = try await fixture.repository.replaceVoiceprintOfNamedVoice(Voiceprint(personID: bea.id, vector: vector(0)), cap: 12)
         XCTAssertEqual(free, .saved)
     }
 
@@ -388,12 +388,12 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         let refusing = InMemoryVoiceprintStore(sourceVoiceIsNamed: { _ in false })
         let print = Voiceprint(personID: UUID(), vector: vector(0), sourceMeetingID: meetingID,
                                sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2")
-        let refused = await refusing.addVoiceprintOfNamedVoice(print, cap: 12)
+        let refused = await refusing.replaceVoiceprintOfNamedVoice(print, cap: 12)
         XCTAssertEqual(refused, .sourceVoiceNoLongerNamed)
         let refusedPrints = await refusing.voiceprints()
         XCTAssertTrue(refusedPrints.isEmpty)
         let accepting = InMemoryVoiceprintStore()
-        let accepted = await accepting.addVoiceprintOfNamedVoice(print, cap: 12)
+        let accepted = await accepting.replaceVoiceprintOfNamedVoice(print, cap: 12)
         XCTAssertEqual(accepted, .saved)
         var meeting = makeMeeting()
         XCTAssertFalse(VoiceNaming.voiceprintSourceIsStillNamed(print, in: meeting), "not named")
@@ -508,7 +508,7 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
             sourceRecordingID: microphone.id, canonicalTemporarySpeakerID: "speaker-2"
         )]
         try await fixture.repository.save(named)
-        let inserted = try await fixture.repository.addVoiceprintOfNamedVoice(
+        let inserted = try await fixture.repository.replaceVoiceprintOfNamedVoice(
             Voiceprint(personID: ana.id, vector: vector(180), sourceMeetingID: meetingID,
                        sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2"),
             cap: 12
@@ -545,6 +545,113 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         let prints = try await fixture.repository.voiceprints()
         XCTAssertEqual(prints.map(\.sourceTemporarySpeakerID), ["speaker-1"], "only the marked voice's print goes")
         XCTAssertEqual(fixture.model.voiceprints.map(\.sourceTemporarySpeakerID), ["speaker-1"])
+    }
+
+    // MARK: Review r3: no stale step deletes a newer name's voiceprint
+
+    func testUnlinkResumingAfterARenameKeepsTheNewVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana"), bea = Person(displayName: "Bea")
+        try await fixture.repository.save(ana)
+        try await fixture.repository.save(bea)
+        let model = fixture.model
+        let meetingID = self.meetingID
+        let voice = micVoice
+        let store = PausedInsertStore(base: fixture.repository)
+        model.voiceprintStore = store
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(meetingID: meetingID, voice: voice, personID: ana.id)
+        var prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [ana.id])
+
+        // The unlink is saved; before its prune runs, the voice is named Bea
+        // and Bea's voiceprint is stored.
+        store.beforePrune = {
+            await model.nameVoice(meetingID: meetingID, voice: voice, personID: bea.id)
+        }
+        await model.unlinkSpeakerFromPerson(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID, temporarySpeakerID: voice.speakerID)
+
+        let stored = try await storedMeeting(fixture.repository)
+        XCTAssertEqual(VoiceNaming.assignedPersonID(of: voice, in: stored), bea.id)
+        prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [bea.id], "Bea's voiceprint survives; Ana's is gone")
+    }
+
+    func testUnlinkStillRemovesTheUnlinkedPersonsVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        await fixture.model.load()
+        await fixture.model.loadVoiceData(meetingID: meetingID)
+        await fixture.model.nameVoice(meetingID: meetingID, voice: micVoice, personID: ana.id)
+        await fixture.model.unlinkSpeakerFromPerson(meetingID: meetingID, sourceRecordingID: microphone.id, temporarySpeakerID: "speaker-2")
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertTrue(prints.isEmpty)
+    }
+
+    func testStaleNamingDoesNotDeleteALaterNamingsVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana"), bea = Person(displayName: "Bea")
+        try await fixture.repository.save(ana)
+        try await fixture.repository.save(bea)
+        let model = fixture.model
+        let meetingID = self.meetingID
+        let voice = micVoice
+        let store = PausedInsertStore(base: fixture.repository)
+        // Naming as Ana is pending before its voiceprint; meanwhile the voice
+        // is switched to Bea and Bea's voiceprint is saved.
+        store.beforeInsert = {
+            await model.nameVoice(meetingID: meetingID, voice: voice, personID: bea.id)
+        }
+        model.voiceprintStore = store
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(meetingID: meetingID, voice: voice, personID: ana.id)
+
+        XCTAssertEqual(store.results, [.saved, .sourceVoiceNoLongerNamed], "Bea's saved, then Ana's refused")
+        let stored = try await storedMeeting(fixture.repository)
+        XCTAssertEqual(VoiceNaming.assignedPersonID(of: voice, in: stored), bea.id)
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [bea.id], "Bea's voiceprint is intact; Ana gets nothing")
+    }
+
+    func testRenamingReplacesTheVoicesEarlierVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana"), bea = Person(displayName: "Bea")
+        try await fixture.repository.save(ana)
+        try await fixture.repository.save(bea)
+        await fixture.model.load()
+        await fixture.model.loadVoiceData(meetingID: meetingID)
+        await fixture.model.nameVoice(meetingID: meetingID, voice: micVoice, personID: ana.id)
+        await fixture.model.nameVoice(meetingID: meetingID, voice: micVoice, personID: bea.id)
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [bea.id])
+    }
+
+    func testInMemoryStoreMirrorsReplaceAndPrune() async {
+        let ana = UUID(), bea = UUID()
+        func print(_ person: UUID) -> Voiceprint {
+            Voiceprint(personID: person, vector: vector(0), sourceMeetingID: meetingID,
+                       sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2")
+        }
+        // The voice is named Bea.
+        let store = InMemoryVoiceprintStore(sourceVoiceIsNamed: { $0.personID == bea })
+        let beaResult = await store.replaceVoiceprintOfNamedVoice(print(bea), cap: 12)
+        XCTAssertEqual(beaResult, .saved)
+        let anaResult = await store.replaceVoiceprintOfNamedVoice(print(ana), cap: 12)
+        XCTAssertEqual(anaResult, .sourceVoiceNoLongerNamed)
+        var prints = await store.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [bea], "a refused replace touches nothing")
+        // A stale unlink of Ana, and even of Bea while she is still named: Bea's stays.
+        await store.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: micVoice, personIDs: [ana, bea])
+        prints = await store.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [bea])
+        let unnamed = InMemoryVoiceprintStore(sourceVoiceIsNamed: { _ in false })
+        await unnamed.addVoiceprint(print(ana), cap: 12)
+        await unnamed.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: micVoice, personIDs: [ana])
+        let left = await unnamed.voiceprints()
+        XCTAssertTrue(left.isEmpty)
     }
 
     // MARK: Helpers
@@ -708,6 +815,8 @@ private final class EchoTestPlayback: AudioPlaybackService {
 private final class PausedInsertStore: VoiceprintStore, @unchecked Sendable {
     let base: SQLiteMeetingRepository
     var beforeInsert: (@MainActor () async -> Void)?
+    /// Runs right before the unlink's voiceprint prune (once it is set).
+    var beforePrune: (@MainActor () async -> Void)?
     private(set) var results: [VoiceDataWriteResult] = []
 
     init(base: SQLiteMeetingRepository) { self.base = base }
@@ -716,11 +825,19 @@ private final class PausedInsertStore: VoiceprintStore, @unchecked Sendable {
     nonisolated func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
         try await base.addVoiceprint(voiceprint, cap: cap)
     }
-    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
-        await beforeInsert?()
-        let result = try await base.addVoiceprintOfNamedVoice(voiceprint, cap: cap)
+    func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        let hook = beforeInsert
+        beforeInsert = nil   // once: the owner's actions inside it run unhooked
+        await hook?()
+        let result = try await base.replaceVoiceprintOfNamedVoice(voiceprint, cap: cap)
         results.append(result)
         return result
+    }
+    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws {
+        let hook = beforePrune
+        beforePrune = nil
+        await hook?()
+        try await base.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: voice, personIDs: personIDs)
     }
     nonisolated func deleteVoiceprints(personID: UUID) async throws { try await base.deleteVoiceprints(personID: personID) }
     nonisolated func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws {
