@@ -32,6 +32,24 @@ struct MeetingSummarySection: View {
                     }
                 }
             }
+            if let activity = model.summaryShareActivity, activity.meetingID == meeting.id {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Traduciendo el resumen al \(activity.target.spanishName) en este Mac con \(activity.modelName)…")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancelar", role: .cancel) { model.cancelSummaryShare() }
+                }
+            }
+            if let notice = model.summaryShareNotice, meeting.summaryDraft != nil {
+                HStack(alignment: .top) {
+                    Label(notice, systemImage: "envelope").font(.callout)
+                    Spacer()
+                    Button("OK") { model.dismissSummaryShareNotice() }
+                }
+                .padding(8)
+                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            }
             if let draft = meeting.summaryDraft {
                 if editing {
                     editor(draft)
@@ -48,6 +66,29 @@ struct MeetingSummarySection: View {
         .padding(14)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
         .onChange(of: meeting.id) { editing = false }
+        .alert(
+            "No se pudo traducir el resumen",
+            isPresented: Binding(
+                get: { model.summaryShareFallback?.meetingID == meeting.id },
+                set: { if !$0 { model.dismissSummaryShareFallback() } }
+            ),
+            presenting: model.summaryShareFallback
+        ) { fallback in
+            Button("Compartir en \(fallback.storedLanguage.spanishName)") {
+                model.shareSummaryInStoredLanguage(meetingID: fallback.meetingID)
+            }
+            Button("Cancelar", role: .cancel) { model.dismissSummaryShareFallback() }
+        } message: { fallback in
+            Text("\(fallback.message)\n\nPuedes compartirlo tal como está guardado, en \(fallback.storedLanguage.spanishName), y revisarlo en Mail antes de enviarlo.")
+        }
+        .sheet(isPresented: Binding(
+            get: { model.summaryShareReview?.meetingID == meeting.id },
+            set: { if !$0 { model.dismissSummaryShareReview() } }
+        )) {
+            if let review = model.summaryShareReview {
+                SummaryShareReviewSheet(review: review)
+            }
+        }
         .confirmationDialog(
             "¿Regenerar el resumen?",
             isPresented: $confirmingRegenerate,
@@ -80,6 +121,7 @@ struct MeetingSummarySection: View {
                 Button("Regenerar", systemImage: "arrow.clockwise") { confirmingRegenerate = true }
                     .disabled(!canGenerate)
                     .help(generateHelp)
+                shareButton
             } else if meeting.summaryDraft == nil {
                 Button("Generar resumen", systemImage: "text.badge.star") {
                     model.startSummaryGeneration(meetingID: meeting.id)
@@ -88,6 +130,19 @@ struct MeetingSummarySection: View {
                 .help(generateHelp)
             }
         }
+    }
+
+    private var isPreparingShare: Bool { model.summaryShareActivity?.meetingID == meeting.id }
+
+    /// «Compartir resumen…»: a new Mail draft for the attendees, only once
+    /// the summary is signed with «Dar por buena».
+    private var shareButton: some View {
+        let eligibility = model.summaryShareEligibility(for: meeting.id)
+        return Button("Compartir resumen…", systemImage: "envelope") {
+            model.startSummaryShare(meetingID: meeting.id)
+        }
+        .disabled(!eligibility.isAvailable || isPreparingShare || isSummarizing)
+        .help(isPreparingShare ? "Se está preparando el resumen para compartir." : eligibility.help)
     }
 
     @ViewBuilder
@@ -286,5 +341,45 @@ struct CalendarEventSuggestionBanner: View {
         if count > 0 { parts.insert("\(count) asistente\(count == 1 ? "" : "s")", at: 1) }
         if let location = event.location.flatMap(MeetingCalendarEvent.cleanLocation) { parts.insert(location, at: 1) }
         return parts.joined(separator: " · ") + ". Cambiar pone su título, asistentes y correos."
+    }
+}
+
+/// A machine translation of the approved summary, shown before Mail opens:
+/// it is not the approved text and its meaning cannot be checked
+/// automatically, so the owner reads it first.
+struct SummaryShareReviewSheet: View {
+    @Environment(AppModel.self) private var model
+    let review: SummaryShareReview
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Revisa la traducción antes de abrir Mail").font(.title2.bold())
+            Text("Es una traducción automática al \(review.language.spanishName), hecha en este Mac, del resumen que diste por buena. No es el texto aprobado y no se puede comprobar frase a frase: léela aquí y otra vez en Mail antes de enviarla.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            LabeledContent("Para", value: review.draft.recipients.isEmpty ? "Sin destinatarios" : review.draft.recipients.joined(separator: ", "))
+            LabeledContent("Asunto", value: review.draft.subject)
+            ScrollView {
+                Text(review.draft.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .frame(minHeight: 260)
+            .background(.background, in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Button("Cancelar", role: .cancel) { model.dismissSummaryShareReview() }
+                Spacer()
+                Button("Compartir en \(review.storedLanguage.spanishName)") {
+                    model.shareSummaryInStoredLanguage(meetingID: review.meetingID)
+                }
+                Button("Abrir borrador en Mail") { model.confirmSummaryShareReview() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 560, idealWidth: 640, minHeight: 480)
     }
 }

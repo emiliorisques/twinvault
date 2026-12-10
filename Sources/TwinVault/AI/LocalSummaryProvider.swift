@@ -373,3 +373,54 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         return OllamaChatReply(content: content, model: (object["model"] as? String) ?? model)
     }
 }
+
+// MARK: - Translating an approved summary («Compartir resumen»)
+
+extension OllamaSummaryProvider: LocalSummaryTranslator {
+    /// The translation's chat body, without `model` and `stream` (set by
+    /// `guardedChat`). Only the approved summary text, never the transcript.
+    func translationBody(for request: SummaryTranslationRequest) -> [String: Any] {
+        let user = SummaryTranslationPrompt.user(for: request)
+        return [
+            "think": false,
+            "messages": [
+                ["role": "system", "content": SummaryTranslationPrompt.system],
+                ["role": "user", "content": user]
+            ],
+            "format": [
+                "type": "object",
+                "properties": [
+                    "coreSummary": ["type": "string"],
+                    "minutes": ["type": "string"],
+                    "commitments": [
+                        "type": "array",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "id": ["type": "string"], "what": ["type": "string"], "due": ["type": "string"]
+                            ],
+                            "required": ["id", "what"]
+                        ]
+                    ]
+                ],
+                "required": ["coreSummary", "minutes", "commitments"]
+            ],
+            "options": [
+                "temperature": 0.1,
+                "num_ctx": Self.contextLength(forPromptCharacters: user.count + SummaryTranslationPrompt.system.count)
+            ]
+        ]
+    }
+
+    /// Same model and the same single guarded path as the summary
+    /// (`guardedChat`): metadata checked before, answer checked after.
+    func translateSummary(_ request: SummaryTranslationRequest) async throws -> SummaryTranslationResult {
+        let reply = try await guardedChat(body: translationBody(for: request))
+        return SummaryTranslationResult(
+            rawResponse: reply.content,
+            generatedBy: MeetingSummaryGenerator(
+                provider: "ollama", model: reply.model, version: SummaryTranslationPrompt.version
+            )
+        )
+    }
+}

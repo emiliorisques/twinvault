@@ -415,6 +415,27 @@ final class AppModel {
     /// «Generar resumen» started from the meeting page.
     private var summaryTask: Task<Void, Never>?
     private(set) var summaryTaskMeetingID: UUID?
+    /// «Compartir resumen»: opens the Mail draft. Tests inject a fake.
+    var mailDraftOpener: any MailDraftOpening = AppleMailDraftOpener()
+    /// Local model that translates the approved summary when the meeting was
+    /// held in another language. The app composition sets the Ollama
+    /// provider (loopback only); nil: no translation.
+    var summaryTranslator: (any LocalSummaryTranslator)?
+    /// The owner's own addresses, left out of the draft's recipients. Empty
+    /// while they are not known (then every attendee is included).
+    var ownerEmailAddresses: Set<String> = []
+    /// The approved summary being translated for sharing right now.
+    private(set) var summaryShareActivity: SummaryShareActivity?
+    private var summaryShareTask: Task<Void, Never>?
+    /// The translation failed or is unavailable: offer to share the summary
+    /// in the language it is stored in.
+    var summaryShareFallback: SummaryShareFallback?
+    /// A machine-translated draft waiting for the owner's look before Mail
+    /// opens (`confirmSummaryShareReview`).
+    var summaryShareReview: SummaryShareReview?
+    /// Neutral note after handing a draft to Mail (macOS does not confirm
+    /// that the compose window appeared).
+    var summaryShareNotice: String?
     /// Step A: outcome of loading local models while recording (nil = not attempted).
     private(set) var modelPreparation: ModelPreparationResult?
     private var modelWarmUpTask: Task<Void, Never>?
@@ -1707,6 +1728,10 @@ final class AppModel {
             pending.append(task)
         }
         if summaryTaskMeetingID == meetingID, let task = summaryTask {
+            task.cancel()
+            pending.append(task)
+        }
+        if summaryShareActivity?.meetingID == meetingID, let task = summaryShareTask {
             task.cancel()
             pending.append(task)
         }
@@ -3625,6 +3650,223 @@ final class AppModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Sharing the approved summary
+
+    /// Whether «Compartir resumen…» is available for the meeting, and why not.
+    func summaryShareEligibility(for meetingID: UUID) -> SummaryShareEligibility {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return .noSummary }
+        return SummaryShareComposer.eligibility(for: meeting)
+    }
+
+    /// «Compartir resumen…» from the meeting page. A translation, when one is
+    /// needed, runs in the background and can be cancelled.
+    func startSummaryShare(meetingID: UUID) {
+        guard summaryShareTask == nil else {
+            errorMessage = "Ya se está preparando un resumen para compartir. Espera a que termine."
+            return
+        }
+        summaryShareFallback = nil
+        summaryShareReview = nil
+        summaryShareTask = Task { @MainActor [weak self] in
+            defer { self?.summaryShareTask = nil }
+            await self?.shareSummary(meetingID: meetingID)
+        }
+    }
+
+    func cancelSummaryShare() {
+        summaryShareTask?.cancel()
+    }
+
+    /// Waits for a share started with `startSummaryShare` (tests).
+    func waitForSummaryShare() async {
+        await summaryShareTask?.value
+    }
+
+    func dismissSummaryShareFallback() {
+        summaryShareFallback = nil
+    }
+
+    func dismissSummaryShareReview() {
+        summaryShareReview = nil
+    }
+
+    func dismissSummaryShareNotice() {
+        summaryShareNotice = nil
+    }
+
+    /// Shares the approved summary in the meeting's language. As stored, it
+    /// goes straight to Mail. A translation (cached or made now by the local
+    /// model, from the approved text only) is never treated as approved: it
+    /// becomes `summaryShareReview`, which the owner reads before Mail opens
+    /// (`confirmSummaryShareReview`). When the translation cannot be made,
+    /// `summaryShareFallback` offers the stored language instead.
+    @discardableResult
+    func shareSummary(meetingID: UUID) async -> SummaryShareOutcome {
+        summaryShareNotice = nil
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return .notShared }
+        let eligibility = SummaryShareComposer.eligibility(for: meeting)
+        guard eligibility.isAvailable, !isDeletingOrDeleted(meetingID), let plan = SummaryShareComposer.plan(for: meeting) else {
+            errorMessage = eligibility.help
+            return .notShared
+        }
+        switch plan {
+        case let .direct(content, language):
+            // No suspension since the checks above.
+            return handToMail(SummaryShareComposer.draft(
+                meeting: meeting, content: content, language: language, ownerAddresses: ownerEmailAddresses
+            ))
+        case let .cached(translation):
+            let stored = meeting.summaryDraft.map { SummaryShareComposer.language(of: SharedSummaryContent(draft: $0)) } ?? .spanish
+            return presentReview(meeting: meeting, translation: translation, stored: stored)
+        case let .translate(source, target, stored):
+            guard let translator = summaryTranslator else {
+                summaryShareFallback = SummaryShareFallback(
+                    meetingID: meetingID, storedLanguage: stored, targetLanguage: target,
+                    message: "No hay ningún modelo local configurado para traducir el resumen al \(target.spanishName)."
+                )
+                return .notShared
+            }
+            summaryShareActivity = SummaryShareActivity(meetingID: meetingID, target: target, modelName: translator.displayName)
+            defer { summaryShareActivity = nil }
+            do {
+                let result = try await translator.translateSummary(SummaryTranslationRequest(content: source, target: target))
+                try Task.checkCancellation()
+                let translated = try SummaryTranslationParser.parse(result.rawResponse, source: source)
+                guard currentShareableMeeting(meetingID, sourceFingerprint: source.fingerprint, target: target) != nil else {
+                    errorMessage = Self.summaryShareStaleMessage
+                    return .notShared
+                }
+                let translation = SharedSummaryTranslation(
+                    language: target, sourceFingerprint: source.fingerprint, content: translated,
+                    generatedBy: result.generatedBy, translatedAt: .now
+                )
+                // Cache only; a failed save does not stop the share.
+                _ = try? await updateMeeting(meetingID) { stored in
+                    guard stored.summaryDraft.map({ SharedSummaryContent(draft: $0).fingerprint }) == translation.sourceFingerprint else { return }
+                    stored.sharedSummaryTranslation = translation
+                }
+                await load()
+                try Task.checkCancellation()
+                // Last suspension point above: the meeting is checked again
+                // and the review presented with nothing in between.
+                guard let current = currentShareableMeeting(meetingID, sourceFingerprint: source.fingerprint, target: target) else {
+                    errorMessage = Self.summaryShareStaleMessage
+                    return .notShared
+                }
+                return presentReview(meeting: current, translation: translation, stored: stored)
+            } catch is CancellationError {
+                return .notShared
+            } catch {
+                if Task.isCancelled { return .notShared }
+                summaryShareFallback = SummaryShareFallback(
+                    meetingID: meetingID, storedLanguage: stored, targetLanguage: target,
+                    message: "No se pudo traducir el resumen al \(target.spanishName) en este Mac. \(error.localizedDescription)"
+                )
+                return .notShared
+            }
+        }
+    }
+
+    /// «Abrir borrador en Mail» in the translation review: checks the
+    /// meeting again (approval, approved content, language, deletion,
+    /// recipients, title and date) and hands the reviewed draft to Mail,
+    /// synchronously, with nothing in between.
+    @discardableResult
+    func confirmSummaryShareReview() -> SummaryShareOutcome {
+        guard let review = summaryShareReview else { return .notShared }
+        summaryShareReview = nil
+        guard let current = currentShareableMeeting(
+            review.meetingID, sourceFingerprint: review.sourceFingerprint, target: review.language
+        ),
+            SummaryShareComposer.recipients(for: current, ownerAddresses: ownerEmailAddresses) == review.draft.recipients,
+            SummaryShareComposer.subject(title: current.title, date: current.startDate, language: review.language)
+                == review.draft.subject else {
+            errorMessage = Self.summaryShareStaleMessage
+            return .notShared
+        }
+        return handToMail(review.draft)
+    }
+
+    /// After a failed translation, or from the review: the approved summary
+    /// as it is stored.
+    @discardableResult
+    func shareSummaryInStoredLanguage(meetingID: UUID) -> SummaryShareOutcome {
+        summaryShareFallback = nil
+        summaryShareReview = nil
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return .notShared }
+        let eligibility = SummaryShareComposer.eligibility(for: meeting)
+        guard eligibility.isAvailable, !isDeletingOrDeleted(meetingID), let draft = meeting.summaryDraft else {
+            errorMessage = eligibility.help
+            return .notShared
+        }
+        let content = SharedSummaryContent(draft: draft)
+        return handToMail(SummaryShareComposer.draft(
+            meeting: meeting, content: content, language: SummaryShareComposer.language(of: content),
+            ownerAddresses: ownerEmailAddresses
+        ))
+    }
+
+    static let summaryShareStaleMessage =
+        "La reunión cambió mientras se preparaba el resumen para compartir y no se ha abierto nada. Vuelve a pulsar «Compartir resumen…»."
+
+    private func isDeletingOrDeleted(_ meetingID: UUID) -> Bool {
+        deletingMeetingIDs.contains(meetingID) || deletedMeetingIDs.contains(meetingID)
+            || lingeringWorkMeetingIDs.contains(meetingID)
+    }
+
+    /// The meeting as it is now, if it can still be shared with this
+    /// translation: not being deleted, still approved, the same approved
+    /// summary and the same meeting language.
+    private func currentShareableMeeting(
+        _ meetingID: UUID, sourceFingerprint: String, target: SummaryShareLanguage
+    ) -> Meeting? {
+        guard !isDeletingOrDeleted(meetingID),
+              let meeting = meetings.first(where: { $0.id == meetingID }),
+              SummaryShareComposer.eligibility(for: meeting).isAvailable,
+              let draft = meeting.summaryDraft else { return nil }
+        let content = SharedSummaryContent(draft: draft)
+        guard content.fingerprint == sourceFingerprint,
+              (SummaryShareComposer.meetingLanguage(of: meeting) ?? SummaryShareComposer.language(of: content)) == target
+        else { return nil }
+        return meeting
+    }
+
+    private func presentReview(
+        meeting: Meeting, translation: SharedSummaryTranslation, stored: SummaryShareLanguage
+    ) -> SummaryShareOutcome {
+        summaryShareReview = SummaryShareReview(
+            meetingID: meeting.id,
+            draft: SummaryShareComposer.draft(
+                meeting: meeting, content: translation.content, language: translation.language,
+                ownerAddresses: ownerEmailAddresses, machineTranslated: true
+            ),
+            language: translation.language,
+            storedLanguage: stored,
+            sourceFingerprint: translation.sourceFingerprint
+        )
+        return .reviewPending
+    }
+
+    private func handToMail(_ draft: MailDraft) -> SummaryShareOutcome {
+        mailDraftOpener.onLateFailure = { [weak self] message in
+            self?.summaryShareNotice = nil
+            self?.errorMessage = message
+        }
+        let count = draft.recipients.count
+        let recipients = count == 0 ? "sin destinatarios (añádelos en Mail)"
+            : count == 1 ? "para 1 destinatario" : "para \(count) destinatarios"
+        switch mailDraftOpener.openDraft(draft) {
+        case .failed:
+            errorMessage = "No se pudo pasar el borrador a Mail. Comprueba que la app Mail está instalada."
+            return .notShared
+        case .handedToMail:
+            summaryShareNotice = "Se ha pedido a Mail que abra un borrador nuevo \(recipients). Revísalo y envíalo tú desde Mail."
+        case .handedToMailBodyOnClipboard:
+            summaryShareNotice = "Se ha pedido a Mail que abra un borrador nuevo \(recipients). El resumen era demasiado largo para pasarlo directamente: está copiado en el portapapeles; pégalo en el borrador con ⌘V."
+        }
+        return .handedToMail
     }
 
     private func setProcessingState(_ state: MeetingProcessingState, meetingID: UUID) async {

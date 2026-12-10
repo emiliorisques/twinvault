@@ -55,6 +55,10 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     /// Local summary draft (see `MeetingSummaryDraft`). Nil until a local
     /// model writes one; old payloads decode without it.
     var summaryDraft: MeetingSummaryDraft?
+    /// Local translation of the approved summary for «Compartir resumen»
+    /// (see `SharedSummaryTranslation`). Only a cache: not reviewed, not
+    /// approved, in neither fingerprint, encoded only when present.
+    var sharedSummaryTranslation: SharedSummaryTranslation? = nil
     var processingState: MeetingProcessingState?
     var status: Status
     let createdAt: Date
@@ -160,6 +164,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case requestedSystemAudioCapture, audioCaptureIssues
         case evidenceRepairRecords
         case plannedAttendeePersonIDs, contextTerms, attendeeEmails, calendarEvent, approval, summaryDraft, processingState
+        case sharedSummaryTranslation
         case status, createdAt, updatedAt
     }
 
@@ -254,6 +259,10 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         calendarEvent = try container.decodeIfPresent(MeetingCalendarEvent.self, forKey: .calendarEvent)
         approval = try container.decodeIfPresent(MeetingApproval.self, forKey: .approval)
         summaryDraft = try container.decodeIfPresent(MeetingSummaryDraft.self, forKey: .summaryDraft)
+        // A cache: one that cannot be read is simply dropped.
+        sharedSummaryTranslation = try? container.decodeIfPresent(
+            SharedSummaryTranslation.self, forKey: .sharedSummaryTranslation
+        )
         processingState = try container.decodeIfPresent(
             MeetingProcessingState.self,
             forKey: .processingState
@@ -298,6 +307,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encodeIfPresent(calendarEvent, forKey: .calendarEvent)
         try container.encodeIfPresent(approval, forKey: .approval)
         try container.encodeIfPresent(summaryDraft, forKey: .summaryDraft)
+        try container.encodeIfPresent(sharedSummaryTranslation, forKey: .sharedSummaryTranslation)
         try container.encodeIfPresent(processingState, forKey: .processingState)
         try container.encode(status, forKey: .status)
         try container.encode(createdAt, forKey: .createdAt)

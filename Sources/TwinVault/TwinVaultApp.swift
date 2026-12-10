@@ -80,7 +80,11 @@ struct TwinVaultApplication: App {
             appModel.automaticProcessingEnabled = true
             // Local summary draft with Ollama on this Mac (loopback only);
             // model name from UserDefaults «summaryModelName».
-            appModel.summaryProvider = OllamaSummaryProvider.fromUserDefaults()
+            let localModel = OllamaSummaryProvider.fromUserDefaults()
+            appModel.summaryProvider = localModel
+            // «Compartir resumen»: the same local model translates the
+            // approved summary when the meeting was held in English.
+            appModel.summaryTranslator = localModel
             appModel.calendarContextProvider = EventKitCalendarContextProvider()
             appModel.vaultPaths = paths
             appModel.liveLanguageAnalysis = LocalLiveLanguageAnalysisService(
