@@ -954,14 +954,102 @@ final class AppModel {
     }
 
     private func linkVoiceAndEcho(in meeting: inout Meeting, voice: MeetingVoice, personID: UUID) -> Bool {
-        let echo = VoiceNaming.echoPairs(in: meeting).first { $0.value == voice }?.key
+        let echoes = echoes(of: voice, in: meeting)
         guard linkSpeaker(in: &meeting, sourceRecordingID: voice.sourceRecordingID,
                           temporarySpeakerID: voice.speakerID, personID: personID) else { return false }
-        if let echo {
+        for echo in echoes {
             guard linkSpeaker(in: &meeting, sourceRecordingID: echo.sourceRecordingID,
                               temporarySpeakerID: echo.speakerID, personID: personID) else { return false }
         }
         return true
+    }
+
+    /// Microphone voices that echo `voice` (text or acoustic test).
+    private func echoes(of voice: MeetingVoice, in meeting: Meeting) -> [MeetingVoice] {
+        VoiceNaming.echoPairs(in: meeting, embeddings: meetingVoiceEmbeddings[meeting.id] ?? [])
+            .filter { $0.value == voice }.map(\.key).sorted { $0.id < $1.id }
+    }
+
+    /// «No es una voz (eco/ruido)»: the voice (and its echo on the
+    /// microphone) is no longer offered nor counted as a speaker. No
+    /// voiceprint and no person: any voiceprint taken from it goes. A voice
+    /// already named is left alone (remove the name first).
+    func markVoiceAsNotAVoice(meetingID: UUID, voice: MeetingVoice) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard VoiceNaming.assignedPersonID(of: voice, in: meeting) == nil else {
+            errorMessage = "Quita primero el nombre de esta voz."
+            return
+        }
+        let targets = [voice] + echoes(of: voice, in: meeting)
+            .filter { VoiceNaming.assignedPersonID(of: $0, in: meeting) == nil }
+        await recordVoiceDecisions(meetingID: meetingID, kind: .notAVoice, voices: targets)
+        if let store = voiceprintStore {
+            for target in targets {
+                try? await store.deleteVoiceprints(
+                    meetingID: meetingID, sourceRecordingID: target.sourceRecordingID, temporarySpeakerID: target.speakerID
+                )
+            }
+            voiceprints = (try? await store.voiceprints()) ?? voiceprints
+        }
+    }
+
+    /// «Ahora no»: not asked again for this meeting. The voice can still be
+    /// named from the meeting's speaker list.
+    func deferVoiceNaming(meetingID: UUID, voice: MeetingVoice) async {
+        await recordVoiceDecisions(meetingID: meetingID, kind: .notNow, voices: [voice])
+    }
+
+    /// «Son distintas»: the pair is not suggested again.
+    func markVoicesDistinct(meetingID: UUID, split: VoiceSplitSuggestion) async {
+        do {
+            try await updateMeeting(meetingID) { meeting in
+                guard !VoiceNaming.areMarkedDistinct(
+                    recordingID: split.sourceRecordingID, split.keep, split.merge, in: meeting
+                ) else { return }
+                meeting.voiceNamingDecisions.append(VoiceNamingDecision(
+                    meetingID: meeting.id, sourceRecordingID: split.sourceRecordingID,
+                    speakerID: split.keep, otherSpeakerID: split.merge, kind: .distinctVoices
+                ))
+                meeting.updatedAt = .now
+            }
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Undoes «No es una voz» or «Ahora no» for one voice: it is asked again.
+    func clearVoiceDecisions(meetingID: UUID, voice: MeetingVoice) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
+              meeting.voiceNamingDecisions.contains(where: { $0.kind != .distinctVoices && $0.concerns(voice) })
+        else { return }
+        do {
+            try await updateMeeting(meetingID) { meeting in
+                meeting.voiceNamingDecisions.removeAll { $0.kind != .distinctVoices && $0.concerns(voice) }
+                meeting.updatedAt = .now
+            }
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func recordVoiceDecisions(meetingID: UUID, kind: VoiceNamingDecision.Kind, voices: [MeetingVoice]) async {
+        guard !voices.isEmpty else { return }
+        do {
+            try await updateMeeting(meetingID) { meeting in
+                for voice in voices where !VoiceNaming.hasDecision(kind, for: voice, in: meeting) {
+                    meeting.voiceNamingDecisions.append(VoiceNamingDecision(
+                        meetingID: meeting.id, sourceRecordingID: voice.sourceRecordingID,
+                        speakerID: voice.speakerID, kind: kind
+                    ))
+                }
+                meeting.updatedAt = .now
+            }
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     /// Keeps the named voice's embedding as a voiceprint of that person
@@ -980,7 +1068,8 @@ final class AppModel {
             sourceRecordingID: sourceRecordingID, corrections: meeting.speakerClusterCorrections
         )
         let voice = MeetingVoice(sourceRecordingID: sourceRecordingID, speakerID: canonical)
-        guard VoiceNaming.echoPairs(in: meeting)[voice] == nil,
+        guard VoiceNaming.echoPairs(in: meeting, embeddings: meetingVoiceEmbeddings[meetingID] ?? [])[voice] == nil,
+              !VoiceNaming.isNotAVoice(voice, in: meeting),
               let embedding = VoiceNaming.embedding(
                 of: voice, in: meeting, embeddings: meetingVoiceEmbeddings[meetingID] ?? []
               ),
@@ -1118,6 +1207,9 @@ final class AppModel {
                 && existing.id != participant.id
                 && !activeParticipantIDs.contains(existing.id)
         }
+        // A named voice is a voice: «No es una voz» / «Ahora no» no longer apply.
+        let named = MeetingVoice(sourceRecordingID: sourceRecordingID, speakerID: canonicalIdentifier)
+        meeting.voiceNamingDecisions.removeAll { $0.kind != .distinctVoices && $0.concerns(named) }
         meeting.updatedAt = .now
         return true
     }
@@ -2598,6 +2690,7 @@ final class AppModel {
                 meeting.speakerClusterCorrections.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.speakerLabels.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.speakerPersonAssignments.removeAll { $0.sourceRecordingID == recordingID }
+                meeting.voiceNamingDecisions.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.diarizationTurns.sort {
                     if $0.startTime == $1.startTime { return $0.endTime < $1.endTime }
                     return $0.startTime < $1.startTime

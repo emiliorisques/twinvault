@@ -4,20 +4,27 @@ import SwiftUI
 /// voz?»), with a 5 s clip, a person picker and «Nueva persona». A voice
 /// that sounds like someone already known shows «Probablemente: X» and only
 /// needs confirming. Nothing is assigned until the owner presses a button.
+///
+/// «Ahora no», «No es una voz» and «Son distintas» are kept in the meeting,
+/// so they are not asked again when the meeting is reopened. A voice left
+/// for later can still be named from the meeting's speaker list, where
+/// «No es una voz» can also be undone.
 struct VoiceNamingView: View {
     @Environment(AppModel.self) private var model
     let meeting: Meeting
-    @State private var dismissed: Set<String> = []
     @State private var newPersonVoice: MeetingVoice?
     @State private var newPersonName = ""
+    /// Voices marked «No es una voz» in this session, to offer «Deshacer».
+    @State private var recentlyDiscarded: [MeetingVoice] = []
 
     var body: some View {
+        let current = model.meetings.first { $0.id == meeting.id } ?? meeting
         let items = model.voiceNamingItems(meetingID: meeting.id)
-            .filter { $0.assignedPersonID == nil && !dismissed.contains($0.id) }
+            .filter { $0.assignedPersonID == nil && !VoiceNaming.isDeferred($0.voice, in: current) }
         let splits = model.voiceSplitSuggestions(meetingID: meeting.id)
-            .filter { !dismissed.contains($0.id) }
+        let undoable = recentlyDiscarded.filter { VoiceNaming.isNotAVoice($0, in: current) }
         Group {
-            if !items.isEmpty || !splits.isEmpty {
+            if !items.isEmpty || !splits.isEmpty || !undoable.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("¿Quién habla?").font(.headline)
                     Text("Cada voz de cada canal se nombra por separado: en la sala pueden hablar varias personas al micrófono. Las huellas de voz se quedan en este Mac y nada se asigna hasta que confirmes.")
@@ -25,6 +32,19 @@ struct VoiceNamingView: View {
                         .foregroundStyle(.secondary)
                     ForEach(splits) { split in splitRow(split) }
                     ForEach(items) { item in row(item) }
+                    ForEach(undoable) { voice in
+                        HStack {
+                            Image(systemName: "speaker.slash")
+                            Text("\(label(voice)): no es una voz (eco/ruido)")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Deshacer") {
+                                recentlyDiscarded.removeAll { $0 == voice }
+                                Task { await model.clearVoiceDecisions(meetingID: meeting.id, voice: voice) }
+                            }
+                        }
+                        .font(.caption)
+                    }
                 }
                 .padding(12)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
@@ -105,7 +125,15 @@ struct VoiceNamingView: View {
                 Button("Nueva persona…") { newPersonVoice = item.voice }
             }
             .fixedSize()
-            Button("Ahora no") { dismissed.insert(item.id) }
+            Button("No es una voz") {
+                recentlyDiscarded.append(item.voice)
+                Task { await model.markVoiceAsNotAVoice(meetingID: meeting.id, voice: item.voice) }
+            }
+            .help("Eco o ruido: no se vuelve a preguntar, no cuenta como hablante y no se guarda huella de voz ni persona")
+            Button("Ahora no") {
+                Task { await model.deferVoiceNaming(meetingID: meeting.id, voice: item.voice) }
+            }
+            .help("No se vuelve a preguntar en esta reunión; se puede nombrar desde la lista de hablantes")
         }
     }
 
@@ -135,7 +163,9 @@ struct VoiceNamingView: View {
                     )
                 }
             }
-            Button("Son distintas") { dismissed.insert(split.id) }
+            Button("Son distintas") {
+                Task { await model.markVoicesDistinct(meetingID: meeting.id, split: split) }
+            }
         }
     }
 }

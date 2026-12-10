@@ -509,9 +509,12 @@ enum MeetingSummaryTranscriptBuilder {
             let channel = recording?.channel == .systemAudio ? "llamada" : "micro"
             let time = recording?.meetingTimelineTime(forRecordingTime: segment.startTime) ?? segment.startTime
             var label = channel
+            // A voice marked «No es una voz (eco/ruido)» is not a speaker:
+            // its text keeps only the channel.
             if let speaker = attribution.temporarySpeakerID(
                 for: segment, turns: meeting.diarizationTurns, corrections: meeting.speakerClusterCorrections
-            ), let recordingID = segment.sourceRecordingID {
+            ), let recordingID = segment.sourceRecordingID,
+               !VoiceNaming.isNotAVoice(MeetingVoice(sourceRecordingID: recordingID, speakerID: speaker), in: meeting) {
                 label += "-" + speakerName(speaker, recordingID: recordingID, meeting: meeting, personNames: personNames)
             }
             return "[\(timestamp(time))] \(label): \(text)"

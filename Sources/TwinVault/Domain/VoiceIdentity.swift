@@ -28,6 +28,75 @@ enum VoiceIdentityPolicy {
     /// A microphone voice is the echo of a call voice only when at least
     /// this share of its transcribed speech is flagged as playback leakage.
     static let minimumEchoShare = 0.5
+
+    // Acoustic echo test (independent of the transcript text). A quiet or
+    // differently transcribed echo of the call gives no text match, so the
+    // diarization turns of both channels are compared in time instead. Time
+    // overlap alone is never enough: a person in the room may talk while the
+    // call plays. The voice must also sound like one of the call's voices.
+
+    /// A microphone voice may be an echo when at least this share of its
+    /// speech time coincides with speech on the call channel. High on
+    /// purpose: an echo only exists while the call is speaking, whereas a
+    /// room person talking over the call still has speech of their own in
+    /// the gaps.
+    static let minimumAcousticEchoOverlapShare = 0.7
+    /// The loudspeaker copy reaches the microphone a little later (and the
+    /// two diarizers cut turns slightly differently): call speech up to this
+    /// far away still counts as coinciding.
+    static let maximumEchoLag: TimeInterval = 1.0
+    /// Corroboration: the microphone voice's embedding is at least this
+    /// close to a call voice's embedding (the same speaker heard through the
+    /// loudspeaker and the room). Below `likelyThreshold` because the room
+    /// colours the echo; above `candidateThreshold` so that two different
+    /// people (around 0.5 or less) do not pass.
+    static let minimumEchoVoiceSimilarity = 0.6
+}
+
+/// One answer of the owner in «¿Quién habla?» that is not a name. Stored in
+/// the meeting (per voice: recording + canonical speaker at the time), never
+/// a voiceprint nor a person.
+struct VoiceNamingDecision: Identifiable, Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        /// «No es una voz (eco/ruido)»: not offered again, not a speaker.
+        case notAVoice
+        /// «Ahora no»: not asked again here; can still be named from the
+        /// meeting's speaker list.
+        case notNow
+        /// «Son distintas»: the two voices (`speakerID`, `otherSpeakerID`)
+        /// are not suggested as the same person again.
+        case distinctVoices
+    }
+
+    let id: UUID
+    let meetingID: UUID
+    let sourceRecordingID: UUID
+    let speakerID: String
+    let otherSpeakerID: String?
+    let kind: Kind
+    let decidedAt: Date
+
+    init(
+        id: UUID = UUID(),
+        meetingID: UUID,
+        sourceRecordingID: UUID,
+        speakerID: String,
+        otherSpeakerID: String? = nil,
+        kind: Kind,
+        decidedAt: Date = .now
+    ) {
+        self.id = id
+        self.meetingID = meetingID
+        self.sourceRecordingID = sourceRecordingID
+        self.speakerID = speakerID
+        self.otherSpeakerID = otherSpeakerID
+        self.kind = kind
+        self.decidedAt = decidedAt
+    }
+
+    func concerns(_ voice: MeetingVoice) -> Bool {
+        sourceRecordingID == voice.sourceRecordingID && speakerID == voice.speakerID
+    }
 }
 
 enum VoiceVector {
@@ -295,11 +364,44 @@ enum VoiceNaming {
         }
     }
 
-    /// Microphone voice → call voice it echoes. A microphone voice is an
-    /// echo only when most of its transcribed speech is flagged as
-    /// `possiblePlaybackLeakage`; one stray finding on the owner's voice
-    /// never pairs it with a remote person.
-    static func echoPairs(in meeting: Meeting) -> [MeetingVoice: MeetingVoice] {
+    static func hasDecision(_ kind: VoiceNamingDecision.Kind, for voice: MeetingVoice, in meeting: Meeting) -> Bool {
+        meeting.voiceNamingDecisions.contains { $0.kind == kind && $0.concerns(voice) }
+    }
+
+    /// «No es una voz»: not offered, not paired, not a speaker.
+    static func isNotAVoice(_ voice: MeetingVoice, in meeting: Meeting) -> Bool {
+        hasDecision(.notAVoice, for: voice, in: meeting)
+    }
+
+    /// «Ahora no»: not asked again in «¿Quién habla?».
+    static func isDeferred(_ voice: MeetingVoice, in meeting: Meeting) -> Bool {
+        hasDecision(.notNow, for: voice, in: meeting)
+    }
+
+    static func areMarkedDistinct(recordingID: UUID, _ lhs: String, _ rhs: String, in meeting: Meeting) -> Bool {
+        meeting.voiceNamingDecisions.contains {
+            $0.kind == .distinctVoices && $0.sourceRecordingID == recordingID
+                && Set([$0.speakerID, $0.otherSpeakerID ?? ""]) == Set([lhs, rhs])
+        }
+    }
+
+    /// Microphone voice → call voice it echoes. Either signal pairs: the
+    /// transcript text (`textEchoPairs`) or the timing of both channels'
+    /// speech corroborated by the voices' embeddings (`acousticEchoPairs`).
+    /// When both find a partner, the text one wins. Voices marked «No es una
+    /// voz» are never paired.
+    static func echoPairs(
+        in meeting: Meeting, embeddings: [MeetingVoiceEmbedding] = []
+    ) -> [MeetingVoice: MeetingVoice] {
+        var pairs = acousticEchoPairs(in: meeting, embeddings: embeddings)
+        for (micVoice, callVoice) in textEchoPairs(in: meeting) { pairs[micVoice] = callVoice }
+        return pairs.filter { !isNotAVoice($0.key, in: meeting) && !isNotAVoice($0.value, in: meeting) }
+    }
+
+    /// A microphone voice is an echo only when most of its transcribed speech
+    /// is flagged as `possiblePlaybackLeakage`; one stray finding on the
+    /// owner's voice never pairs it with a remote person.
+    static func textEchoPairs(in meeting: Meeting) -> [MeetingVoice: MeetingVoice] {
         let attribution = TranscriptSpeakerAttribution()
         let segments = Dictionary(uniqueKeysWithValues: meeting.transcriptSegments.map { ($0.id, $0) })
         func voice(of segment: TranscriptSegment) -> MeetingVoice? {
@@ -335,6 +437,82 @@ enum VoiceNaming {
         return pairs
     }
 
+    /// The acoustic echo test, independent of the text. A microphone voice
+    /// echoes a call voice when
+    /// - at least `minimumAcousticEchoOverlapShare` of its speech time (its
+    ///   diarization turns, on the meeting timeline) coincides with speech on
+    ///   the call channel, allowing `maximumEchoLag`; and
+    /// - corroborated: its embedding is at least `minimumEchoVoiceSimilarity`
+    ///   close to a call voice that speaks at those moments. That call voice
+    ///   is the partner (most coinciding time, then the closest embedding).
+    ///
+    /// Overlap without corroboration is a room person talking over the call
+    /// and is never paired. Level (mic quieter than the call) is not used:
+    /// the energy envelopes exist only while the cross-channel analysis
+    /// decodes both recordings and are not kept, so using them here would
+    /// mean decoding audio whenever the voices are listed.
+    ///
+    /// Needs both channels diarized with timeline offsets (as the transcript
+    /// reconciler); a reliable channel alignment is applied to the microphone.
+    /// A microphone voice the owner already named is paired only with a call
+    /// voice named as the same person.
+    static func acousticEchoPairs(
+        in meeting: Meeting, embeddings: [MeetingVoiceEmbedding]
+    ) -> [MeetingVoice: MeetingVoice] {
+        guard !embeddings.isEmpty else { return [:] }
+        let recordings = Dictionary(meeting.audioRecordings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let all = voices(in: meeting)
+        let micVoices = all.filter { recordings[$0.sourceRecordingID]?.channel == .microphone }
+        let callVoices = all.filter { recordings[$0.sourceRecordingID]?.channel == .systemAudio }
+        guard !micVoices.isEmpty, !callVoices.isEmpty else { return [:] }
+        let alignment = meeting.channelAlignmentEstimate.flatMap { $0.isReliable ? $0 : nil }
+
+        func speech(of voice: MeetingVoice) -> [ClosedRange<TimeInterval>] {
+            guard let recording = recordings[voice.sourceRecordingID] else { return [] }
+            let raw = rawSpeakers(of: voice, in: meeting)
+            return EchoTimeline.union(meeting.diarizationTurns.compactMap { turn in
+                guard turn.sourceRecordingID == voice.sourceRecordingID, raw.contains(turn.temporarySpeakerID),
+                      var start = recording.meetingTimelineTime(forRecordingTime: turn.startTime),
+                      var end = recording.meetingTimelineTime(forRecordingTime: turn.endTime) else { return nil }
+                if recording.channel == .microphone, let alignment {
+                    start -= alignment.microphoneDelay(at: start)
+                    end -= alignment.microphoneDelay(at: end)
+                }
+                return start...max(start, end)
+            })
+        }
+        let lag = VoiceIdentityPolicy.maximumEchoLag
+        let callSpeech = Dictionary(uniqueKeysWithValues: callVoices.map { ($0, EchoTimeline.expanded(speech(of: $0), by: lag)) })
+        let anyCallSpeech = EchoTimeline.union(callSpeech.values.flatMap { $0 })
+        let callVectors = callVoices.compactMap { voice in
+            embedding(of: voice, in: meeting, embeddings: embeddings).map { (voice, $0.vector) }
+        }
+
+        var pairs: [MeetingVoice: MeetingVoice] = [:]
+        for micVoice in micVoices {
+            let own = speech(of: micVoice)
+            let total = EchoTimeline.duration(own)
+            guard total > 0,
+                  EchoTimeline.overlap(own, anyCallSpeech) / total >= VoiceIdentityPolicy.minimumAcousticEchoOverlapShare,
+                  let micVector = embedding(of: micVoice, in: meeting, embeddings: embeddings)?.vector else { continue }
+            let named = assignedPersonID(of: micVoice, in: meeting)
+            let corroborated = callVectors.compactMap { callVoice, callVector -> (MeetingVoice, TimeInterval, Double)? in
+                guard let similarity = VoiceVector.cosine(micVector, callVector),
+                      similarity >= VoiceIdentityPolicy.minimumEchoVoiceSimilarity else { return nil }
+                if let named, assignedPersonID(of: callVoice, in: meeting) != named { return nil }
+                let together = EchoTimeline.overlap(own, callSpeech[callVoice] ?? [])
+                return together > 0 ? (callVoice, together, similarity) : nil
+            }
+            guard let partner = corroborated.max(by: { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
+                if lhs.2 != rhs.2 { return lhs.2 < rhs.2 }
+                return lhs.0.id > rhs.0.id
+            }) else { continue }
+            pairs[micVoice] = partner.0
+        }
+        return pairs
+    }
+
     /// One item per voice to name (echo pairs as one item, on the call voice).
     static func items(
         for meeting: Meeting,
@@ -345,8 +523,10 @@ enum VoiceNaming {
     ) -> [VoiceNamingItem] {
         let known = Set(persons.map(\.id))
         let names = Dictionary(uniqueKeysWithValues: persons.map { ($0.id, $0.displayName) })
-        let echoes = echoPairs(in: meeting)
-        let echoedCallVoices = Dictionary(echoes.map { ($0.value, $0.key) }, uniquingKeysWith: { first, _ in first })
+        let echoes = echoPairs(in: meeting, embeddings: embeddings)
+        let echoedCallVoices = Dictionary(
+            echoes.map { ($0.value, $0.key) }, uniquingKeysWith: { lhs, rhs in lhs.id < rhs.id ? lhs : rhs }
+        )
         var pool: [UUID: Set<VoiceCandidate.Source>] = [:]
         for id in meeting.plannedAttendeePersonIDs where known.contains(id) { pool[id, default: []].insert(.plannedAttendee) }
         let calendarMatch = CalendarEventSelector.match(
@@ -358,6 +538,7 @@ enum VoiceNaming {
 
         return voices(in: meeting).compactMap { voice -> VoiceNamingItem? in
             guard echoes[voice] == nil else { return nil }   // named with its call voice
+            guard !isNotAVoice(voice, in: meeting) else { return nil }   // «No es una voz»
             let channel = meeting.audioRecordings.first { $0.id == voice.sourceRecordingID }?.channel ?? .microphone
             let echo = echoedCallVoices[voice]
             let assigned = assignedPersonID(of: voice, in: meeting)
@@ -398,7 +579,7 @@ enum VoiceNaming {
 
     /// Pairs of voices of one channel that sound like the same person.
     static func splitSuggestions(for meeting: Meeting, embeddings: [MeetingVoiceEmbedding]) -> [VoiceSplitSuggestion] {
-        let all = voices(in: meeting)
+        let all = voices(in: meeting).filter { !isNotAVoice($0, in: meeting) }
         var result: [VoiceSplitSuggestion] = []
         for recordingID in Set(all.map(\.sourceRecordingID)).sorted(by: { $0.uuidString < $1.uuidString }) {
             let own = all.filter { $0.sourceRecordingID == recordingID }.compactMap { voice in
@@ -410,6 +591,10 @@ enum VoiceNaming {
                     let lhsPerson = assignedPersonID(of: lhs.voice, in: meeting)
                     let rhsPerson = assignedPersonID(of: rhs.voice, in: meeting)
                     if let lhsPerson, let rhsPerson, lhsPerson != rhsPerson { continue }
+                    // «Son distintas» was answered for this pair.
+                    if areMarkedDistinct(recordingID: recordingID, lhs.voice.speakerID, rhs.voice.speakerID, in: meeting) {
+                        continue
+                    }
                     guard let similarity = VoiceVector.cosine(lhs.value.vector, rhs.value.vector),
                           similarity >= VoiceIdentityPolicy.samePersonThreshold else { continue }
                     let lhsKeeps = lhs.value.speechDuration >= rhs.value.speechDuration
@@ -423,5 +608,45 @@ enum VoiceNaming {
             }
         }
         return result
+    }
+}
+
+/// Interval arithmetic on the meeting timeline for the acoustic echo test.
+enum EchoTimeline {
+    static func union(_ intervals: [ClosedRange<TimeInterval>]) -> [ClosedRange<TimeInterval>] {
+        var result: [ClosedRange<TimeInterval>] = []
+        for interval in intervals.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let last = result.last, interval.lowerBound <= last.upperBound {
+                result[result.count - 1] = last.lowerBound...max(last.upperBound, interval.upperBound)
+            } else {
+                result.append(interval)
+            }
+        }
+        return result
+    }
+
+    static func expanded(_ intervals: [ClosedRange<TimeInterval>], by margin: TimeInterval) -> [ClosedRange<TimeInterval>] {
+        union(intervals.map { ($0.lowerBound - margin)...($0.upperBound + margin) })
+    }
+
+    static func duration(_ intervals: [ClosedRange<TimeInterval>]) -> TimeInterval {
+        union(intervals).reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+    }
+
+    /// Time covered by both lists.
+    static func overlap(_ lhs: [ClosedRange<TimeInterval>], _ rhs: [ClosedRange<TimeInterval>]) -> TimeInterval {
+        let left = union(lhs), right = union(rhs)
+        var total: TimeInterval = 0
+        var index = 0
+        for interval in left {
+            while index < right.count, right[index].upperBound <= interval.lowerBound { index += 1 }
+            var cursor = index
+            while cursor < right.count, right[cursor].lowerBound < interval.upperBound {
+                total += max(0, min(interval.upperBound, right[cursor].upperBound)
+                    - max(interval.lowerBound, right[cursor].lowerBound))
+                cursor += 1
+            }
+        }
+        return total
     }
 }

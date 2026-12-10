@@ -22,6 +22,11 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     var speakerLabels: [MeetingSpeakerLabel]
     var participants: [MeetingParticipant]
     var speakerPersonAssignments: [MeetingSpeakerPersonAssignment]
+    /// The owner's answers in «¿Quién habla?» that are not a name: «No es
+    /// una voz», «Ahora no», «Son distintas». Per meeting and per voice; no
+    /// biometric data. Encoded only when not empty, so older payloads (and
+    /// their bytes) stay as they were.
+    var voiceNamingDecisions: [VoiceNamingDecision]
     var transcriptReviewIntervals: [TranscriptReviewInterval]
     var crossChannelTranscriptFindings: [CrossChannelTranscriptFinding]
     var channelAlignmentEstimate: ChannelAlignmentEstimate?
@@ -69,6 +74,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         speakerLabels: [MeetingSpeakerLabel] = [],
         participants: [MeetingParticipant] = [],
         speakerPersonAssignments: [MeetingSpeakerPersonAssignment] = [],
+        voiceNamingDecisions: [VoiceNamingDecision] = [],
         transcriptReviewIntervals: [TranscriptReviewInterval] = [],
         crossChannelTranscriptFindings: [CrossChannelTranscriptFinding] = [],
         channelAlignmentEstimate: ChannelAlignmentEstimate? = nil,
@@ -103,6 +109,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.speakerLabels = speakerLabels
         self.participants = participants
         self.speakerPersonAssignments = speakerPersonAssignments
+        self.voiceNamingDecisions = voiceNamingDecisions
         self.transcriptReviewIntervals = transcriptReviewIntervals
         self.crossChannelTranscriptFindings = crossChannelTranscriptFindings
         self.channelAlignmentEstimate = channelAlignmentEstimate
@@ -139,6 +146,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case audioRecordings, audioRecording, transcriptSegments, transcriptCorrections, transcriptionVersions
         case transcriptReviewAttestations, diarizationTurns
         case speakerClusterCorrections, speakerLabels, participants, speakerPersonAssignments
+        case voiceNamingDecisions
         case transcriptReviewIntervals
         case crossChannelTranscriptFindings
         case channelAlignmentEstimate
@@ -194,6 +202,10 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         speakerPersonAssignments = try container.decodeIfPresent(
             [MeetingSpeakerPersonAssignment].self,
             forKey: .speakerPersonAssignments
+        ) ?? []
+        voiceNamingDecisions = try container.decodeIfPresent(
+            [VoiceNamingDecision].self,
+            forKey: .voiceNamingDecisions
         ) ?? []
         transcriptReviewIntervals = try container.decodeIfPresent(
             [TranscriptReviewInterval].self,
@@ -261,6 +273,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(speakerLabels, forKey: .speakerLabels)
         try container.encode(participants, forKey: .participants)
         try container.encode(speakerPersonAssignments, forKey: .speakerPersonAssignments)
+        if !voiceNamingDecisions.isEmpty { try container.encode(voiceNamingDecisions, forKey: .voiceNamingDecisions) }
         try container.encode(transcriptReviewIntervals, forKey: .transcriptReviewIntervals)
         try container.encode(crossChannelTranscriptFindings, forKey: .crossChannelTranscriptFindings)
         try container.encodeIfPresent(channelAlignmentEstimate, forKey: .channelAlignmentEstimate)

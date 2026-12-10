@@ -1286,8 +1286,42 @@ struct MeetingDetailView: View {
                                                         .font(.caption)
                                                         .foregroundStyle(.green)
                                                 }
+                                                let voice = MeetingVoice(sourceRecordingID: recordingID, speakerID: identifier)
+                                                if VoiceNaming.isNotAVoice(voice, in: meeting) {
+                                                    Text("No es una voz (eco/ruido): no se pregunta ni cuenta como hablante")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                } else if VoiceNaming.isDeferred(voice, in: meeting) {
+                                                    Text("«Ahora no» en ¿Quién habla?: se puede nombrar aquí")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
                                             }
                                             Spacer()
+                                            if VoiceNaming.isNotAVoice(
+                                                MeetingVoice(sourceRecordingID: recordingID, speakerID: identifier), in: meeting
+                                            ) {
+                                                Button("Es una voz") {
+                                                    Task {
+                                                        await model.clearVoiceDecisions(
+                                                            meetingID: meeting.id,
+                                                            voice: MeetingVoice(sourceRecordingID: recordingID, speakerID: identifier)
+                                                        )
+                                                    }
+                                                }
+                                                .help("Deshace «No es una voz»: se vuelve a preguntar quién es")
+                                            } else if VoiceNaming.isDeferred(
+                                                MeetingVoice(sourceRecordingID: recordingID, speakerID: identifier), in: meeting
+                                            ) {
+                                                Button("Volver a preguntar") {
+                                                    Task {
+                                                        await model.clearVoiceDecisions(
+                                                            meetingID: meeting.id,
+                                                            voice: MeetingVoice(sourceRecordingID: recordingID, speakerID: identifier)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Button(
                                                 linkedPerson(identifier, recordingID: recordingID) == nil
                                                     ? "Link Person" : "Change Person"
