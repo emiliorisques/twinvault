@@ -2421,6 +2421,9 @@ final class AppModel {
                 meeting.transcriptSegments.sort(by: TranscriptSegment.stableOrder)
                 meeting.transcriptReviewIntervals.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.transcriptReviewIntervals.append(contentsOf: reviewIntervals)
+                // Recomputed for the whole meeting: either channel may change it.
+                meeting.transcriptReviewIntervals.removeAll { $0.reason == .possibleMicrophoneEcho }
+                meeting.transcriptReviewIntervals.append(contentsOf: ShortCatalanEchoMarker.reviewIntervals(in: meeting))
                 meeting.crossChannelTranscriptFindings = CrossChannelTranscriptReconciler().findings(
                     meetingID: meeting.id,
                     recordings: meeting.audioRecordings,
@@ -2442,23 +2445,8 @@ final class AppModel {
             if !output.unavailableLocaleIdentifiers.isEmpty {
                 let labels = output.unavailableLocaleIdentifiers.map(Self.languageLabel).joined(separator: ", ")
                 report("Transcription completed, but these language models were unavailable: \(labels). You can try again later.")
-            } else if output.reviewIntervals.contains(where: {
-                $0.reason == .regionalLanguageVerificationFailed
-            }) {
-                report(
-                    "Transcription completed. Catalan was detected, but its verification pass returned no replacement; the fast transcript was retained and marked for review.",
-                    kind: .reviewIntervalsPresent
-                )
-            } else if output.reviewIntervals.contains(where: { $0.reason == .languageMismatchUnresolved }) {
-                report(
-                    "Transcripción terminada. Algunos tramos salieron en inglés aunque se hablaba español o catalán y la segunda pasada no los mejoró: se conservan y quedan marcados para revisar.",
-                    kind: .reviewIntervalsPresent
-                )
-            } else if !output.reviewIntervals.isEmpty {
-                report(
-                    "Transcription completed, but some long audio intervals contain no transcript. They are marked for review and must not be treated as complete evidence.",
-                    kind: .reviewIntervalsPresent
-                )
+            } else if let notice = Self.reviewNotice(for: reviewIntervals) {
+                report(notice, kind: .reviewIntervalsPresent)
             } else if let crossChannelAnalysisError {
                 report(crossChannelAnalysisError)
             } else {
@@ -2499,6 +2487,25 @@ final class AppModel {
             report(error.localizedDescription, kind: .stageFailed)
             return .failed
         }
+    }
+
+    /// The notice a finished transcription raises for its review intervals,
+    /// or nil. Silent intervals (`Reason.isSilent`: short Catalan checks,
+    /// unverified minor languages, removed hallucinations, possible echo)
+    /// never raise one: in particular short Catalan never shows the
+    /// «Catalan was detected…» dialog.
+    nonisolated static func reviewNotice(for intervals: [TranscriptReviewInterval]) -> String? {
+        let loud = intervals.filter { !$0.reason.isSilent }
+        if loud.contains(where: { $0.reason == .regionalLanguageVerificationFailed }) {
+            return "Transcription completed. Catalan was detected, but its verification pass returned no replacement; the fast transcript was retained and marked for review."
+        }
+        if loud.contains(where: { $0.reason == .languageMismatchUnresolved }) {
+            return "Transcripción terminada. Algunos tramos salieron en inglés aunque se hablaba español o catalán y la segunda pasada no los mejoró: se conservan y quedan marcados para revisar."
+        }
+        if !loud.isEmpty {
+            return "Transcription completed, but some long audio intervals contain no transcript. They are marked for review and must not be treated as complete evidence."
+        }
+        return nil
     }
 
     private static func crossChannelAnalysisMessage(_ error: any Error) -> String {

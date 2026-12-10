@@ -303,6 +303,33 @@ struct TranscriptReviewInterval: Identifiable, Codable, Equatable, Sendable {
         /// rest of the meeting) says Spanish or Catalan, and the forced-language
         /// second pass gave no text in that language: the original is kept.
         case languageMismatchUnresolved
+        /// Silent (11 Dec): short Catalan was checked with Catalan forced and
+        /// the fast text was replaced by lexically Catalan text.
+        case shortCatalanReplaced
+        /// Silent: a short Catalan candidate was not checked (cap reached).
+        case shortCatalanCheckSkipped
+        /// Silent: a minor unsupported-language stretch on the fast route
+        /// whose regional repair gave no usable text; the fast text is kept.
+        case unsupportedLanguageUnverified
+        /// Silent: text removed as a likely Whisper hallucination (repeated
+        /// short phrase without voice activity, or after the call ended).
+        case suspectedHallucinationRemoved
+        /// Silent: microphone text that coincides with Catalan accepted on
+        /// the call channel and is not Catalan itself: a likely invented
+        /// transcription of the loudspeaker echo.
+        case possibleMicrophoneEcho
+
+        /// Recorded for transparency only: never a dialog, never the orange
+        /// «Review transcript» warning.
+        var isSilent: Bool {
+            switch self {
+            case .longUntranscribedInterval, .regionalLanguageVerificationFailed, .languageMismatchUnresolved:
+                false
+            case .shortCatalanReplaced, .shortCatalanCheckSkipped, .unsupportedLanguageUnverified,
+                 .suspectedHallucinationRemoved, .possibleMicrophoneEcho:
+                true
+            }
+        }
     }
 
     let id: UUID

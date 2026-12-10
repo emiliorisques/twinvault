@@ -867,6 +867,24 @@ struct MeetingDetailView: View {
         }
     }
 
+    /// One line per silent review interval (`TranscriptReviewInterval.Reason.isSilent`).
+    static func silentNote(_ interval: TranscriptReviewInterval, from start: String, to end: String) -> String {
+        switch interval.reason {
+        case .shortCatalanReplaced:
+            "De \(start) a \(end): catalán breve comprobado; se sustituyó el texto rápido por el catalán."
+        case .shortCatalanCheckSkipped:
+            "De \(start) a \(end): posible catalán breve sin comprobar (límite de comprobaciones)."
+        case .unsupportedLanguageUnverified:
+            "De \(start) a \(end): posible otro idioma; se conserva el texto rápido."
+        case .suspectedHallucinationRemoved:
+            "De \(start) a \(end): se quitó texto probablemente inventado (sin voz o tras la llamada)."
+        case .possibleMicrophoneEcho:
+            "De \(start) a \(end): el micrófono pudo captar el eco de la llamada; revisa este texto."
+        case .longUntranscribedInterval, .regionalLanguageVerificationFailed, .languageMismatchUnresolved:
+            "De \(start) a \(end)."
+        }
+    }
+
     private func recordingLabel(_ recordingID: UUID) -> String {
         meeting.audioRecordings.first(where: { $0.id == recordingID })?.channel.displayName
             ?? "Unknown channel"
@@ -1616,11 +1634,11 @@ struct MeetingDetailView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     }
-                    if !meeting.transcriptReviewIntervals.isEmpty {
+                    if meeting.transcriptReviewIntervals.contains(where: { !$0.reason.isSilent }) {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Review transcript", systemImage: "exclamationmark.triangle.fill")
                                 .fontWeight(.semibold)
-                            ForEach(meeting.transcriptReviewIntervals) { interval in
+                            ForEach(meeting.transcriptReviewIntervals.filter { !$0.reason.isSilent }) { interval in
                                 switch interval.reason {
                                 case .longUntranscribedInterval:
                                     Text("No transcript from \(duration(interval.startTime)) to \(duration(interval.endTime)); this may be silence or missed speech.")
@@ -1631,10 +1649,26 @@ struct MeetingDetailView: View {
                                 case .languageMismatchUnresolved:
                                     Text("De \(duration(interval.startTime)) a \(duration(interval.endTime)) la transcripción salió en inglés aunque se hablaba español o catalán, y la segunda pasada no dio un texto mejor. Se conserva el original: revísalo.")
                                         .font(.caption)
+                                default:
+                                    EmptyView()
                                 }
                             }
                         }
                         .foregroundStyle(.orange)
+                    }
+                    let silentNotes = meeting.transcriptReviewIntervals.filter { $0.reason.isSilent }
+                    if !silentNotes.isEmpty {
+                        DisclosureGroup("Notas de la transcripción (\(silentNotes.count))") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(silentNotes) { interval in
+                                    Text(Self.silentNote(interval, from: duration(interval.startTime), to: duration(interval.endTime)))
+                                        .font(.caption)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     if transcriptDisplayMode == .rawChannels,
                        !meeting.crossChannelTranscriptFindings.isEmpty {

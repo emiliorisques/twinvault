@@ -45,6 +45,7 @@
 		A10000000000000000000018 /* MultilingualTranscriptSelector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* MultilingualTranscriptSelector.swift */; };
 		A10000000000000000000019 /* WhisperKitSpeechToTextProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* WhisperKitSpeechToTextProvider.swift */; };
 		A100000000000000000000B6 /* TranscriptGapRetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B6 /* TranscriptGapRetry.swift */; };
+		A100000000000000000000BE /* ShortCatalanCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BE /* ShortCatalanCheck.swift */; };
 		A100000000000000000000B2 /* TranscriptLanguageMismatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */; };
 		A100000000000000000000AF /* LocalSummaryProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AF /* LocalSummaryProvider.swift */; };
 		A1000000000000000000F0A1 /* LocalOllamaModelGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F0A1 /* LocalOllamaModelGuard.swift */; };
@@ -99,6 +100,7 @@
 		A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A9 /* HomeOverviewTests.swift */; };
 		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
 		A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B7 /* TranscriptGapRetryTests.swift */; };
+		A100000000000000000000BF /* ShortCatalanAndMinorLanguageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BF /* ShortCatalanAndMinorLanguageTests.swift */; };
 		A100000000000000000000BC /* VoiceIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BC /* VoiceIdentityTests.swift */; };
 		A100000000000000000000BD /* UncertainLanguageRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BD /* UncertainLanguageRoutingTests.swift */; };
 		A100000000000000000000B9 /* ParallelProcessingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B9 /* ParallelProcessingTests.swift */; };
@@ -163,6 +165,7 @@
 		B10000000000000000000021 /* MultilingualTranscriptSelector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultilingualTranscriptSelector.swift; sourceTree = "<group>"; };
 		B10000000000000000000022 /* WhisperKitSpeechToTextProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhisperKitSpeechToTextProvider.swift; sourceTree = "<group>"; };
 		B100000000000000000000B6 /* TranscriptGapRetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptGapRetry.swift; sourceTree = "<group>"; };
+		B100000000000000000000BE /* ShortCatalanCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortCatalanCheck.swift; sourceTree = "<group>"; };
 		B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatch.swift; sourceTree = "<group>"; };
 		B100000000000000000000AF /* LocalSummaryProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSummaryProvider.swift; sourceTree = "<group>"; };
 		B1000000000000000000F0A1 /* LocalOllamaModelGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalOllamaModelGuard.swift; sourceTree = "<group>"; };
@@ -215,6 +218,7 @@
 		B100000000000000000000A9 /* HomeOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B7 /* TranscriptGapRetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptGapRetryTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000BF /* ShortCatalanAndMinorLanguageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortCatalanAndMinorLanguageTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000BC /* VoiceIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceIdentityTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000BD /* UncertainLanguageRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UncertainLanguageRoutingTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B9 /* ParallelProcessingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParallelProcessingTests.swift; sourceTree = "<group>"; };
@@ -354,6 +358,7 @@
 				B10000000000000000000021 /* MultilingualTranscriptSelector.swift */,
 				B10000000000000000000022 /* WhisperKitSpeechToTextProvider.swift */,
 				B100000000000000000000B6 /* TranscriptGapRetry.swift */,
+				B100000000000000000000BE /* ShortCatalanCheck.swift */,
 				B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */,
 				B100000000000000000000AF /* LocalSummaryProvider.swift */,
 				B1000000000000000000F0A1 /* LocalOllamaModelGuard.swift */,
@@ -406,6 +411,7 @@
 				B100000000000000000000A9 /* HomeOverviewTests.swift */,
 				B100000000000000000000AA /* MeetingApprovalTests.swift */,
 				B100000000000000000000B7 /* TranscriptGapRetryTests.swift */,
+				B100000000000000000000BF /* ShortCatalanAndMinorLanguageTests.swift */,
 				B100000000000000000000BC /* VoiceIdentityTests.swift */,
 				B100000000000000000000BD /* UncertainLanguageRoutingTests.swift */,
 				B100000000000000000000B9 /* ParallelProcessingTests.swift */,
@@ -567,6 +573,7 @@
 				A10000000000000000000018 /* MultilingualTranscriptSelector.swift in Sources */,
 				A10000000000000000000019 /* WhisperKitSpeechToTextProvider.swift in Sources */,
 				A100000000000000000000B6 /* TranscriptGapRetry.swift in Sources */,
+				A100000000000000000000BE /* ShortCatalanCheck.swift in Sources */,
 				A100000000000000000000B2 /* TranscriptLanguageMismatch.swift in Sources */,
 				A100000000000000000000AF /* LocalSummaryProvider.swift in Sources */,
 				A1000000000000000000F0A1 /* LocalOllamaModelGuard.swift in Sources */,
@@ -614,6 +621,7 @@
 				A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */,
 				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
 				A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */,
+				A100000000000000000000BF /* ShortCatalanAndMinorLanguageTests.swift in Sources */,
 				A100000000000000000000BC /* VoiceIdentityTests.swift in Sources */,
 				A100000000000000000000BD /* UncertainLanguageRoutingTests.swift in Sources */,
 				A100000000000000000000B9 /* ParallelProcessingTests.swift in Sources */,

@@ -146,6 +146,18 @@ enum AutomaticRoutingReason: String, Equatable, Sendable {
     /// exceed `UncertainCatalanRegionBudget`: one whole-file multilingual
     /// pass instead of many regional ones. Regions are never truncated.
     case uncertainCatalanTooSpreadForRegions
+    /// Production only (11 Dec): ES/EN was confident and an unsupported
+    /// language reached the caution confidence, but too little of it to be
+    /// substantial (`UnsupportedLanguageEvidencePolicy`). The fast engine
+    /// keeps the recording; only those stretches get a regional
+    /// multilingual repair.
+    case confidentSpanishEnglishWithMinorUnsupportedLanguage
+    /// Production only (11 Dec): trusted Catalan totals less than
+    /// `ShortCatalanPolicy.maximumTrustedDuration` in a recording that is at
+    /// least `minimumSpanishEnglishShare` ES/EN. No hybrid pass and no
+    /// dialog: the fast engine runs and the short Catalan stretches get the
+    /// silent, capped forced-Catalan check (`ShortCatalanCheck`).
+    case shortCatalanSilentCheck
 }
 
 /// Work budget of the low-confidence Catalan hybrid route
@@ -338,6 +350,15 @@ struct ConservativeLanguageRouter: Sendable {
             if share >= catalanDominanceThreshold {
                 return AutomaticRoutingDecision(target: .multilingual, reason: .catalanDetected)
             }
+            // Production: a few seconds of trusted Catalan in an ES/EN
+            // recording are checked silently instead (no hybrid, no dialog),
+            // unless an unsupported language also needs attention.
+            if uncertainEvidencePolicy == .fastWithRepair,
+               catalanDuration < ShortCatalanPolicy.maximumTrustedDuration,
+               Self.spanishEnglishShare(of: observations) >= ShortCatalanPolicy.minimumSpanishEnglishShare,
+               fastEngineBlocker(observations: observations) != .unsupportedLanguage {
+                return AutomaticRoutingDecision(target: .fastSpanishEnglish, reason: .shortCatalanSilentCheck)
+            }
             // Production: hybrid runs the fast engine outside the Catalan
             // regions, so the unsupported-language guard applies here too.
             if uncertainEvidencePolicy == .fastWithRepair,
@@ -361,6 +382,14 @@ struct ConservativeLanguageRouter: Sendable {
         if uncertainEvidencePolicy == .fastWithRepair {
             switch fastEngineBlocker(observations: observations) {
             case .unsupportedLanguage:
+                // A minor amount without any Catalan keeps the fast engine
+                // and repairs those stretches regionally (11 Dec).
+                let hasCatalan = observations.contains { Self.code($0.languageCode) == "ca" }
+                if !hasCatalan, case .minor = unsupportedLanguageEvidence(observations: observations) {
+                    return AutomaticRoutingDecision(
+                        target: .fastSpanishEnglish, reason: .confidentSpanishEnglishWithMinorUnsupportedLanguage
+                    )
+                }
                 return AutomaticRoutingDecision(
                     target: .multilingual, reason: .confidentSpanishEnglishWithUnsupportedLanguage
                 )
@@ -383,6 +412,26 @@ struct ConservativeLanguageRouter: Sendable {
             }
         }
         return AutomaticRoutingDecision(target: .fastSpanishEnglish, reason: .confidentSpanishEnglish)
+    }
+
+    /// How much unsupported-language evidence at the caution confidence
+    /// there is (see `UnsupportedLanguageEvidencePolicy`).
+    func unsupportedLanguageEvidence(
+        observations: [AcousticLanguageObservation]
+    ) -> UnsupportedLanguageEvidencePolicy.Evidence {
+        UnsupportedLanguageEvidencePolicy.evidence(
+            observations: observations, cautionConfidence: unsupportedLanguageCautionConfidence
+        )
+    }
+
+    /// Share of the observed speech time labelled ES or EN (any confidence).
+    static func spanishEnglishShare(of observations: [AcousticLanguageObservation]) -> Double {
+        let observed = observations.reduce(0) { $0 + max(0, $1.endTime - $1.startTime) }
+        guard observed > 0 else { return 0 }
+        let spanishEnglish = observations
+            .filter { ["es", "en"].contains(code($0.languageCode)) }
+            .reduce(0) { $0 + max(0, $1.endTime - $1.startTime) }
+        return spanishEnglish / observed
     }
 
     /// Whether the fast engine may take a recording: no Catalan at any
@@ -432,11 +481,13 @@ enum CatalanTranscriptionRegionPlanner {
         minimumConfidence: Double = 0.8,
         maximumJoiningGap: TimeInterval = 8,
         contextPadding: TimeInterval = 10,
-        minimumContextDuration: TimeInterval = 20
+        minimumContextDuration: TimeInterval = 20,
+        languageCode: String = "ca"
     ) -> [TranscriptionRegion] {
+        let language = code(languageCode)
         let catalan = observations
             .filter {
-                code($0.languageCode) == "ca" && $0.confidence >= minimumConfidence
+                code($0.languageCode) == language && $0.confidence >= minimumConfidence
             }
             .sorted { $0.startTime < $1.startTime }
         guard !catalan.isEmpty else { return [] }
@@ -474,7 +525,7 @@ enum CatalanTranscriptionRegionPlanner {
                 endTime: selection.endTime,
                 contextStartTime: contextStart,
                 contextEndTime: contextEnd,
-                languageCode: "ca"
+                languageCode: language
             )
         }
     }
@@ -671,38 +722,66 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
     ) async throws -> TranscriptionOutput {
         let decision = router.decision(for: observations)
         return Self.annotated(
-            try await route(
-                request, recording: recording, observations: observations, target: decision.target,
-                catalanRegionMinimumConfidence: decision.catalanRegionMinimumConfidence
-            ),
+            try await route(request, recording: recording, observations: observations, decision: decision),
             parameters: ["languageRouteReason": decision.reason.rawValue]
         )
     }
+
+    /// Short Catalan checks and the minor unsupported repair run only under
+    /// the production policy; the default router keeps its behaviour.
+    private var runsSilentChecks: Bool { router.uncertainEvidencePolicy == .fastWithRepair }
 
     private func route(
         _ request: TranscriptionRequest,
         recording: AudioRecordingReference,
         observations: [AcousticLanguageObservation],
-        target: AutomaticTranscriptionTarget,
-        catalanRegionMinimumConfidence: Double
+        decision: AutomaticRoutingDecision
     ) async throws -> TranscriptionOutput {
-        switch target {
+        switch decision.target {
         case .multilingual:
             return try await multilingualProvider.transcribe(request)
         case .fastSpanishEnglish:
+            var unsupportedRegions: [TranscriptionRegion] = []
+            if decision.reason == .confidentSpanishEnglishWithMinorUnsupportedLanguage {
+                // Without a regional engine there is no repair of just
+                // those stretches: the whole recording goes multilingual.
+                guard multilingualProvider is any RegionalSpeechToTextProvider,
+                      case let .minor(regions) = router.unsupportedLanguageEvidence(observations: observations) else {
+                    return try await multilingualProvider.transcribe(request)
+                }
+                unsupportedRegions = regions
+            }
             let fastOutput = try await transcribeFast(request)
+            let fastSegmentIDs = Set(fastOutput.segments.map(\.id))
             // With a regional multilingual engine the gaps are retried one by
             // one below (Phase 4); otherwise the whole-recording repair.
-            let covered = fastOutput.reviewIntervals.isEmpty || multilingualProvider is any RegionalSpeechToTextProvider
+            var current = fastOutput.reviewIntervals.isEmpty || multilingualProvider is any RegionalSpeechToTextProvider
                 ? fastOutput
                 : try await repairFastCoverage(fastOutput, request: request, recording: recording)
+            var handled: [TranscriptionRegion] = []
+            if !unsupportedRegions.isEmpty {
+                current = try await repairMinorUnsupportedLanguage(
+                    current, fastSegmentIDs: fastSegmentIDs, request: request, recording: recording,
+                    regions: unsupportedRegions
+                )
+                handled += unsupportedRegions
+            }
+            if runsSilentChecks {
+                let checked = try await checkShortCatalan(
+                    current, fastSegmentIDs: fastSegmentIDs, request: request, recording: recording,
+                    observations: observations, includeAcoustic: decision.reason == .shortCatalanSilentCheck,
+                    presetRegions: [], excluding: handled
+                )
+                current = checked.output
+                handled += checked.regions
+            }
             let checked = try await repairLanguageMismatches(
-                covered,
-                fastSegmentIDs: Set(fastOutput.segments.map(\.id)),
+                current,
+                fastSegmentIDs: fastSegmentIDs,
                 request: request,
                 recording: recording,
                 observations: observations,
-                handledRegions: []
+                handledRegions: handled
             )
             return try await retryUntranscribedGaps(
                 checked, request: request, recording: recording, observations: observations
@@ -712,33 +791,142 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
                 return try await multilingualProvider.transcribe(request)
             }
             let regions = CatalanTranscriptionRegionPlanner.regions(
-                from: observations, minimumConfidence: catalanRegionMinimumConfidence
+                from: observations, minimumConfidence: decision.catalanRegionMinimumConfidence
             )
             guard !regions.isEmpty else {
                 return try await multilingualProvider.transcribe(request)
             }
+            // Production, low-confidence Catalan only: short regions are
+            // short Catalan candidates and get the silent check (lexical
+            // acceptance, no dialog); longer ones keep the hybrid pass.
+            let silentRegions = runsSilentChecks && decision.reason == .confidentSpanishEnglishWithUncertainCatalan
+                ? regions.filter { $0.endTime - $0.startTime < ShortCatalanPolicy.maximumTrustedDuration }
+                : []
+            let hybridRegions = regions.filter { !silentRegions.contains($0) }
             let fastOutput = try await transcribeFast(request)
-            let hybrid = try await transcribeHybrid(
+            let fastSegmentIDs = Set(fastOutput.segments.map(\.id))
+            var current = hybridRegions.isEmpty ? fastOutput : try await transcribeHybrid(
                 fastOutput: fastOutput,
                 request: request,
                 recording: recording,
-                regions: regions,
+                regions: hybridRegions,
                 regionalProvider: regionalProvider
             )
+            var handled = regions
+            if runsSilentChecks {
+                let checked = try await checkShortCatalan(
+                    current, fastSegmentIDs: fastSegmentIDs, request: request, recording: recording,
+                    observations: observations, includeAcoustic: false,
+                    presetRegions: silentRegions, excluding: hybridRegions
+                )
+                current = checked.output
+                handled += checked.regions
+            }
             // Catalan regions (replaced or failed) were already handled by
             // the Catalan pass; the check covers the rest of the fast text.
             let checked = try await repairLanguageMismatches(
-                hybrid,
-                fastSegmentIDs: Set(fastOutput.segments.map(\.id)),
+                current,
+                fastSegmentIDs: fastSegmentIDs,
                 request: request,
                 recording: recording,
                 observations: observations,
-                handledRegions: regions
+                handledRegions: handled
             )
             return try await retryUntranscribedGaps(
                 checked, request: request, recording: recording, observations: observations
             )
         }
+    }
+
+    /// Fix 1 (11 Dec): the silent, capped short Catalan check. Candidates
+    /// are `presetRegions` (decoded as given, already within the hybrid
+    /// budget), the acoustic ones when `includeAcoustic`, and the text
+    /// ones from the fast segments. Never adds a dialog-raising interval.
+    /// Returns the stretches it covered (checked or skipped), which the
+    /// language-mismatch repair must leave alone.
+    private func checkShortCatalan(
+        _ output: TranscriptionOutput,
+        fastSegmentIDs: Set<UUID>,
+        request: TranscriptionRequest,
+        recording: AudioRecordingReference,
+        observations: [AcousticLanguageObservation],
+        includeAcoustic: Bool,
+        presetRegions: [TranscriptionRegion],
+        excluding excluded: [TranscriptionRegion]
+    ) async throws -> (output: TranscriptionOutput, regions: [TranscriptionRegion]) {
+        let fastSegments = output.segments.filter { fastSegmentIDs.contains($0.id) }
+        let candidates = (includeAcoustic ? ShortCatalanCandidatePlanner.acousticCandidates(from: observations) : [])
+            + ShortCatalanCandidatePlanner.textCandidates(
+                segments: fastSegments, observations: observations,
+                trustedConfidence: router.minimumFastConfidence
+            )
+        var plan = ShortCatalanCandidatePlanner.plan(
+            candidates: candidates,
+            excluding: (excluded + presetRegions).map { (start: $0.startTime, end: $0.endTime) }
+        )
+        guard !presetRegions.isEmpty || !plan.checked.isEmpty || !plan.skippedByCap.isEmpty else {
+            return (output, [])
+        }
+        var regions = presetRegions + plan.checked.map(\.region)
+        var retranscribed: [TranscriptSegment]?
+        if let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider {
+            retranscribed = try await regionalPass(regionalProvider, request: request, regions: regions)
+        } else {
+            plan = ShortCatalanCandidatePlanner.Plan(checked: [], skippedByCap: plan.checked + plan.skippedByCap)
+            regions = []
+        }
+        let result = ShortCatalanCheck.apply(
+            plan: plan,
+            regions: regions,
+            segments: output.segments,
+            fastSegmentIDs: fastSegmentIDs,
+            retranscribed: retranscribed,
+            meetingID: request.meetingID,
+            recordingID: recording.id
+        )
+        var parameters = result.parameters(plan: plan)
+        parameters["shortCatalanChecks"] = "\(regions.count)"
+        parameters["shortCatalanPresetRegions"] = "\(presetRegions.count)"
+        let covered = regions + plan.skippedByCap.map(\.region)
+        return (
+            Self.output(
+                segments: result.segments,
+                reviewIntervals: deduplicatedReviewIntervals(output.reviewIntervals + result.reviewIntervals)
+                    .sorted { $0.startTime < $1.startTime },
+                replacing: output,
+                parameters: parameters
+            ),
+            covered
+        )
+    }
+
+    /// Fix 1 (11 Dec): the regional multilingual repair of a minor
+    /// unsupported-language stretch on the fast route
+    /// (`UnsupportedLanguageRepair`).
+    private func repairMinorUnsupportedLanguage(
+        _ output: TranscriptionOutput,
+        fastSegmentIDs: Set<UUID>,
+        request: TranscriptionRequest,
+        recording: AudioRecordingReference,
+        regions: [TranscriptionRegion]
+    ) async throws -> TranscriptionOutput {
+        guard let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider else { return output }
+        let retranscribed = try await regionalPass(regionalProvider, request: request, regions: regions)
+        let result = UnsupportedLanguageRepair.apply(
+            regions: regions,
+            segments: output.segments,
+            fastSegmentIDs: fastSegmentIDs,
+            retranscribed: retranscribed,
+            meetingID: request.meetingID,
+            recordingID: recording.id
+        )
+        return Self.output(
+            segments: result.segments,
+            reviewIntervals: deduplicatedReviewIntervals(output.reviewIntervals + result.reviewIntervals)
+                .sorted { $0.startTime < $1.startTime },
+            replacing: output,
+            parameters: result.parameters(regions: regions)
+        )
     }
 
     /// Phase 2: fast-engine segments whose text is English where the
