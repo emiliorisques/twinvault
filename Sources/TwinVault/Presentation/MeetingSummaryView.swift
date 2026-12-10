@@ -50,6 +50,23 @@ struct MeetingSummarySection: View {
                 .padding(8)
                 .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
             }
+            if meeting.isSummaryOutdated, !isSummarizing {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                    Text("El resumen es de la transcripción anterior")
+                    Text("·")
+                    Button("Regenerar") {
+                        if model.regenerateOutdatedSummary(meetingID: meeting.id) == .needsConfirmation {
+                            confirmingRegenerate = true
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .disabled(!canGenerate)
+                    .help(generateHelp)
+                }
+                .font(.callout)
+                .foregroundStyle(.orange)
+            }
             if let draft = meeting.summaryDraft {
                 if editing {
                     editor(draft)

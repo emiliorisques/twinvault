@@ -2606,6 +2606,9 @@ final class AppModel {
                     meeting.transcriptionVersions[runIndex].segments = assignedSegments
                     meeting.transcriptionVersions[runIndex].completedAt = .now
                 }
+                // Fix 4: a summary written before this run keeps the revision
+                // it came from, so it shows as outdated once replaced.
+                meeting.stampSummaryProvenanceBeforeTranscriptChange()
                 meeting.transcriptSegments.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.transcriptSegments.append(contentsOf: assignedSegments)
                 meeting.transcriptSegments.sort(by: TranscriptSegment.stableOrder)
@@ -3741,6 +3744,28 @@ final class AppModel {
             }
             await self?.generateSummary(meetingID: meetingID, automatic: false)
         }
+    }
+
+    /// What «Regenerar» on the outdated-summary notice did.
+    enum OutdatedSummaryRegeneration: Equatable {
+        case started
+        /// The owner edited the draft: regenerating would replace the edits,
+        /// so the view asks first and calls again with `confirmed: true`.
+        case needsConfirmation
+        case notPossible
+    }
+
+    /// «El resumen es de la transcripción anterior · Regenerar». Never
+    /// automatic: only from the owner's click. An owner-edited draft needs
+    /// `confirmed`.
+    @discardableResult
+    func regenerateOutdatedSummary(meetingID: UUID, confirmed: Bool = false) -> OutdatedSummaryRegeneration {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }), let draft = meeting.summaryDraft else {
+            return .notPossible
+        }
+        if draft.editedByOwner, !confirmed { return .needsConfirmation }
+        startSummaryGeneration(meetingID: meetingID)
+        return summaryTaskMeetingID == meetingID ? .started : .notPossible
     }
 
     func cancelSummaryGeneration() {

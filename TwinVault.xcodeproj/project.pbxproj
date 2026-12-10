@@ -101,6 +101,7 @@
 		A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A9 /* HomeOverviewTests.swift */; };
 		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
 		A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B7 /* TranscriptGapRetryTests.swift */; };
+		A100000000000000000000C4 /* OutdatedSummaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C4 /* OutdatedSummaryTests.swift */; };
 		A100000000000000000000C3 /* ComputeVoiceprintsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C3 /* ComputeVoiceprintsTests.swift */; };
 		A100000000000000000000C2 /* QualityFixTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C2 /* QualityFixTestSupport.swift */; };
 		A100000000000000000000C1 /* SilenceHallucinationFilterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C1 /* SilenceHallucinationFilterTests.swift */; };
@@ -223,6 +224,7 @@
 		B100000000000000000000A9 /* HomeOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B7 /* TranscriptGapRetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptGapRetryTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000C4 /* OutdatedSummaryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutdatedSummaryTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000C3 /* ComputeVoiceprintsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputeVoiceprintsTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000C2 /* QualityFixTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityFixTestSupport.swift; sourceTree = "<group>"; };
 		B100000000000000000000C1 /* SilenceHallucinationFilterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilenceHallucinationFilterTests.swift; sourceTree = "<group>"; };
@@ -420,6 +422,7 @@
 				B100000000000000000000A9 /* HomeOverviewTests.swift */,
 				B100000000000000000000AA /* MeetingApprovalTests.swift */,
 				B100000000000000000000B7 /* TranscriptGapRetryTests.swift */,
+				B100000000000000000000C4 /* OutdatedSummaryTests.swift */,
 				B100000000000000000000C3 /* ComputeVoiceprintsTests.swift */,
 				B100000000000000000000C2 /* QualityFixTestSupport.swift */,
 				B100000000000000000000C1 /* SilenceHallucinationFilterTests.swift */,
@@ -634,6 +637,7 @@
 				A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */,
 				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
 				A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */,
+				A100000000000000000000C4 /* OutdatedSummaryTests.swift in Sources */,
 				A100000000000000000000C3 /* ComputeVoiceprintsTests.swift in Sources */,
 				A100000000000000000000C2 /* QualityFixTestSupport.swift in Sources */,
 				A100000000000000000000C1 /* SilenceHallucinationFilterTests.swift in Sources */,

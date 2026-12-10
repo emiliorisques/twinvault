@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Local draft of a recorded meeting's summary (Phase 1 of the TwinVault
@@ -24,6 +25,11 @@ struct MeetingSummaryDraft: Codable, Equatable, Sendable {
     /// Commitments the model proposed that were dropped because their quote
     /// was missing or did not appear literally in the transcript.
     let discardedCommitmentCount: Int
+    /// Provenance (11 Dec): `Meeting.transcriptRevision` of the transcript
+    /// the draft was written from. Optional and additive: older drafts have
+    /// none (encoded only when set, so their payload bytes do not change),
+    /// and it is in neither the review nor the approval fingerprint.
+    var sourceTranscriptRevision: String?
 
     init(
         minutes: String,
@@ -32,7 +38,8 @@ struct MeetingSummaryDraft: Codable, Equatable, Sendable {
         generatedBy: MeetingSummaryGenerator,
         generatedAt: Date,
         editedByOwner: Bool = false,
-        discardedCommitmentCount: Int = 0
+        discardedCommitmentCount: Int = 0,
+        sourceTranscriptRevision: String? = nil
     ) {
         self.minutes = minutes
         self.coreSummary = coreSummary
@@ -41,6 +48,7 @@ struct MeetingSummaryDraft: Codable, Equatable, Sendable {
         self.generatedAt = generatedAt
         self.editedByOwner = editedByOwner
         self.discardedCommitmentCount = max(0, discardedCommitmentCount)
+        self.sourceTranscriptRevision = sourceTranscriptRevision
     }
 }
 
@@ -430,7 +438,8 @@ extension MeetingSummaryDraft {
             commitments: kept,
             generatedBy: generatedBy,
             generatedAt: date,
-            discardedCommitmentCount: discarded
+            discardedCommitmentCount: discarded,
+            sourceTranscriptRevision: meeting.transcriptRevision
         )
     }
 
@@ -462,6 +471,31 @@ enum MeetingSummaryIssue: Error, Equatable, Sendable, LocalizedError {
 }
 
 extension Meeting {
+    /// Identity of the transcript as transcribed: the ids of its segments.
+    /// A (re-)transcription replaces a channel's segments with new ones, so
+    /// it changes; corrections, names and speaker separation do not.
+    var transcriptRevision: String {
+        let ids = transcriptSegments.map { $0.id.uuidString.lowercased() }.sorted().joined(separator: ",")
+        return SHA256.hash(data: Data(ids.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// «El resumen es de la transcripción anterior»: the draft was written
+    /// from a transcript that has since been replaced. A draft without
+    /// provenance is not judged (it is stamped when a re-transcription
+    /// replaces its transcript, see `stampSummaryProvenanceBeforeTranscriptChange`).
+    var isSummaryOutdated: Bool {
+        guard let revision = summaryDraft?.sourceTranscriptRevision else { return false }
+        return revision != transcriptRevision
+    }
+
+    /// Called right before a transcription replaces segments: a draft with
+    /// no provenance gets the revision it was (at the latest) written from.
+    mutating func stampSummaryProvenanceBeforeTranscriptChange() {
+        guard var draft = summaryDraft, draft.sourceTranscriptRevision == nil else { return }
+        draft.sourceTranscriptRevision = transcriptRevision
+        summaryDraft = draft
+    }
+
     /// The owner's edit of the minutes and the Core summary. The Core summary
     /// must fit Core's limits; it is stored normalised (trimmed lines).
     mutating func editSummary(minutes: String, coreSummary: String, at date: Date = .now) throws {
