@@ -608,6 +608,19 @@ protocol DiarizationProvider: Sendable {
     func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn]
 }
 
+/// Phase 6: a diarization run with one voice embedding per temporary
+/// speaker. The embeddings are local biometric data: they go to the
+/// `VoiceprintStore`, never into the meeting payload.
+struct DiarizationOutput: Sendable {
+    let turns: [DiarizationTurn]
+    /// By `DiarizationTurn.temporarySpeakerID`.
+    let voiceEmbeddings: [String: (vector: [Float], speechDuration: TimeInterval)]
+}
+
+protocol VoiceEmbeddingDiarizationProvider: DiarizationProvider {
+    func diarizeWithVoiceEmbeddings(_ request: DiarizationRequest) async throws -> DiarizationOutput
+}
+
 /// Joins independently persisted transcript and diarization evidence for
 /// presentation. It never writes a speaker label into the transcript and never
 /// turns a temporary cluster into a person identity.

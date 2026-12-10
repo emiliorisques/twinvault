@@ -25,6 +25,7 @@
 		A10000000000000000000007 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007 /* AppModel.swift */; };
 		A10000000000000000000008 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* Views.swift */; };
 		A100000000000000000000B0 /* MeetingSummaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B0 /* MeetingSummaryView.swift */; };
+		A100000000000000000000BB /* VoiceNamingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BB /* VoiceNamingView.swift */; };
 		A10000000000000000000093 /* MeetingBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000093 /* MeetingBrowser.swift */; };
 		A10000000000000000000096 /* UpcomingMeetingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000096 /* UpcomingMeetingView.swift */; };
 		A10000000000000000000009 /* TwinVaultApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000009 /* TwinVaultApp.swift */; };
@@ -69,6 +70,7 @@
 		A100000000000000000000A0 /* HiddenAgenda.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A0 /* HiddenAgenda.swift */; };
 		A1000000000000000000009F /* MeetingApproval.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009F /* MeetingApproval.swift */; };
 		A100000000000000000000B4 /* MeetingVocabulary.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B4 /* MeetingVocabulary.swift */; };
+		A100000000000000000000BA /* VoiceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BA /* VoiceIdentity.swift */; };
 		A100000000000000000000B8 /* ProcessingConcurrency.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B8 /* ProcessingConcurrency.swift */; };
 		A100000000000000000000AE /* MeetingSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AE /* MeetingSummary.swift */; };
 		A1000000000000000000003C /* EventKitCalendarContextProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000045 /* EventKitCalendarContextProvider.swift */; };
@@ -93,6 +95,7 @@
 		A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A9 /* HomeOverviewTests.swift */; };
 		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
 		A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B7 /* TranscriptGapRetryTests.swift */; };
+		A100000000000000000000BC /* VoiceIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BC /* VoiceIdentityTests.swift */; };
 		A100000000000000000000B9 /* ParallelProcessingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B9 /* ParallelProcessingTests.swift */; };
 		A100000000000000000000B5 /* MeetingVocabularyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B5 /* MeetingVocabularyTests.swift */; };
 		A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */; };
@@ -131,6 +134,7 @@
 		B10000000000000000000007 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		B10000000000000000000008 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
 		B100000000000000000000B0 /* MeetingSummaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingSummaryView.swift; sourceTree = "<group>"; };
+		B100000000000000000000BB /* VoiceNamingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceNamingView.swift; sourceTree = "<group>"; };
 		B10000000000000000000093 /* MeetingBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingBrowser.swift; sourceTree = "<group>"; };
 		B10000000000000000000096 /* UpcomingMeetingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcomingMeetingView.swift; sourceTree = "<group>"; };
 		B10000000000000000000009 /* TwinVaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TwinVaultApp.swift; sourceTree = "<group>"; };
@@ -178,6 +182,7 @@
 		B100000000000000000000A0 /* HiddenAgenda.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenAgenda.swift; sourceTree = "<group>"; };
 		B1000000000000000000009F /* MeetingApproval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApproval.swift; sourceTree = "<group>"; };
 		B100000000000000000000B4 /* MeetingVocabulary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingVocabulary.swift; sourceTree = "<group>"; };
+		B100000000000000000000BA /* VoiceIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceIdentity.swift; sourceTree = "<group>"; };
 		B100000000000000000000B8 /* ProcessingConcurrency.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessingConcurrency.swift; sourceTree = "<group>"; };
 		B100000000000000000000AE /* MeetingSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingSummary.swift; sourceTree = "<group>"; };
 		B10000000000000000000045 /* EventKitCalendarContextProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventKitCalendarContextProvider.swift; sourceTree = "<group>"; };
@@ -200,6 +205,7 @@
 		B100000000000000000000A9 /* HomeOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B7 /* TranscriptGapRetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptGapRetryTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000BC /* VoiceIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceIdentityTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B9 /* ParallelProcessingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParallelProcessingTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B5 /* MeetingVocabularyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingVocabularyTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatchTests.swift; sourceTree = "<group>"; };
@@ -272,6 +278,7 @@
 				B100000000000000000000A0 /* HiddenAgenda.swift */,
 				B1000000000000000000009F /* MeetingApproval.swift */,
 				B100000000000000000000B4 /* MeetingVocabulary.swift */,
+				B100000000000000000000BA /* VoiceIdentity.swift */,
 				B100000000000000000000B8 /* ProcessingConcurrency.swift */,
 				B100000000000000000000AE /* MeetingSummary.swift */,
 				B1000000000000000000009A /* MeetingTemplate.swift */,
@@ -316,6 +323,7 @@
 				B10000000000000000000007 /* AppModel.swift */,
 				B10000000000000000000008 /* Views.swift */,
 				B100000000000000000000B0 /* MeetingSummaryView.swift */,
+				B100000000000000000000BB /* VoiceNamingView.swift */,
 				B10000000000000000000093 /* MeetingBrowser.swift */,
 				B10000000000000000000096 /* UpcomingMeetingView.swift */,
 				B10000000000000000000099 /* HomeView.swift */,
@@ -382,6 +390,7 @@
 				B100000000000000000000A9 /* HomeOverviewTests.swift */,
 				B100000000000000000000AA /* MeetingApprovalTests.swift */,
 				B100000000000000000000B7 /* TranscriptGapRetryTests.swift */,
+				B100000000000000000000BC /* VoiceIdentityTests.swift */,
 				B100000000000000000000B9 /* ParallelProcessingTests.swift */,
 				B100000000000000000000B5 /* MeetingVocabularyTests.swift */,
 				B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */,
@@ -521,6 +530,7 @@
 				A10000000000000000000007 /* AppModel.swift in Sources */,
 				A10000000000000000000008 /* Views.swift in Sources */,
 				A100000000000000000000B0 /* MeetingSummaryView.swift in Sources */,
+				A100000000000000000000BB /* VoiceNamingView.swift in Sources */,
 				A10000000000000000000093 /* MeetingBrowser.swift in Sources */,
 				A10000000000000000000096 /* UpcomingMeetingView.swift in Sources */,
 				A10000000000000000000099 /* HomeView.swift in Sources */,
@@ -555,6 +565,7 @@
 				A100000000000000000000A0 /* HiddenAgenda.swift in Sources */,
 				A1000000000000000000009F /* MeetingApproval.swift in Sources */,
 				A100000000000000000000B4 /* MeetingVocabulary.swift in Sources */,
+				A100000000000000000000BA /* VoiceIdentity.swift in Sources */,
 				A100000000000000000000B8 /* ProcessingConcurrency.swift in Sources */,
 				A100000000000000000000AE /* MeetingSummary.swift in Sources */,
 				A1000000000000000000009A /* MeetingTemplate.swift in Sources */,
@@ -581,6 +592,7 @@
 				A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */,
 				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
 				A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */,
+				A100000000000000000000BC /* VoiceIdentityTests.swift in Sources */,
 				A100000000000000000000B9 /* ParallelProcessingTests.swift in Sources */,
 				A100000000000000000000B5 /* MeetingVocabularyTests.swift in Sources */,
 				A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */,

@@ -644,54 +644,6 @@ struct MeetingActivityBanner: View {
     }
 }
 
-/// Display-only name suggestions from planned attendees. Nothing is stored
-/// until the user presses Confirm, which uses the existing person link.
-struct SpeakerNameProposalsView: View {
-    @Environment(AppModel.self) private var model
-    let meeting: Meeting
-    @State private var dismissed: Set<String> = []
-
-    var body: some View {
-        let proposals = model.speakerNameProposals(meetingID: meeting.id)
-            .filter { !dismissed.contains($0.id) }
-        if !proposals.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Suggested names").font(.headline)
-                Text("Suggestions come only from the attendees you selected. They are not voice recognition and nothing is saved until you confirm.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ForEach(proposals) { proposal in
-                    HStack {
-                        Text(TemporarySpeakerDisplayName.label(
-                            for: proposal.canonicalTemporarySpeakerID,
-                            recordingID: proposal.sourceRecordingID,
-                            in: meeting
-                        )).fontWeight(.medium)
-                        Spacer()
-                        ForEach(proposal.candidatePersonIDs, id: \.self) { personID in
-                            if let person = model.persons.first(where: { $0.id == personID }) {
-                                Button(proposal.isSingleMatch ? "Is it \(person.displayName)? Confirm" : person.displayName) {
-                                    Task {
-                                        await model.linkSpeakerToPerson(
-                                            meetingID: meeting.id,
-                                            sourceRecordingID: proposal.sourceRecordingID,
-                                            temporarySpeakerID: proposal.canonicalTemporarySpeakerID,
-                                            personID: personID
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        Button("Not now") { dismissed.insert(proposal.id) }
-                    }
-                }
-            }
-            .padding(12)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-        }
-    }
-}
-
 struct RecordingView: View {
     @Environment(AppModel.self) private var model
     @State private var noteText = ""
@@ -1082,7 +1034,7 @@ struct MeetingDetailView: View {
                 if let progress = model.savedScriptProgress(for: meeting.id) {
                     ScriptProgressSummary(progress: progress)
                 }
-                SpeakerNameProposalsView(meeting: meeting)
+                VoiceNamingView(meeting: meeting)
                 MeetingSummarySection(meeting: meeting)
                 LabeledContent("Inicio", value: meeting.startDate.formatted(date: .long, time: .shortened))
                 LabeledContent("Duración", value: duration(meeting.duration))

@@ -210,6 +210,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
         try execute("PRAGMA journal_mode = WAL")
         try createSchema()
         try migrateSchema()
+        try createVoiceTables()
         try insertWorkspaceIfMissing(.local)
         if try metadataValue(for: "legacy_json_imported") == "1" {
             isPrepared = true
@@ -319,6 +320,36 @@ actor SQLiteMeetingRepository: MeetingRepository {
             """)
         try execute("CREATE INDEX IF NOT EXISTS meetings_start_date ON meetings(start_date DESC)")
         try execute("CREATE INDEX IF NOT EXISTS participants_person_id ON meeting_participants(person_id)")
+    }
+
+    /// Phase 6: voiceprints and per-meeting voice embeddings. Additive
+    /// tables (no schema version change): older builds ignore them, and
+    /// dropping both tables undoes the feature without touching meetings.
+    /// They hang off persons and meetings by cascade, and are never part of
+    /// the meeting payload.
+    private func createVoiceTables() throws {
+        try execute("""
+            CREATE TABLE IF NOT EXISTS voiceprints (
+                id TEXT PRIMARY KEY,
+                person_id TEXT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                vector BLOB NOT NULL,
+                created_at REAL NOT NULL,
+                source_meeting_id TEXT,
+                source_recording_id TEXT,
+                source_temporary_speaker_id TEXT
+            )
+            """)
+        try execute("CREATE INDEX IF NOT EXISTS voiceprints_person ON voiceprints(person_id)")
+        try execute("""
+            CREATE TABLE IF NOT EXISTS meeting_voice_embeddings (
+                meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                source_recording_id TEXT NOT NULL,
+                temporary_speaker_id TEXT NOT NULL,
+                vector BLOB NOT NULL,
+                speech_duration REAL NOT NULL,
+                PRIMARY KEY(meeting_id, source_recording_id, temporary_speaker_id)
+            )
+            """)
     }
 
     private func migrateSchema() throws {
@@ -907,6 +938,139 @@ actor SQLiteMeetingRepository: MeetingRepository {
     }
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+}
+
+extension SQLiteMeetingRepository: VoiceprintStore {
+    func voiceprints() async throws -> [Voiceprint] {
+        try await prepareIfNeeded()
+        let statement = try prepare("""
+            SELECT id, person_id, vector, created_at, source_meeting_id, source_recording_id,
+                source_temporary_speaker_id FROM voiceprints ORDER BY created_at, id
+            """)
+        defer { sqlite3_finalize(statement) }
+        var result: [Voiceprint] = []
+        while try stepHasRow(statement) {
+            result.append(Voiceprint(
+                id: try uuidColumn(statement, index: 0),
+                personID: try uuidColumn(statement, index: 1),
+                vector: VoiceVector.decode(dataColumn(statement, index: 2)),
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3)),
+                sourceMeetingID: UUID(uuidString: stringColumn(statement, index: 4)),
+                sourceRecordingID: UUID(uuidString: stringColumn(statement, index: 5)),
+                sourceTemporarySpeakerID: optionalStringColumn(statement, index: 6)
+            ))
+        }
+        return result
+    }
+
+    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws {
+        try await prepareIfNeeded()
+        try transaction {
+            let insert = try prepare("""
+                INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id,
+                    source_recording_id, source_temporary_speaker_id) VALUES(?, ?, ?, ?, ?, ?, ?)
+                """)
+            defer { sqlite3_finalize(insert) }
+            bind(voiceprint.id.uuidString, to: 1, in: insert)
+            bind(voiceprint.personID.uuidString, to: 2, in: insert)
+            bind(VoiceVector.encode(voiceprint.vector), to: 3, in: insert)
+            sqlite3_bind_double(insert, 4, voiceprint.createdAt.timeIntervalSince1970)
+            bindOptional(voiceprint.sourceMeetingID?.uuidString, to: 5, in: insert)
+            bindOptional(voiceprint.sourceRecordingID?.uuidString, to: 6, in: insert)
+            bindOptional(voiceprint.sourceTemporarySpeakerID, to: 7, in: insert)
+            try stepDone(insert)
+            // Keep the newest `cap` of this person.
+            let prune = try prepare("""
+                DELETE FROM voiceprints WHERE person_id = ?1 AND id NOT IN (
+                    SELECT id FROM voiceprints WHERE person_id = ?1
+                    ORDER BY created_at DESC, id ASC LIMIT ?2)
+                """)
+            defer { sqlite3_finalize(prune) }
+            bind(voiceprint.personID.uuidString, to: 1, in: prune)
+            sqlite3_bind_int(prune, 2, Int32(max(1, cap)))
+            try stepDone(prune)
+        }
+    }
+
+    func deleteVoiceprints(personID: UUID) async throws {
+        try await prepareIfNeeded()
+        let statement = try prepare("DELETE FROM voiceprints WHERE person_id = ?")
+        defer { sqlite3_finalize(statement) }
+        bind(personID.uuidString, to: 1, in: statement)
+        try stepDone(statement)
+    }
+
+    func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws {
+        try await prepareIfNeeded()
+        let statement = try prepare("""
+            DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
+                AND source_temporary_speaker_id = ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(meetingID.uuidString, to: 1, in: statement)
+        bind(sourceRecordingID.uuidString, to: 2, in: statement)
+        bind(temporarySpeakerID, to: 3, in: statement)
+        try stepDone(statement)
+    }
+
+    func meetingVoiceEmbeddings(meetingID: UUID) async throws -> [MeetingVoiceEmbedding] {
+        try await prepareIfNeeded()
+        let statement = try prepare("""
+            SELECT source_recording_id, temporary_speaker_id, vector, speech_duration
+            FROM meeting_voice_embeddings WHERE meeting_id = ? ORDER BY source_recording_id, temporary_speaker_id
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(meetingID.uuidString, to: 1, in: statement)
+        var result: [MeetingVoiceEmbedding] = []
+        while try stepHasRow(statement) {
+            result.append(MeetingVoiceEmbedding(
+                meetingID: meetingID,
+                sourceRecordingID: try uuidColumn(statement, index: 0),
+                temporarySpeakerID: stringColumn(statement, index: 1),
+                vector: VoiceVector.decode(dataColumn(statement, index: 2)),
+                speechDuration: sqlite3_column_double(statement, 3)
+            ))
+        }
+        return result
+    }
+
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID,
+        sourceRecordingID: UUID,
+        with embeddings: [MeetingVoiceEmbedding]
+    ) async throws {
+        try await prepareIfNeeded()
+        try transaction {
+            let delete = try prepare("""
+                DELETE FROM meeting_voice_embeddings WHERE meeting_id = ? AND source_recording_id = ?
+                """)
+            defer { sqlite3_finalize(delete) }
+            bind(meetingID.uuidString, to: 1, in: delete)
+            bind(sourceRecordingID.uuidString, to: 2, in: delete)
+            try stepDone(delete)
+            for embedding in embeddings {
+                let insert = try prepare("""
+                    INSERT INTO meeting_voice_embeddings(meeting_id, source_recording_id,
+                        temporary_speaker_id, vector, speech_duration) VALUES(?, ?, ?, ?, ?)
+                    """)
+                defer { sqlite3_finalize(insert) }
+                bind(meetingID.uuidString, to: 1, in: insert)
+                bind(sourceRecordingID.uuidString, to: 2, in: insert)
+                bind(embedding.temporarySpeakerID, to: 3, in: insert)
+                bind(VoiceVector.encode(embedding.vector), to: 4, in: insert)
+                sqlite3_bind_double(insert, 5, embedding.speechDuration)
+                try stepDone(insert)
+            }
+        }
+    }
+
+    private func bindOptional(_ value: String?, to index: Int32, in statement: OpaquePointer?) {
+        if let value { bind(value, to: index, in: statement) } else { sqlite3_bind_null(statement, index) }
+    }
+
+    private func optionalStringColumn(_ statement: OpaquePointer?, index: Int32) -> String? {
+        sqlite3_column_type(statement, index) == SQLITE_NULL ? nil : stringColumn(statement, index: index)
+    }
 }
 
 enum SQLiteMeetingRepositoryError: Error, Equatable, LocalizedError {

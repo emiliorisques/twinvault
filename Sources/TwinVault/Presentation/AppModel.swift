@@ -424,6 +424,11 @@ final class AppModel {
     /// post-hoc identification simply runs in full, as before.
     private var pendingLanguageEvidence: [UUID: PrecomputedLanguageEvidence] = [:]
     private var processingWarnings: [MeetingProcessingWarning]?
+    /// Phase 6: local voiceprints and voice embeddings (biometric data,
+    /// kept apart from meetings; the vault's SQLite implements it).
+    var voiceprintStore: (any VoiceprintStore)?
+    private(set) var voiceprints: [Voiceprint] = []
+    private(set) var meetingVoiceEmbeddings: [UUID: [MeetingVoiceEmbedding]] = [:]
     private var processingStage: MeetingProcessingStage?
     /// Phase 5: warnings of the chain's concurrent jobs, by serial position,
     /// merged in that order when the chain ends.
@@ -493,6 +498,7 @@ final class AppModel {
         self.transcriptionProfiles = [profile]
         self.audioDirectory = audioDirectory
         self.speechTurnDetector = speechTurnDetector
+        self.voiceprintStore = repository as? any VoiceprintStore
         self.channelAlignmentAnalyzer = channelAlignmentAnalyzer
             ?? LocalAudioChannelAlignmentAnalyzer(audioDirectory: audioDirectory)
         self.acousticLeakageAnalyzer = acousticLeakageAnalyzer
@@ -550,6 +556,7 @@ final class AppModel {
         self.transcriptionProfiles = policy.availableProfiles
         self.audioDirectory = audioDirectory
         self.speechTurnDetector = speechTurnDetector
+        self.voiceprintStore = repository as? any VoiceprintStore
         self.channelAlignmentAnalyzer = channelAlignmentAnalyzer
             ?? LocalAudioChannelAlignmentAnalyzer(audioDirectory: audioDirectory)
         self.acousticLeakageAnalyzer = acousticLeakageAnalyzer
@@ -798,6 +805,8 @@ final class AppModel {
         do {
             try await persistMeeting(meeting)
             await load()
+            await recordVoiceprint(meetingID: meetingID, sourceRecordingID: sourceRecordingID,
+                                   temporarySpeakerID: temporarySpeakerID, personID: personID)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -820,6 +829,8 @@ final class AppModel {
         do {
             try await persistMeeting(meeting, with: person)
             await load()
+            await recordVoiceprint(meetingID: meetingID, sourceRecordingID: sourceRecordingID,
+                                   temporarySpeakerID: temporarySpeakerID, personID: person.id)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -859,7 +870,177 @@ final class AppModel {
         do {
             try await persistMeeting(meeting)
             await load()
+            // The name was wrong or withdrawn: its voiceprint goes too.
+            if let store = voiceprintStore {
+                try? await store.deleteVoiceprints(
+                    meetingID: meetingID, sourceRecordingID: sourceRecordingID,
+                    temporarySpeakerID: canonicalIdentifier
+                )
+                voiceprints = (try? await store.voiceprints()) ?? voiceprints
+            }
         } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Phase 6: voices and voiceprints
+
+    /// Loads the voiceprints and this meeting's voice embeddings.
+    func loadVoiceData(meetingID: UUID) async {
+        guard let store = voiceprintStore else { return }
+        voiceprints = (try? await store.voiceprints()) ?? []
+        meetingVoiceEmbeddings[meetingID] = (try? await store.meetingVoiceEmbeddings(meetingID: meetingID)) ?? []
+    }
+
+    /// People named on a voice in any other meeting.
+    func previouslyAssignedPersonIDs(excluding meetingID: UUID) -> Set<UUID> {
+        Set(meetings.filter { $0.id != meetingID }.flatMap { meeting in
+            meeting.speakerPersonAssignments.compactMap { assignment in
+                meeting.participants.first { $0.id == assignment.meetingParticipantID }?.personID
+            }
+        })
+    }
+
+    /// One question per voice of every channel. Display only: nothing is
+    /// assigned until the owner confirms (`nameVoice`).
+    func voiceNamingItems(meetingID: UUID) -> [VoiceNamingItem] {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return [] }
+        return VoiceNaming.items(
+            for: meeting,
+            persons: persons,
+            embeddings: meetingVoiceEmbeddings[meetingID] ?? [],
+            voiceprints: voiceprints,
+            previouslyAssignedPersonIDs: previouslyAssignedPersonIDs(excluding: meetingID)
+        )
+    }
+
+    func voiceSplitSuggestions(meetingID: UUID) -> [VoiceSplitSuggestion] {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return [] }
+        return VoiceNaming.splitSuggestions(for: meeting, embeddings: meetingVoiceEmbeddings[meetingID] ?? [])
+    }
+
+    /// The owner's answer for one voice: names it, and its echo on the
+    /// microphone when it has one, in one save; then keeps its voiceprint.
+    func nameVoice(meetingID: UUID, voice: MeetingVoice, personID: UUID) async {
+        guard var meeting = meetings.first(where: { $0.id == meetingID }),
+              persons.contains(where: { $0.id == personID }) else {
+            errorMessage = "That person or meeting is no longer available."
+            return
+        }
+        guard linkVoiceAndEcho(in: &meeting, voice: voice, personID: personID) else { return }
+        do {
+            try await persistMeeting(meeting)
+            await load()
+            await recordVoiceprint(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID,
+                                   temporarySpeakerID: voice.speakerID, personID: personID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// «Nueva persona»: creates the person and names the voice (and echo).
+    func nameVoiceAsNewPerson(meetingID: UUID, voice: MeetingVoice, displayName: String) async {
+        guard let person = makePerson(displayName: displayName),
+              var meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        guard linkVoiceAndEcho(in: &meeting, voice: voice, personID: person.id) else { return }
+        do {
+            try await persistMeeting(meeting, with: person)
+            await load()
+            await recordVoiceprint(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID,
+                                   temporarySpeakerID: voice.speakerID, personID: person.id)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func linkVoiceAndEcho(in meeting: inout Meeting, voice: MeetingVoice, personID: UUID) -> Bool {
+        let echo = VoiceNaming.echoPairs(in: meeting).first { $0.value == voice }?.key
+        guard linkSpeaker(in: &meeting, sourceRecordingID: voice.sourceRecordingID,
+                          temporarySpeakerID: voice.speakerID, personID: personID) else { return false }
+        if let echo {
+            guard linkSpeaker(in: &meeting, sourceRecordingID: echo.sourceRecordingID,
+                              temporarySpeakerID: echo.speakerID, personID: personID) else { return false }
+        }
+        return true
+    }
+
+    /// Keeps the named voice's embedding as a voiceprint of that person
+    /// (capped per person). Not for a microphone echo of the call (a
+    /// loudspeaker copy of the voice) nor for voices with too little speech.
+    private func recordVoiceprint(
+        meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String, personID: UUID
+    ) async {
+        guard let store = voiceprintStore,
+              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        if meetingVoiceEmbeddings[meetingID] == nil {
+            meetingVoiceEmbeddings[meetingID] = (try? await store.meetingVoiceEmbeddings(meetingID: meetingID)) ?? []
+        }
+        let canonical = SpeakerClusterResolver().canonicalTemporarySpeakerID(
+            for: temporarySpeakerID, meetingID: meetingID,
+            sourceRecordingID: sourceRecordingID, corrections: meeting.speakerClusterCorrections
+        )
+        let voice = MeetingVoice(sourceRecordingID: sourceRecordingID, speakerID: canonical)
+        guard VoiceNaming.echoPairs(in: meeting)[voice] == nil,
+              let embedding = VoiceNaming.embedding(
+                of: voice, in: meeting, embeddings: meetingVoiceEmbeddings[meetingID] ?? []
+              ),
+              embedding.speechDuration >= VoiceIdentityPolicy.minimumSpeechForVoiceprint else { return }
+        do {
+            try await store.deleteVoiceprints(
+                meetingID: meetingID, sourceRecordingID: sourceRecordingID, temporarySpeakerID: canonical
+            )
+            try await store.addVoiceprint(
+                Voiceprint(
+                    personID: personID, vector: embedding.vector, sourceMeetingID: meetingID,
+                    sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical
+                ),
+                cap: VoiceIdentityPolicy.maximumVoiceprintsPerPerson
+            )
+            voiceprints = try await store.voiceprints()
+        } catch {
+            errorMessage = "El nombre se ha guardado, pero no la huella de voz. \(error.localizedDescription)"
+        }
+    }
+
+    /// The owner deletes a person's voiceprints; names already given stay.
+    func deleteVoiceprints(personID: UUID) async {
+        guard let store = voiceprintStore else { return }
+        do {
+            try await store.deleteVoiceprints(personID: personID)
+            voiceprints = try await store.voiceprints()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Five seconds of the voice: from the start of its longest turn.
+    func playVoiceClip(meetingID: UUID, voice: MeetingVoice, duration: TimeInterval = 5) async {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
+              let recording = meeting.audioRecordings.first(where: { $0.id == voice.sourceRecordingID }) else { return }
+        let raw = VoiceNaming.rawSpeakers(of: voice, in: meeting)
+        guard let turn = meeting.diarizationTurns
+            .filter({ $0.sourceRecordingID == voice.sourceRecordingID && raw.contains($0.temporarySpeakerID) })
+            .max(by: { ($0.endTime - $0.startTime) < ($1.endTime - $1.startTime) }) else { return }
+        playback.stop()
+        let activityID = UUID()
+        playbackActivityID = activityID
+        playingRecordingID = recording.id
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard let self, self.playbackActivityID == activityID else { return }
+            self.stopPlayback()
+        }
+        do {
+            let fileURL = try validatedAudioURL(for: recording)
+            defer {
+                if playbackActivityID == activityID {
+                    playbackActivityID = nil
+                    playingRecordingID = nil
+                }
+            }
+            try await playback.play(fileURL: fileURL, startTime: turn.startTime)
+        } catch {
+            playingRecordingID = nil
             errorMessage = error.localizedDescription
         }
     }
@@ -2375,7 +2556,7 @@ final class AppModel {
         }
 
         do {
-            let turns = try await provider.diarize(DiarizationRequest(
+            let request = DiarizationRequest(
                 meetingID: meetingID,
                 recording: recording,
                 expectedSpeakerCount: expectedSpeakerCount,
@@ -2385,7 +2566,21 @@ final class AppModel {
                         self?.diarizationActivity?.progress = progress
                     }
                 }
-            ))
+            )
+            let turns: [DiarizationTurn]
+            var voiceEmbeddings: [MeetingVoiceEmbedding]?
+            if let embeddingProvider = provider as? any VoiceEmbeddingDiarizationProvider {
+                let output = try await embeddingProvider.diarizeWithVoiceEmbeddings(request)
+                turns = output.turns
+                voiceEmbeddings = output.voiceEmbeddings.map { speaker, value in
+                    MeetingVoiceEmbedding(
+                        meetingID: meetingID, sourceRecordingID: recording.id, temporarySpeakerID: speaker,
+                        vector: value.vector, speechDuration: value.speechDuration
+                    )
+                }
+            } else {
+                turns = try await provider.diarize(request)
+            }
             try Task.checkCancellation()
             // Applied to the meeting as stored now, not to the copy taken
             // before the model ran: notes, title or other channels edited
@@ -2405,6 +2600,14 @@ final class AppModel {
                     return $0.startTime < $1.startTime
                 }
                 meeting.updatedAt = .now
+            }
+            // The new run's voices replace the old ones (also when this
+            // provider gives no embeddings). Never blocks the diarization.
+            if let store = voiceprintStore {
+                try? await store.replaceMeetingVoiceEmbeddings(
+                    meetingID: meetingID, sourceRecordingID: recordingID, with: voiceEmbeddings ?? []
+                )
+                meetingVoiceEmbeddings[meetingID] = try? await store.meetingVoiceEmbeddings(meetingID: meetingID)
             }
             await load()
         } catch is CancellationError {

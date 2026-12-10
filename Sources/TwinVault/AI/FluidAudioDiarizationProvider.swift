@@ -33,17 +33,22 @@ struct LocalDiarizationEngineTurn: Equatable, Sendable {
     let startTime: TimeInterval
     let endTime: TimeInterval
     let stabilitySpeakerID: String?
+    /// The segment's speaker embedding from FluidAudio (256 values), when
+    /// the engine provides one (Phase 6 voiceprints).
+    let embedding: [Float]?
 
     init(
         speakerID: String,
         startTime: TimeInterval,
         endTime: TimeInterval,
-        stabilitySpeakerID: String? = nil
+        stabilitySpeakerID: String? = nil,
+        embedding: [Float]? = nil
     ) {
         self.speakerID = speakerID
         self.startTime = startTime
         self.endTime = endTime
         self.stabilitySpeakerID = stabilitySpeakerID
+        self.embedding = embedding
     }
 }
 
@@ -176,7 +181,8 @@ actor FluidAudioOfflineDiarizationEngine: LocalDiarizationEngine, ModelPreparing
                     overlap($0, segment) < overlap($1, segment)
                 }).flatMap { stableSegment in
                     overlap(stableSegment, segment) > 0 ? stableSegment.speakerId : nil
-                }
+                },
+                embedding: segment.embedding.isEmpty ? nil : segment.embedding
             )
         }
     }
@@ -293,7 +299,8 @@ struct DiarizationStabilityReconciler: Sendable {
                 speakerID: replacement,
                 startTime: turn.startTime,
                 endTime: turn.endTime,
-                stabilitySpeakerID: turn.stabilitySpeakerID
+                stabilitySpeakerID: turn.stabilitySpeakerID,
+                embedding: turn.embedding
             )
         }
     }
@@ -329,7 +336,7 @@ struct DiarizationStabilityReconciler: Sendable {
     }
 }
 
-actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
+actor FluidAudioDiarizationProvider: VoiceEmbeddingDiarizationProvider, ModelPreparing {
     func prepareLocalModels() async -> ModelPreparationResult {
         await (engine as? any ModelPreparing)?.prepareLocalModels() ?? .ready
     }
@@ -355,6 +362,10 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
     }
 
     func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
+        try await diarizeWithVoiceEmbeddings(request).turns
+    }
+
+    func diarizeWithVoiceEmbeddings(_ request: DiarizationRequest) async throws -> DiarizationOutput {
         let recording = request.recording
         let component = recording.relativePath
         guard !component.isEmpty, (component as NSString).lastPathComponent == component else {
@@ -431,7 +442,7 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
         for turn in ordered where speakerLabels[turn.speakerID] == nil {
             speakerLabels[turn.speakerID] = "speaker-\(speakerLabels.count + 1)"
         }
-        return ordered.map { turn in
+        let turns = ordered.map { turn in
             DiarizationTurn(
                 meetingID: request.meetingID,
                 startTime: turn.startTime,
@@ -441,5 +452,18 @@ actor FluidAudioDiarizationProvider: DiarizationProvider, ModelPreparing {
                 temporarySpeakerID: speakerLabels[turn.speakerID]!
             )
         }
+        // One embedding per speaker: its segments' embeddings weighted by
+        // duration. Speakers without any embedding get none.
+        var embeddings: [String: (vector: [Float], speechDuration: TimeInterval)] = [:]
+        for (engineID, label) in speakerLabels {
+            let own = ordered.filter { $0.speakerID == engineID }
+            let duration = own.reduce(0) { $0 + ($1.endTime - $1.startTime) }
+            if let vector = VoiceVector.mean(own.compactMap { turn in
+                turn.embedding.map { (vector: $0, weight: turn.endTime - turn.startTime) }
+            }) {
+                embeddings[label] = (vector, duration)
+            }
+        }
+        return DiarizationOutput(turns: turns, voiceEmbeddings: embeddings)
     }
 }
