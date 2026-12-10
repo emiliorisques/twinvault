@@ -181,6 +181,22 @@ enum VoiceDataWriteResult: Equatable, Sendable {
     /// The source meeting no longer exists (deleted meanwhile): nothing
     /// was written, so no biometric data outlives its meeting.
     case sourceMeetingGone
+    /// The source voice is no longer named as that person (the name was
+    /// removed or changed meanwhile) or was marked «No es una voz»: nothing
+    /// was written.
+    case sourceVoiceNoLongerNamed
+}
+
+extension VoiceNaming {
+    /// Whether a voiceprint may still be taken from its source voice: the
+    /// voice is named as the voiceprint's person and not marked «No es una
+    /// voz». A voiceprint with no source voice is not restricted.
+    static func voiceprintSourceIsStillNamed(_ voiceprint: Voiceprint, in meeting: Meeting) -> Bool {
+        guard let recordingID = voiceprint.sourceRecordingID,
+              let speakerID = voiceprint.sourceTemporarySpeakerID else { return true }
+        let voice = MeetingVoice(sourceRecordingID: recordingID, speakerID: speakerID)
+        return !isNotAVoice(voice, in: meeting) && assignedPersonID(of: voice, in: meeting) == voiceprint.personID
+    }
 }
 
 /// Local storage of voiceprints and meeting voice embeddings.
@@ -192,6 +208,13 @@ protocol VoiceprintStore: Sendable {
     /// always is.
     @discardableResult
     func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult
+    /// The voiceprint of a voice the owner just named: like `addVoiceprint`,
+    /// and also only while that voice is still named as the voiceprint's
+    /// person and not marked «No es una voz», checked in the same step as
+    /// the insert (`.sourceVoiceNoLongerNamed` otherwise). A name removed or
+    /// a «No es una voz» given while the insert was pending wins.
+    @discardableResult
+    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult
     func deleteVoiceprints(personID: UUID) async throws
     /// Removes voiceprints taken from one voice (when its name is removed).
     func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws
@@ -206,16 +229,33 @@ protocol VoiceprintStore: Sendable {
     ) async throws -> VoiceDataWriteResult
 }
 
+extension VoiceprintStore {
+    /// For stores that cannot see the meeting (test wrappers forwarding to a
+    /// real store): only the meeting check of `addVoiceprint` applies. The
+    /// SQLite repository and `InMemoryVoiceprintStore` implement the full check.
+    @discardableResult
+    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        try await addVoiceprint(voiceprint, cap: cap)
+    }
+}
+
 actor InMemoryVoiceprintStore: VoiceprintStore {
     private var prints: [Voiceprint] = []
     private var embeddings: [MeetingVoiceEmbedding] = []
     private var deletedMeetingIDs: Set<UUID> = []
     private let meetingExists: @Sendable (UUID) async -> Bool
+    private let sourceVoiceIsNamed: @Sendable (Voiceprint) async -> Bool
 
     /// `meetingExists` plays the role of the meetings table; meetings passed
-    /// to `deleteMeeting(id:)` never exist again.
-    init(meetingExists: @escaping @Sendable (UUID) async -> Bool = { _ in true }) {
+    /// to `deleteMeeting(id:)` never exist again. `sourceVoiceIsNamed` plays
+    /// the role of the meeting's assignments and decisions for
+    /// `addVoiceprintOfNamedVoice` (see `VoiceNaming.voiceprintSourceIsStillNamed`).
+    init(
+        meetingExists: @escaping @Sendable (UUID) async -> Bool = { _ in true },
+        sourceVoiceIsNamed: @escaping @Sendable (Voiceprint) async -> Bool = { _ in true }
+    ) {
         self.meetingExists = meetingExists
+        self.sourceVoiceIsNamed = sourceVoiceIsNamed
     }
 
     func voiceprints() -> [Voiceprint] { prints }
@@ -243,6 +283,14 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
         let kept = Set(own.prefix(max(1, cap)).map(\.id))
         prints.removeAll { $0.personID == voiceprint.personID && !kept.contains($0.id) }
         return .saved
+    }
+
+    /// Mirrors the SQLite check, with the closures answering for the meeting.
+    @discardableResult
+    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async -> VoiceDataWriteResult {
+        if let source = voiceprint.sourceMeetingID, !(await exists(source)) { return .sourceMeetingGone }
+        guard await sourceVoiceIsNamed(voiceprint) else { return .sourceVoiceNoLongerNamed }
+        return await addVoiceprint(voiceprint, cap: cap)
     }
 
     func deleteVoiceprints(personID: UUID) { prints.removeAll { $0.personID == personID } }
@@ -385,6 +433,61 @@ enum VoiceNaming {
         }
     }
 
+    /// The meeting's decisions after the voices of `recordingID` are
+    /// regrouped by `corrections` (a merge). Decisions are keyed by the
+    /// canonical voice at the time, so they move to the new canonical voice:
+    /// - «Son distintas» is remapped to both new voices, dropped when both
+    ///   are now the same voice, and deduplicated.
+    /// - «No es una voz» and «Ahora no» stay on the merged voice only when
+    ///   every voice merged into it had them. If one of them was a real voice
+    ///   (named, or simply not marked), the merged voice is a voice and is
+    ///   asked about again; «No es una voz» never hides a named voice.
+    static func decisionsAfterRegrouping(
+        in meeting: Meeting, recordingID: UUID, corrections: [SpeakerClusterCorrection]
+    ) -> [VoiceNamingDecision] {
+        let resolver = SpeakerClusterResolver()
+        func resolve(_ id: String, _ corrections: [SpeakerClusterCorrection]) -> String {
+            resolver.canonicalTemporarySpeakerID(
+                for: id, meetingID: meeting.id, sourceRecordingID: recordingID, corrections: corrections
+            )
+        }
+        let raw = Set(meeting.diarizationTurns.compactMap { $0.sourceRecordingID == recordingID ? $0.temporarySpeakerID : nil })
+        // New canonical voice → the old canonical voices it is made of.
+        var members: [String: Set<String>] = [:]
+        for id in raw {
+            members[resolve(id, corrections), default: []].insert(resolve(id, meeting.speakerClusterCorrections))
+        }
+        var result: [VoiceNamingDecision] = []
+        let own = meeting.voiceNamingDecisions.filter { $0.sourceRecordingID == recordingID }
+        var seen = Set<String>()
+        for decision in meeting.voiceNamingDecisions {
+            guard decision.sourceRecordingID == recordingID else {
+                result.append(decision)   // other recordings: untouched, in place
+                continue
+            }
+            let speaker = resolve(decision.speakerID, corrections)
+            switch decision.kind {
+            case .distinctVoices:
+                guard let otherID = decision.otherSpeakerID else { continue }
+                let other = resolve(otherID, corrections)
+                guard speaker != other, seen.insert("d|" + [speaker, other].sorted().joined(separator: "|")).inserted else { continue }
+                result.append(VoiceNamingDecision(
+                    id: decision.id, meetingID: decision.meetingID, sourceRecordingID: recordingID,
+                    speakerID: speaker, otherSpeakerID: other, kind: .distinctVoices, decidedAt: decision.decidedAt
+                ))
+            case .notAVoice, .notNow:
+                let marked = Set(own.filter { $0.kind == decision.kind }.map(\.speakerID))
+                guard (members[speaker] ?? [decision.speakerID]).isSubset(of: marked),
+                      seen.insert("\(decision.kind.rawValue)|\(speaker)").inserted else { continue }
+                result.append(VoiceNamingDecision(
+                    id: decision.id, meetingID: decision.meetingID, sourceRecordingID: recordingID,
+                    speakerID: speaker, kind: decision.kind, decidedAt: decision.decidedAt
+                ))
+            }
+        }
+        return result
+    }
+
     /// Microphone voice → call voice it echoes. Either signal pairs: the
     /// transcript text (`textEchoPairs`) or the timing of both channels'
     /// speech corroborated by the voices' embeddings (`acousticEchoPairs`).
@@ -439,12 +542,15 @@ enum VoiceNaming {
 
     /// The acoustic echo test, independent of the text. A microphone voice
     /// echoes a call voice when
-    /// - at least `minimumAcousticEchoOverlapShare` of its speech time (its
-    ///   diarization turns, on the meeting timeline) coincides with speech on
-    ///   the call channel, allowing `maximumEchoLag`; and
-    /// - corroborated: its embedding is at least `minimumEchoVoiceSimilarity`
-    ///   close to a call voice that speaks at those moments. That call voice
-    ///   is the partner (most coinciding time, then the closest embedding).
+    /// one and the same call voice gives both signals:
+    /// - at least `minimumAcousticEchoOverlapShare` of the microphone voice's
+    ///   speech time (its diarization turns, on the meeting timeline)
+    ///   coincides with that call voice's speech, allowing `maximumEchoLag`;
+    /// - corroborated: the embeddings are at least
+    ///   `minimumEchoVoiceSimilarity` close.
+    /// Among the call voices that pass both, the partner is the one with the
+    /// most coinciding time, then the closest embedding. Coinciding with one
+    /// call voice while sounding like another pairs nothing.
     ///
     /// Overlap without corroboration is a room person talking over the call
     /// and is never paired. Level (mic quieter than the call) is not used:
@@ -483,7 +589,6 @@ enum VoiceNaming {
         }
         let lag = VoiceIdentityPolicy.maximumEchoLag
         let callSpeech = Dictionary(uniqueKeysWithValues: callVoices.map { ($0, EchoTimeline.expanded(speech(of: $0), by: lag)) })
-        let anyCallSpeech = EchoTimeline.union(callSpeech.values.flatMap { $0 })
         let callVectors = callVoices.compactMap { voice in
             embedding(of: voice, in: meeting, embeddings: embeddings).map { (voice, $0.vector) }
         }
@@ -493,7 +598,6 @@ enum VoiceNaming {
             let own = speech(of: micVoice)
             let total = EchoTimeline.duration(own)
             guard total > 0,
-                  EchoTimeline.overlap(own, anyCallSpeech) / total >= VoiceIdentityPolicy.minimumAcousticEchoOverlapShare,
                   let micVector = embedding(of: micVoice, in: meeting, embeddings: embeddings)?.vector else { continue }
             let named = assignedPersonID(of: micVoice, in: meeting)
             let corroborated = callVectors.compactMap { callVoice, callVector -> (MeetingVoice, TimeInterval, Double)? in
@@ -501,7 +605,8 @@ enum VoiceNaming {
                       similarity >= VoiceIdentityPolicy.minimumEchoVoiceSimilarity else { return nil }
                 if let named, assignedPersonID(of: callVoice, in: meeting) != named { return nil }
                 let together = EchoTimeline.overlap(own, callSpeech[callVoice] ?? [])
-                return together > 0 ? (callVoice, together, similarity) : nil
+                guard together / total >= VoiceIdentityPolicy.minimumAcousticEchoOverlapShare else { return nil }
+                return (callVoice, together, similarity)
             }
             guard let partner = corroborated.max(by: { lhs, rhs in
                 if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }

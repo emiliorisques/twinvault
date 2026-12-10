@@ -437,6 +437,21 @@ actor SQLiteMeetingRepository: MeetingRepository {
         bind(payload, to: 4, in: statement)
         try stepDone(statement)
 
+        // «No es una voz»: the voice's voiceprints go in this same write, so
+        // a voiceprint insert pending meanwhile is either removed here or
+        // refused afterwards (`addVoiceprintOfNamedVoice`).
+        for decision in meeting.voiceNamingDecisions where decision.kind == .notAVoice {
+            let discard = try prepare("""
+                DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
+                    AND source_temporary_speaker_id = ?
+                """)
+            defer { sqlite3_finalize(discard) }
+            bind(meeting.id.uuidString, to: 1, in: discard)
+            bind(decision.sourceRecordingID.uuidString, to: 2, in: discard)
+            bind(decision.speakerID, to: 3, in: discard)
+            try stepDone(discard)
+        }
+
         try deleteRelations(meetingID: meeting.id)
         for participant in meeting.participants { try insertParticipant(participant) }
         for assignment in meeting.speakerPersonAssignments { try insertSpeakerAssignment(assignment) }
@@ -994,38 +1009,65 @@ extension SQLiteMeetingRepository: VoiceprintStore {
     func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
         try await prepareIfNeeded()
         var result = VoiceDataWriteResult.saved
+        try transaction { result = try insertVoiceprint(voiceprint, cap: cap) }
+        return result
+    }
+
+    /// The source voice is checked in the same transaction as the insert
+    /// (`BEGIN IMMEDIATE`, so no meeting save interleaves): still named as
+    /// that person in `speaker_person_assignments` and not marked «No es una
+    /// voz» in the meeting payload. Marking «No es una voz» removes the
+    /// voice's voiceprints in the meeting's own save (`saveMeeting`), so
+    /// either the insert runs first and is removed there, or it runs after
+    /// and is refused here.
+    @discardableResult
+    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        guard let meetingID = voiceprint.sourceMeetingID else { return try await addVoiceprint(voiceprint, cap: cap) }
+        try await prepareIfNeeded()
+        var result = VoiceDataWriteResult.saved
         try transaction {
-            let insert = try prepare("""
-                INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id,
-                    source_recording_id, source_temporary_speaker_id)
-                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
-                WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM meetings WHERE id = ?5)
-                """)
-            defer { sqlite3_finalize(insert) }
-            bind(voiceprint.id.uuidString, to: 1, in: insert)
-            bind(voiceprint.personID.uuidString, to: 2, in: insert)
-            bind(VoiceVector.encode(voiceprint.vector), to: 3, in: insert)
-            sqlite3_bind_double(insert, 4, voiceprint.createdAt.timeIntervalSince1970)
-            bindOptional(voiceprint.sourceMeetingID?.uuidString, to: 5, in: insert)
-            bindOptional(voiceprint.sourceRecordingID?.uuidString, to: 6, in: insert)
-            bindOptional(voiceprint.sourceTemporarySpeakerID, to: 7, in: insert)
-            try stepDone(insert)
-            guard sqlite3_changes(database) > 0 else {
+            guard let meeting = try meetingValue(id: meetingID) else {
                 result = .sourceMeetingGone
                 return
             }
-            // Keep the newest `cap` of this person.
-            let prune = try prepare("""
-                DELETE FROM voiceprints WHERE person_id = ?1 AND id NOT IN (
-                    SELECT id FROM voiceprints WHERE person_id = ?1
-                    ORDER BY created_at DESC, id ASC LIMIT ?2)
-                """)
-            defer { sqlite3_finalize(prune) }
-            bind(voiceprint.personID.uuidString, to: 1, in: prune)
-            sqlite3_bind_int(prune, 2, Int32(max(1, cap)))
-            try stepDone(prune)
+            guard VoiceNaming.voiceprintSourceIsStillNamed(voiceprint, in: meeting) else {
+                result = .sourceVoiceNoLongerNamed
+                return
+            }
+            result = try insertVoiceprint(voiceprint, cap: cap)
         }
         return result
+    }
+
+    /// Inside a transaction: the conditional insert and the per-person cap.
+    private func insertVoiceprint(_ voiceprint: Voiceprint, cap: Int) throws -> VoiceDataWriteResult {
+        let insert = try prepare("""
+            INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id,
+                source_recording_id, source_temporary_speaker_id)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+            WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM meetings WHERE id = ?5)
+            """)
+        defer { sqlite3_finalize(insert) }
+        bind(voiceprint.id.uuidString, to: 1, in: insert)
+        bind(voiceprint.personID.uuidString, to: 2, in: insert)
+        bind(VoiceVector.encode(voiceprint.vector), to: 3, in: insert)
+        sqlite3_bind_double(insert, 4, voiceprint.createdAt.timeIntervalSince1970)
+        bindOptional(voiceprint.sourceMeetingID?.uuidString, to: 5, in: insert)
+        bindOptional(voiceprint.sourceRecordingID?.uuidString, to: 6, in: insert)
+        bindOptional(voiceprint.sourceTemporarySpeakerID, to: 7, in: insert)
+        try stepDone(insert)
+        guard sqlite3_changes(database) > 0 else { return .sourceMeetingGone }
+        // Keep the newest `cap` of this person.
+        let prune = try prepare("""
+            DELETE FROM voiceprints WHERE person_id = ?1 AND id NOT IN (
+                SELECT id FROM voiceprints WHERE person_id = ?1
+                ORDER BY created_at DESC, id ASC LIMIT ?2)
+            """)
+        defer { sqlite3_finalize(prune) }
+        bind(voiceprint.personID.uuidString, to: 1, in: prune)
+        sqlite3_bind_int(prune, 2, Int32(max(1, cap)))
+        try stepDone(prune)
+        return .saved
     }
 
     func deleteVoiceprints(personID: UUID) async throws {

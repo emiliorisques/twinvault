@@ -258,6 +258,238 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         XCTAssertTrue(decoded.voiceNamingDecisions.isEmpty)
     }
 
+    // MARK: Review r1: the partner gives both signals
+
+    func testPartnerThatBarelyOverlapsIsNotPaired() {
+        // Room voice 0–10 s. Call X 0–9.8 s sounds like somebody else; call Y
+        // 9.8–10 s sounds similar (0.65) but coincides only at the very end.
+        let similar = acos(0.65) * 180 / .pi
+        let meeting = Meeting(
+            id: meetingID, title: "Eco", audioRecordings: [microphone, system],
+            diarizationTurns: [
+                turn(microphone, "speaker-1", 0, 10),
+                turn(system, "speaker-1", 0, 9.8), turn(system, "speaker-2", 9.8, 10)
+            ],
+            status: .completed
+        )
+        let embeddings = [
+            embedding(microphone, "speaker-1", angle: 0),
+            embedding(system, "speaker-1", angle: 90), embedding(system, "speaker-2", angle: similar)
+        ]
+        XCTAssertTrue(VoiceNaming.acousticEchoPairs(in: meeting, embeddings: embeddings).isEmpty)
+        XCTAssertTrue(VoiceNaming.items(
+            for: meeting, persons: [], embeddings: embeddings, voiceprints: [], previouslyAssignedPersonIDs: []
+        ).contains { $0.voice == ownerVoice }, "the room person is still asked about")
+
+        // The voice that coincides is also the similar one: paired with it.
+        let both = [
+            embedding(microphone, "speaker-1", angle: 0),
+            embedding(system, "speaker-1", angle: similar), embedding(system, "speaker-2", angle: 90)
+        ]
+        XCTAssertEqual(
+            VoiceNaming.acousticEchoPairs(in: meeting, embeddings: both),
+            [ownerVoice: MeetingVoice(sourceRecordingID: system.id, speakerID: "speaker-1")]
+        )
+    }
+
+    // MARK: Review r1: no voiceprint after «No es una voz» or a removed name
+
+    func testInsertPendingAcrossNotAVoiceLeavesNoVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        let model = fixture.model
+        let meetingID = self.meetingID
+        let voice = micVoice
+        let store = PausedInsertStore(base: fixture.repository)
+        store.beforeInsert = {
+            // While the insert is pending: the name is removed and the voice
+            // is marked «No es una voz».
+            await model.unlinkSpeakerFromPerson(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID, temporarySpeakerID: voice.speakerID)
+            await model.markVoiceAsNotAVoice(meetingID: meetingID, voice: voice)
+        }
+        model.voiceprintStore = store
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(meetingID: meetingID, voice: voice, personID: ana.id)
+
+        XCTAssertEqual(store.results, [.sourceVoiceNoLongerNamed])
+        XCTAssertNil(model.errorMessage)
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertTrue(prints.isEmpty, "the late insert is refused")
+        let stored = try await storedMeeting(fixture.repository)
+        XCTAssertTrue(VoiceNaming.isNotAVoice(voice, in: stored))
+        XCTAssertNil(VoiceNaming.assignedPersonID(of: voice, in: stored))
+    }
+
+    func testInsertPendingAcrossARemovedNameLeavesNoVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        let model = fixture.model
+        let meetingID = self.meetingID
+        let voice = micVoice
+        let store = PausedInsertStore(base: fixture.repository)
+        store.beforeInsert = {
+            await model.unlinkSpeakerFromPerson(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID, temporarySpeakerID: voice.speakerID)
+        }
+        model.voiceprintStore = store
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(meetingID: meetingID, voice: voice, personID: ana.id)
+
+        XCTAssertEqual(store.results, [.sourceVoiceNoLongerNamed])
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertTrue(prints.isEmpty)
+    }
+
+    func testRepositoryGuardsTheNamedVoiceInTheInsertAndDropsPrintsOnNotAVoice() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana"), bea = Person(displayName: "Bea")
+        try await fixture.repository.save(ana)
+        try await fixture.repository.save(bea)
+        var meeting = try await storedMeeting(fixture.repository)
+        let participant = MeetingParticipant(meetingID: meetingID, personID: ana.id)
+        meeting.participants = [participant]
+        meeting.speakerPersonAssignments = [MeetingSpeakerPersonAssignment(
+            meetingID: meetingID, meetingParticipantID: participant.id,
+            sourceRecordingID: microphone.id, canonicalTemporarySpeakerID: "speaker-2"
+        )]
+        try await fixture.repository.save(meeting)
+        func print(_ person: Person) -> Voiceprint {
+            Voiceprint(personID: person.id, vector: vector(10), sourceMeetingID: meetingID,
+                       sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2")
+        }
+        // Named as Ana: saved. Not named as Bea: refused.
+        let saved = try await fixture.repository.addVoiceprintOfNamedVoice(print(ana), cap: 12)
+        XCTAssertEqual(saved, .saved)
+        let otherPerson = try await fixture.repository.addVoiceprintOfNamedVoice(print(bea), cap: 12)
+        XCTAssertEqual(otherPerson, .sourceVoiceNoLongerNamed)
+
+        // The save that records «No es una voz» removes the voice's prints,
+        // and later inserts are refused even with the assignment present.
+        meeting.voiceNamingDecisions = [VoiceNamingDecision(
+            meetingID: meetingID, sourceRecordingID: microphone.id, speakerID: "speaker-2", kind: .notAVoice
+        )]
+        try await fixture.repository.save(meeting)
+        let afterMark = try await fixture.repository.voiceprints()
+        XCTAssertTrue(afterMark.isEmpty)
+        let late = try await fixture.repository.addVoiceprintOfNamedVoice(print(ana), cap: 12)
+        XCTAssertEqual(late, .sourceVoiceNoLongerNamed)
+        let none = try await fixture.repository.voiceprints()
+        XCTAssertTrue(none.isEmpty)
+
+        // A voiceprint with no source voice is not restricted.
+        let free = try await fixture.repository.addVoiceprintOfNamedVoice(Voiceprint(personID: bea.id, vector: vector(0)), cap: 12)
+        XCTAssertEqual(free, .saved)
+    }
+
+    func testInMemoryStoreMirrorsTheNamedVoiceGuard() async {
+        let refusing = InMemoryVoiceprintStore(sourceVoiceIsNamed: { _ in false })
+        let print = Voiceprint(personID: UUID(), vector: vector(0), sourceMeetingID: meetingID,
+                               sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2")
+        let refused = await refusing.addVoiceprintOfNamedVoice(print, cap: 12)
+        XCTAssertEqual(refused, .sourceVoiceNoLongerNamed)
+        let refusedPrints = await refusing.voiceprints()
+        XCTAssertTrue(refusedPrints.isEmpty)
+        let accepting = InMemoryVoiceprintStore()
+        let accepted = await accepting.addVoiceprintOfNamedVoice(print, cap: 12)
+        XCTAssertEqual(accepted, .saved)
+        var meeting = makeMeeting()
+        XCTAssertFalse(VoiceNaming.voiceprintSourceIsStillNamed(print, in: meeting), "not named")
+        let participant = MeetingParticipant(meetingID: meetingID, personID: print.personID)
+        meeting.participants = [participant]
+        meeting.speakerPersonAssignments = [MeetingSpeakerPersonAssignment(
+            meetingID: meetingID, meetingParticipantID: participant.id,
+            sourceRecordingID: microphone.id, canonicalTemporarySpeakerID: "speaker-2"
+        )]
+        XCTAssertTrue(VoiceNaming.voiceprintSourceIsStillNamed(print, in: meeting))
+        meeting.voiceNamingDecisions = [VoiceNamingDecision(
+            meetingID: meetingID, sourceRecordingID: microphone.id, speakerID: "speaker-2", kind: .notAVoice
+        )]
+        XCTAssertFalse(VoiceNaming.voiceprintSourceIsStillNamed(print, in: meeting))
+    }
+
+    // MARK: Review r1: decisions follow a merge
+
+    private func merge(_ source: String, into target: String) -> [SpeakerClusterCorrection] {
+        [SpeakerClusterCorrection(
+            meetingID: meetingID, sourceRecordingID: system.id,
+            sourceTemporarySpeakerID: source, canonicalTemporarySpeakerID: target
+        )]
+    }
+
+    private func decision(_ kind: VoiceNamingDecision.Kind, _ speaker: String, _ other: String? = nil) -> VoiceNamingDecision {
+        VoiceNamingDecision(meetingID: meetingID, sourceRecordingID: system.id, speakerID: speaker, otherSpeakerID: other, kind: kind)
+    }
+
+    private func summary(_ decisions: [VoiceNamingDecision]) -> [String] {
+        decisions.map { "\($0.kind.rawValue):\($0.speakerID)\($0.otherSpeakerID.map { "/" + $0 } ?? "")" }.sorted()
+    }
+
+    func testDistinctVoicesAreRemappedDedupedAndDroppedOnMerge() {
+        var meeting = makeMeeting()
+        // speaker-2 (A) is merged into speaker-1 (C); speaker-3 is B.
+        meeting.voiceNamingDecisions = [decision(.distinctVoices, "speaker-2", "speaker-3")]
+        XCTAssertEqual(summary(VoiceNaming.decisionsAfterRegrouping(
+            in: meeting, recordingID: system.id, corrections: merge("speaker-2", into: "speaker-1")
+        )), ["distinctVoices:speaker-1/speaker-3"], "A/B becomes C/B")
+
+        meeting.voiceNamingDecisions = [
+            decision(.distinctVoices, "speaker-2", "speaker-3"), decision(.distinctVoices, "speaker-3", "speaker-1")
+        ]
+        XCTAssertEqual(summary(VoiceNaming.decisionsAfterRegrouping(
+            in: meeting, recordingID: system.id, corrections: merge("speaker-2", into: "speaker-1")
+        )).count, 1, "A/B and B/C become one C/B")
+
+        meeting.voiceNamingDecisions = [decision(.distinctVoices, "speaker-2", "speaker-1")]
+        XCTAssertTrue(VoiceNaming.decisionsAfterRegrouping(
+            in: meeting, recordingID: system.id, corrections: merge("speaker-2", into: "speaker-1")
+        ).isEmpty, "A/C becomes C/C: meaningless, dropped")
+    }
+
+    func testNotAVoiceSurvivesAMergeOnlyWhenBothVoicesHadIt() {
+        var meeting = makeMeeting()
+        let corrections = merge("speaker-2", into: "speaker-1")
+        // A was «No es una voz», C is a real voice: the merged voice is a voice.
+        meeting.voiceNamingDecisions = [decision(.notAVoice, "speaker-2")]
+        XCTAssertTrue(VoiceNaming.decisionsAfterRegrouping(in: meeting, recordingID: system.id, corrections: corrections).isEmpty)
+        // The target was «No es una voz» and the merged-in voice is real.
+        meeting.voiceNamingDecisions = [decision(.notAVoice, "speaker-1")]
+        XCTAssertTrue(VoiceNaming.decisionsAfterRegrouping(in: meeting, recordingID: system.id, corrections: corrections).isEmpty)
+        // Both were «No es una voz»: kept once, on the merged voice.
+        meeting.voiceNamingDecisions = [decision(.notAVoice, "speaker-1"), decision(.notAVoice, "speaker-2")]
+        XCTAssertEqual(summary(VoiceNaming.decisionsAfterRegrouping(
+            in: meeting, recordingID: system.id, corrections: corrections
+        )), ["notAVoice:speaker-1"])
+        // Other voices and other recordings are untouched.
+        let micDecision = VoiceNamingDecision(meetingID: meetingID, sourceRecordingID: microphone.id, speakerID: "speaker-2", kind: .notNow)
+        meeting.voiceNamingDecisions = [decision(.notAVoice, "speaker-3"), micDecision]
+        XCTAssertEqual(
+            VoiceNaming.decisionsAfterRegrouping(in: meeting, recordingID: system.id, corrections: corrections),
+            meeting.voiceNamingDecisions
+        )
+    }
+
+    func testMergingInTheAppRemapsAndResolvesDecisions() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180, extraCallSpeaker: true)
+        await fixture.model.load()
+        await fixture.model.loadVoiceData(meetingID: meetingID)
+        let split = try XCTUnwrap(fixture.model.voiceSplitSuggestions(meetingID: meetingID).first)
+        await fixture.model.markVoicesDistinct(meetingID: meetingID, split: split)          // speaker-2 / speaker-4
+        await fixture.model.markVoiceAsNotAVoice(meetingID: meetingID, voice: MeetingVoice(sourceRecordingID: system.id, speakerID: "speaker-3"))
+        // speaker-2 into speaker-1; speaker-3 («No es una voz») into speaker-1 (real).
+        await fixture.model.mergeTemporarySpeaker(
+            meetingID: meetingID, sourceRecordingID: system.id, sourceTemporarySpeakerID: "speaker-2", into: "speaker-1"
+        )
+        await fixture.model.mergeTemporarySpeaker(
+            meetingID: meetingID, sourceRecordingID: system.id, sourceTemporarySpeakerID: "speaker-3", into: "speaker-1"
+        )
+        XCTAssertNil(fixture.model.errorMessage)
+        let stored = try await storedMeeting(fixture.repository)
+        XCTAssertEqual(summary(stored.voiceNamingDecisions), ["distinctVoices:speaker-1/speaker-4"])
+    }
+
     // MARK: Helpers
 
     private var callEmbeddings: [MeetingVoiceEmbedding] {
@@ -411,4 +643,38 @@ private final class EchoTestPlayback: AudioPlaybackService {
     var isPlaying = false
     func play(fileURL: URL, startTime: TimeInterval) async throws {}
     func stop() {}
+}
+
+/// Runs `beforeInsert` right before the named-voice voiceprint insert (the
+/// owner acting while it is pending), then forwards to the real store.
+@MainActor
+private final class PausedInsertStore: VoiceprintStore, @unchecked Sendable {
+    let base: SQLiteMeetingRepository
+    var beforeInsert: (@MainActor () async -> Void)?
+    private(set) var results: [VoiceDataWriteResult] = []
+
+    init(base: SQLiteMeetingRepository) { self.base = base }
+
+    nonisolated func voiceprints() async throws -> [Voiceprint] { try await base.voiceprints() }
+    nonisolated func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        try await base.addVoiceprint(voiceprint, cap: cap)
+    }
+    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        await beforeInsert?()
+        let result = try await base.addVoiceprintOfNamedVoice(voiceprint, cap: cap)
+        results.append(result)
+        return result
+    }
+    nonisolated func deleteVoiceprints(personID: UUID) async throws { try await base.deleteVoiceprints(personID: personID) }
+    nonisolated func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws {
+        try await base.deleteVoiceprints(meetingID: meetingID, sourceRecordingID: sourceRecordingID, temporarySpeakerID: temporarySpeakerID)
+    }
+    nonisolated func meetingVoiceEmbeddings(meetingID: UUID) async throws -> [MeetingVoiceEmbedding] {
+        try await base.meetingVoiceEmbeddings(meetingID: meetingID)
+    }
+    nonisolated func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID, sourceRecordingID: UUID, with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult {
+        try await base.replaceMeetingVoiceEmbeddings(meetingID: meetingID, sourceRecordingID: sourceRecordingID, with: embeddings)
+    }
 }

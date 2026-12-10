@@ -1039,6 +1039,10 @@ final class AppModel {
         do {
             try await updateMeeting(meetingID) { meeting in
                 for voice in voices where !VoiceNaming.hasDecision(kind, for: voice, in: meeting) {
+                    // Re-checked on the stored meeting: a voice named
+                    // meanwhile is a voice. (Its voiceprints, if any, are
+                    // removed in this same save; see `saveMeeting`.)
+                    if kind == .notAVoice, VoiceNaming.assignedPersonID(of: voice, in: meeting) != nil { continue }
                     meeting.voiceNamingDecisions.append(VoiceNamingDecision(
                         meetingID: meeting.id, sourceRecordingID: voice.sourceRecordingID,
                         speakerID: voice.speakerID, kind: kind
@@ -1078,7 +1082,9 @@ final class AppModel {
             try await store.deleteVoiceprints(
                 meetingID: meetingID, sourceRecordingID: sourceRecordingID, temporarySpeakerID: canonical
             )
-            let result = try await store.addVoiceprint(
+            // Refused if the name was removed or «No es una voz» was given
+            // while this was pending.
+            let result = try await store.addVoiceprintOfNamedVoice(
                 Voiceprint(
                     personID: personID, vector: embedding.vector, sourceMeetingID: meetingID,
                     sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical
@@ -2843,6 +2849,9 @@ final class AppModel {
             sourceTemporarySpeakerID: sourceTemporarySpeakerID,
             canonicalTemporarySpeakerID: resolvedTarget
         ))
+        meeting.voiceNamingDecisions = VoiceNaming.decisionsAfterRegrouping(
+            in: meeting, recordingID: sourceRecordingID, corrections: corrections
+        )
         meeting.speakerClusterCorrections = corrections
         if resolvedSource != resolvedTarget {
             meeting.speakerLabels.removeAll {
