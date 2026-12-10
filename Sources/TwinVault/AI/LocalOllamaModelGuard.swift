@@ -13,6 +13,16 @@ import Foundation
 /// checks the chat answer names the same model and carries no remote fields.
 /// It keeps no state: nothing is cached between calls.
 ///
+/// Metadata alone cannot stop another process repointing a local alias to
+/// a cloud model between `/api/show` and `/api/chat` (Ollama resolves the
+/// model again at chat time). So, also on every call, the guard checks
+/// that the SERVER cannot run anything remotely: exactly one process
+/// listens on the Ollama port, it is the expected Ollama binary (path and
+/// Developer ID team), it was started with `OLLAMA_NO_CLOUD=1`, and
+/// `/api/me` says no account is signed in. The listener's PID and start
+/// time are checked again right before sending the chat request and right
+/// after its answer.
+///
 /// `OllamaSummaryProvider.guardedChat(body:)` is the only path to
 /// `/api/chat` and always goes through this guard.
 struct LocalOllamaModelGuard: Sendable {
@@ -30,8 +40,41 @@ struct LocalOllamaModelGuard: Sendable {
     }
 
     let mode: Mode
+    let inspector: any OllamaServerInspector
+    /// The Ollama binary that must be the listening process.
+    let executablePath: String
+
+    init(
+        mode: Mode,
+        inspector: any OllamaServerInspector = DarwinOllamaServerInspector(),
+        executablePath: String = LocalOllamaModelGuard.defaultExecutablePath
+    ) {
+        self.mode = mode
+        self.inspector = inspector
+        self.executablePath = executablePath
+    }
 
     static let strict = LocalOllamaModelGuard(mode: .strict)
+
+    /// The pinned Ollama this Mac runs (`~/Library/CompanyOS-llm/...`,
+    /// started by `arrancar-ollama.sh`). Overridable with the UserDefaults
+    /// key `OllamaSummaryProvider.executablePathDefaultsKey`.
+    static var defaultExecutablePath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/CompanyOS-llm/ollama-0.40.16/bin/ollama").path(percentEncoded: false)
+    }
+
+    /// Developer ID team of Ollama's signed releases («Infra Technologies,
+    /// Inc»). Checked on the running process (dynamic validation, a few ms):
+    /// a path match alone would accept another binary copied to that path.
+    static let ollamaTeamIdentifier = "3MU9H2V9Y9"
+
+    /// The server-side switch that makes Ollama refuse cloud models.
+    static let noCloudVariable = "OLLAMA_NO_CLOUD"
+    static let noCloudValues: Set<String> = ["1", "true"]
+
+    /// True when the guard inspects the real processes of this Mac.
+    var usesSystemInspector: Bool { inspector is DarwinOllamaServerInspector }
 
     /// 100 MB. Every real chat model's weights are far above this (the
     /// smallest chat models in the Ollama library, 135M-270M parameters,
@@ -42,7 +85,7 @@ struct LocalOllamaModelGuard: Sendable {
 
     /// The only Ollama endpoints the app may call. Downloading models is
     /// deliberately absent: the app never pulls, copies or creates models.
-    static let allowedEndpoints: Set<String> = ["api/show", "api/tags", "api/chat"]
+    static let allowedEndpoints: Set<String> = ["api/me", "api/show", "api/tags", "api/chat"]
 
     /// Timeout for each metadata request (they are fast; the chat request
     /// keeps the provider's own, longer timeout).
@@ -56,10 +99,19 @@ struct LocalOllamaModelGuard: Sendable {
 
     // MARK: Before the chat request
 
-    func verifyBeforeChat(model: String, baseURL: URL, transport: Transport) async throws {
-        guard mode == .strict else { return }
+    /// Everything that must hold before the chat request. Returns the
+    /// verified server (nil when the checks are skipped) for
+    /// `verifyServerUnchanged`.
+    @discardableResult
+    func verifyBeforeChat(model: String, baseURL: URL, transport: Transport) async throws -> OllamaServerIdentity? {
+        guard mode == .strict else { return nil }
         let refused = LocalSummaryError.modelNotLocal(model)
         if Self.nameLooksRemote(model) { throw refused }
+
+        // The server: process, binary, environment (no request yet), then
+        // the account.
+        let server = try verifyServer(port: Self.port(of: baseURL))
+        try await verifySignedOut(baseURL: baseURL, transport: transport)
 
         var show = URLRequest(
             url: try Self.endpoint("api/show", baseURL: baseURL), timeoutInterval: Self.metadataTimeout
@@ -90,6 +142,96 @@ struct LocalOllamaModelGuard: Sendable {
             if Self.parentLooksRemote(entry["details"]) { throw refused }
             guard let size = Self.int64(entry["size"]), size >= Self.minimumLocalModelBytes else { throw refused }
         }
+        return server
+    }
+
+    // MARK: The server
+
+    static func port(of baseURL: URL) -> UInt16 {
+        UInt16(clamping: baseURL.port ?? 80)
+    }
+
+    /// The single listener on `port` and its start time.
+    func currentServer(port: UInt16) throws -> OllamaServerIdentity {
+        let pids: [pid_t]
+        do {
+            pids = try inspector.listeningPIDs(port: port)
+        } catch {
+            throw LocalSummaryError.ollamaServerUnverifiable("no se pudo leer qué proceso escucha en el puerto \(port)")
+        }
+        guard pids.count == 1, let pid = pids.first else {
+            throw LocalSummaryError.ollamaServerUnverifiable(
+                pids.isEmpty
+                    ? "ningún proceso escucha en el puerto \(port)"
+                    : "\(pids.count) procesos escuchan en el puerto \(port)"
+            )
+        }
+        do {
+            return OllamaServerIdentity(pid: pid, start: try inspector.startTime(pid: pid))
+        } catch {
+            throw LocalSummaryError.ollamaServerUnverifiable("no se pudo leer el proceso \(pid)")
+        }
+    }
+
+    /// Exactly one listener, the expected signed binary, started with
+    /// `OLLAMA_NO_CLOUD=1`; its start time is read again at the end so the
+    /// path and environment belong to that same process.
+    func verifyServer(port: UInt16) throws -> OllamaServerIdentity {
+        let server = try currentServer(port: port)
+        let unverifiable = LocalSummaryError.ollamaServerUnverifiable("no se pudo leer el proceso \(server.pid)")
+        guard let path = try? inspector.executablePath(pid: server.pid) else { throw unverifiable }
+        guard Self.resolved(path) == Self.resolved(executablePath) else {
+            throw LocalSummaryError.unexpectedOllamaExecutable(path)
+        }
+        guard let signed = try? inspector.isSigned(pid: server.pid, teamIdentifier: Self.ollamaTeamIdentifier) else {
+            throw unverifiable
+        }
+        guard signed else { throw LocalSummaryError.unexpectedOllamaExecutable(path) }
+        guard let environment = try? inspector.environment(pid: server.pid) else { throw unverifiable }
+        let value = environment[Self.noCloudVariable]?.trimmingCharacters(in: .whitespaces).lowercased()
+        guard let value, Self.noCloudValues.contains(value) else { throw LocalSummaryError.ollamaCloudNotDisabled }
+        guard (try? inspector.startTime(pid: server.pid)) == server.start else {
+            throw LocalSummaryError.ollamaServerChanged(afterResponse: false)
+        }
+        return server
+    }
+
+    /// The listener is still the verified process (same PID and start
+    /// time). Call right before sending the chat request
+    /// (`afterResponse: false`: do not send) and right after its answer
+    /// (`afterResponse: true`: discard it).
+    func verifyServerUnchanged(_ expected: OllamaServerIdentity?, baseURL: URL, afterResponse: Bool) throws {
+        guard mode == .strict else { return }
+        let changed = LocalSummaryError.ollamaServerChanged(afterResponse: afterResponse)
+        guard let expected, (try? currentServer(port: Self.port(of: baseURL))) == expected else { throw changed }
+    }
+
+    /// `POST /api/me` must answer 401: no account signed in, so Ollama has
+    /// no credentials to reach its cloud. A 2xx means signed in; anything
+    /// else cannot be verified. Both refuse.
+    func verifySignedOut(baseURL: URL, transport: Transport) async throws {
+        var request = URLRequest(
+            url: try Self.endpoint("api/me", baseURL: baseURL), timeoutInterval: Self.metadataTimeout
+        )
+        request.httpMethod = "POST"
+        let response = try await Self.send(
+            request, baseURL: baseURL, transport: transport,
+            refused: .ollamaServerUnverifiable("/api/me no respondió")
+        ).1
+        guard let http = response as? HTTPURLResponse else {
+            throw LocalSummaryError.ollamaServerUnverifiable("/api/me no respondió")
+        }
+        switch http.statusCode {
+        case 401: return
+        case 200..<300: throw LocalSummaryError.ollamaSignedIn
+        case 300..<400: throw LocalSummaryError.redirectRefused(http.statusCode)
+        default: throw LocalSummaryError.ollamaServerUnverifiable("/api/me respondió \(http.statusCode)")
+        }
+    }
+
+    /// The path with symlinks resolved (unchanged when it does not exist).
+    static func resolved(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path(percentEncoded: false)
     }
 
     // MARK: After the chat request
@@ -201,13 +343,25 @@ struct LocalOllamaModelGuard: Sendable {
     private static func metadata(
         _ request: URLRequest, baseURL: URL, transport: Transport, refused: LocalSummaryError
     ) async throws -> [String: Any] {
+        let (data, response) = try await send(request, baseURL: baseURL, transport: transport, refused: refused)
+        guard let http = response as? HTTPURLResponse else { throw refused }
+        if (300..<400).contains(http.statusCode) { throw LocalSummaryError.redirectRefused(http.statusCode) }
+        guard (200..<300).contains(http.statusCode),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw refused
+        }
+        return object
+    }
+
+    /// One loopback request; transport errors reported like the chat's.
+    private static func send(
+        _ request: URLRequest, baseURL: URL, transport: Transport, refused: LocalSummaryError
+    ) async throws -> (Data, URLResponse) {
         guard let url = request.url, try OllamaSummaryProvider.numericLoopback(url) == url else {
             throw LocalSummaryError.nonLoopbackHost(request.url?.absoluteString ?? "")
         }
-        let data: Data
-        let response: URLResponse
         do {
-            (data, response) = try await transport(request)
+            return try await transport(request)
         } catch let error as URLError {
             switch error.code {
             case .timedOut: throw LocalSummaryError.timedOut(seconds: Int(metadataTimeout))
@@ -219,12 +373,5 @@ struct LocalOllamaModelGuard: Sendable {
         } catch {
             throw refused
         }
-        guard let http = response as? HTTPURLResponse else { throw refused }
-        if (300..<400).contains(http.statusCode) { throw LocalSummaryError.redirectRefused(http.statusCode) }
-        guard (200..<300).contains(http.statusCode),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw refused
-        }
-        return object
     }
 }

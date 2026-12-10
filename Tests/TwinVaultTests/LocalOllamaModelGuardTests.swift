@@ -14,7 +14,7 @@ final class LocalOllamaModelGuardTests: XCTestCase {
 
     private func provider(_ fake: FakeOllama, model: String? = nil) throws -> OllamaSummaryProvider {
         try OllamaSummaryProvider(
-            model: model ?? self.model, transport: fake.transport, modelGuard: .strict
+            model: model ?? self.model, transport: fake.transport, modelGuard: FakeInspector.strictGuard()
         )
     }
 
@@ -306,7 +306,7 @@ final class LocalOllamaModelGuardTests: XCTestCase {
     // MARK: Never pulls models
 
     func testOnlyShowTagsAndChatAreEverRequested() async throws {
-        XCTAssertEqual(LocalOllamaModelGuard.allowedEndpoints, ["api/show", "api/tags", "api/chat"])
+        XCTAssertEqual(LocalOllamaModelGuard.allowedEndpoints, ["api/me", "api/show", "api/tags", "api/chat"])
         for path in ["api/pull", "api/create", "api/copy", "api/push", "api/delete", "api/generate"] {
             XCTAssertThrowsError(try LocalOllamaModelGuard.endpoint(path, baseURL: OllamaSummaryProvider.defaultBaseURL)) {
                 XCTAssertEqual($0 as? LocalSummaryError, .endpointNotAllowed(path))
@@ -340,7 +340,9 @@ final class LocalOllamaModelGuardTests: XCTestCase {
         defer { GuardStubProtocol.install(nil) }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [GuardStubProtocol.self]
-        let provider = try OllamaSummaryProvider(sessionConfiguration: configuration, modelGuard: .strict)
+        let provider = try OllamaSummaryProvider(
+            sessionConfiguration: configuration, modelGuard: FakeInspector.strictGuard()
+        )
         XCTAssertEqual(provider.modelGuard.mode, .strict)
         _ = try await provider.generateSummary(request)
         XCTAssertEqual(fake.paths(), ["POST /api/show", "GET /api/tags", "POST /api/chat"])
@@ -366,6 +368,8 @@ private final class FakeOllama: @unchecked Sendable {
     private var _show: Answer
     private var _tags: Answer
     private var _chat: [String: Any]
+    private var _me: Answer = .status(401, #"{"error":"unauthorized","signin_url":"https://ollama.com/connect?x"}"#)
+    private var _onRequest: (@Sendable (String) -> Void)?
     private var log: [(path: String, host: String, body: [String: Any]?)] = []
 
     init(model: String) {
@@ -387,9 +391,25 @@ private final class FakeOllama: @unchecked Sendable {
         set { lock.withLock { _chat = newValue } }
     }
 
-    func paths() -> [String] { lock.withLock { log.map(\.path) } }
-    func hosts() -> [String] { lock.withLock { log.map(\.host) } }
-    func bodies() -> [[String: Any]?] { lock.withLock { log.map(\.body) } }
+    var me: Answer {
+        get { lock.withLock { _me } }
+        set { lock.withLock { _me = newValue } }
+    }
+    /// Called with each request's path ("/api/tags"), before it is answered.
+    var onRequest: (@Sendable (String) -> Void)? {
+        get { lock.withLock { _onRequest } }
+        set { lock.withLock { _onRequest = newValue } }
+    }
+
+    /// Model metadata and chat requests (`/api/me` is in `allPaths()`).
+    func paths() -> [String] { lock.withLock { modelLog.map(\.path) } }
+    func hosts() -> [String] { lock.withLock { modelLog.map(\.host) } }
+    func bodies() -> [[String: Any]?] { lock.withLock { modelLog.map(\.body) } }
+    /// Every request, `/api/me` included.
+    func allPaths() -> [String] { lock.withLock { log.map(\.path) } }
+    private var modelLog: [(path: String, host: String, body: [String: Any]?)] {
+        log.filter { $0.path != "POST /api/me" }
+    }
 
     static func tagsEntry(name: String, size: Int64) -> [String: Any] {
         ["name": name, "model": name, "size": size, "digest": "abc", "details": ["format": "gguf"]]
@@ -410,9 +430,11 @@ private final class FakeOllama: @unchecked Sendable {
         let url = request.url!
         let body = Self.body(of: request).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let path = "\(request.httpMethod ?? "GET") \(url.path)"
+        onRequest?(url.path)
         let answer: Answer = lock.withLock {
             log.append((path, url.host(percentEncoded: false) ?? "", body))
             switch url.path {
+            case "/api/me": return _me
             case "/api/show": return _show
             case "/api/tags": return _tags
             case "/api/chat": return .json(_chat)
@@ -472,4 +494,368 @@ private final class GuardStubProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+}
+
+// MARK: - Fake process inspector
+
+/// One synthetic Ollama process: the expected binary, signed, with
+/// `OLLAMA_NO_CLOUD=1`, alone on the port. Every field can change between
+/// calls; counts every call.
+private final class FakeInspector: OllamaServerInspector, @unchecked Sendable {
+    static let path = "/Users/test/Library/CompanyOS-llm/ollama-0.40.16/bin/ollama"
+
+    static func strictGuard(_ inspector: FakeInspector = FakeInspector(), path: String = FakeInspector.path)
+        -> LocalOllamaModelGuard {
+        LocalOllamaModelGuard(mode: .strict, inspector: inspector, executablePath: path)
+    }
+
+    private let lock = NSLock()
+    private var _listeners: [pid_t] = [4242]
+    private var _start = OllamaProcessStart(seconds: 1_796_944_678, microseconds: 844_446)
+    private var _path: String? = FakeInspector.path
+    private var _environment: [String: String]? = ["HOME": "/Users/test", "OLLAMA_NO_CLOUD": "1"]
+    private var _signed: Bool? = true
+    private var _listingFails = false
+    private var _calls = 0
+
+    var listeners: [pid_t] {
+        get { lock.withLock { _listeners } }
+        set { lock.withLock { _listeners = newValue } }
+    }
+    var start: OllamaProcessStart {
+        get { lock.withLock { _start } }
+        set { lock.withLock { _start = newValue } }
+    }
+    /// nil: reading it fails.
+    var path: String? {
+        get { lock.withLock { _path } }
+        set { lock.withLock { _path = newValue } }
+    }
+    var environment: [String: String]? {
+        get { lock.withLock { _environment } }
+        set { lock.withLock { _environment = newValue } }
+    }
+    var signed: Bool? {
+        get { lock.withLock { _signed } }
+        set { lock.withLock { _signed = newValue } }
+    }
+    var listingFails: Bool {
+        get { lock.withLock { _listingFails } }
+        set { lock.withLock { _listingFails = newValue } }
+    }
+    var calls: Int { lock.withLock { _calls } }
+
+    private func count() { lock.withLock { _calls += 1 } }
+
+    func listeningPIDs(port: UInt16) throws -> [pid_t] {
+        count()
+        if listingFails { throw OllamaServerInspectionError.call("proc_listpids", 1) }
+        return port == 11434 ? listeners : []
+    }
+    func startTime(pid: pid_t) throws -> OllamaProcessStart {
+        count()
+        return start
+    }
+    func executablePath(pid: pid_t) throws -> String {
+        count()
+        guard let path else { throw OllamaServerInspectionError.call("proc_pidpath", 3) }
+        return path
+    }
+    func environment(pid: pid_t) throws -> [String: String] {
+        count()
+        guard let environment else { throw OllamaServerInspectionError.malformedArguments }
+        return environment
+    }
+    func isSigned(pid: pid_t, teamIdentifier: String) throws -> Bool {
+        count()
+        XCTAssertEqual(teamIdentifier, "3MU9H2V9Y9")
+        guard let signed else { throw OllamaServerInspectionError.call("SecCode", pid) }
+        return signed
+    }
+}
+
+// MARK: - The server cannot run anything remotely (Codex ollama-r1 P1, option b)
+
+final class OllamaServerGuardTests: XCTestCase {
+    private let model = "qwen3.6:35b-a3b"
+    private let request = MeetingSummaryRequest(
+        title: "T", date: Date(timeIntervalSince1970: 0), attendeeNames: [], transcript: "[00:01] micro: secreto"
+    )
+
+    private func provider(
+        _ fake: FakeOllama, _ inspector: FakeInspector, path: String = FakeInspector.path
+    ) throws -> OllamaSummaryProvider {
+        try OllamaSummaryProvider(
+            model: model, transport: fake.transport, modelGuard: FakeInspector.strictGuard(inspector, path: path)
+        )
+    }
+
+    private func assertRefused(
+        _ provider: OllamaSummaryProvider, _ expected: LocalSummaryError,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        do {
+            _ = try await provider.generateSummary(request)
+            XCTFail("Expected \(expected)", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? LocalSummaryError, expected, file: file, line: line)
+            XCTAssertFalse(
+                error.localizedDescription.isEmpty || error.localizedDescription.contains("LocalSummaryError"),
+                error.localizedDescription, file: file, line: line
+            )
+        }
+    }
+
+    func testTheHappyPathChecksTheServerThenTheModel() async throws {
+        let fake = FakeOllama(model: model)
+        let inspector = FakeInspector()
+        let result = try await provider(fake, inspector).generateSummary(request)
+        XCTAssertEqual(result.generatedBy.model, model)
+        XCTAssertEqual(fake.allPaths(), ["POST /api/me", "POST /api/show", "GET /api/tags", "POST /api/chat"])
+        // listener + start, path, signature, environment, start again;
+        // then listener + start before sending and after the answer.
+        XCTAssertEqual(inspector.calls, 10)
+    }
+
+    func testAnOllamaWithoutNoCloudIsRefusedBeforeAnyRequest() async throws {
+        for environment: [String: String] in [["HOME": "/Users/test"], ["OLLAMA_NO_CLOUD": "0"],
+                                              ["OLLAMA_NO_CLOUD": "false"], ["OLLAMA_NO_CLOUD": "yes"],
+                                              ["OLLAMA_NO_CLOUD": ""], ["ollama_no_cloud": "1"]] {
+            let fake = FakeOllama(model: model)
+            let inspector = FakeInspector()
+            inspector.environment = environment
+            await assertRefused(try provider(fake, inspector), .ollamaCloudNotDisabled)
+            XCTAssertEqual(fake.allPaths(), [], "\(environment): no request at all")
+        }
+        XCTAssertTrue(LocalSummaryError.ollamaCloudNotDisabled.localizedDescription.contains("OLLAMA_NO_CLOUD=1"))
+        for value in ["1", "true", "TRUE", " 1 "] {
+            let fake = FakeOllama(model: model)
+            let inspector = FakeInspector()
+            inspector.environment = ["OLLAMA_NO_CLOUD": value]
+            _ = try await provider(fake, inspector).generateSummary(request)
+            XCTAssertEqual(fake.allPaths().last, "POST /api/chat", value)
+        }
+    }
+
+    func testAnUnexpectedOrUnsignedBinaryIsRefused() async throws {
+        let fake = FakeOllama(model: model)
+        let inspector = FakeInspector()
+        inspector.path = "/opt/homebrew/bin/ollama"
+        await assertRefused(try provider(fake, inspector), .unexpectedOllamaExecutable("/opt/homebrew/bin/ollama"))
+
+        inspector.path = FakeInspector.path
+        inspector.signed = false
+        await assertRefused(try provider(fake, inspector), .unexpectedOllamaExecutable(FakeInspector.path))
+        XCTAssertEqual(fake.allPaths(), [])
+    }
+
+    func testTheConfiguredPathIsComparedWithSymlinksResolved() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "tv-guard-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let binary = directory.appending(path: "ollama")
+        try Data().write(to: binary)
+        let link = directory.appending(path: "current")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: binary)
+
+        let fake = FakeOllama(model: model)
+        let inspector = FakeInspector()
+        inspector.path = binary.path(percentEncoded: false)
+        _ = try await provider(fake, inspector, path: link.path(percentEncoded: false)).generateSummary(request)
+        XCTAssertEqual(fake.allPaths().last, "POST /api/chat")
+
+        inspector.path = directory.appending(path: "other").path(percentEncoded: false)
+        await assertRefused(
+            try provider(fake, inspector, path: link.path(percentEncoded: false)),
+            .unexpectedOllamaExecutable(directory.appending(path: "other").path(percentEncoded: false))
+        )
+    }
+
+    func testASignedInAccountIsRefused() async throws {
+        let fake = FakeOllama(model: model)
+        fake.me = .json(["name": "someone", "email": "someone@example.com"])
+        await assertRefused(try provider(fake, FakeInspector()), .ollamaSignedIn)
+        XCTAssertEqual(fake.allPaths(), ["POST /api/me"], "no model metadata and no chat")
+    }
+
+    func testAnyOtherAccountAnswerIsRefused() async throws {
+        let cases: [(FakeOllama.Answer, LocalSummaryError)] = [
+            (.status(404, "404 page not found"), .ollamaServerUnverifiable("/api/me respondió 404")),
+            (.status(403, ""), .ollamaServerUnverifiable("/api/me respondió 403")),
+            (.status(500, ""), .ollamaServerUnverifiable("/api/me respondió 500")),
+            (.status(307, ""), .redirectRefused(307)),
+            (.error(URLError(.cannotConnectToHost)), .unreachable("http://127.0.0.1:11434")),
+            (.error(CocoaError(.fileReadUnknown)), .ollamaServerUnverifiable("/api/me no respondió"))
+        ]
+        for (answer, expected) in cases {
+            let fake = FakeOllama(model: model)
+            fake.me = answer
+            await assertRefused(try provider(fake, FakeInspector()), expected)
+            XCTAssertEqual(fake.allPaths(), ["POST /api/me"], "\(expected)")
+        }
+    }
+
+    func testZeroOrSeveralListenersAreRefused() async throws {
+        for listeners: [pid_t] in [[], [4242, 4343]] {
+            let fake = FakeOllama(model: model)
+            let inspector = FakeInspector()
+            inspector.listeners = listeners
+            do {
+                _ = try await provider(fake, inspector).generateSummary(request)
+                XCTFail("\(listeners) must be refused")
+            } catch {
+                guard case .ollamaServerUnverifiable = error as? LocalSummaryError else {
+                    return XCTFail("\(listeners): \(error)")
+                }
+                XCTAssertTrue(error.localizedDescription.contains("puerto 11434"), error.localizedDescription)
+            }
+            XCTAssertEqual(fake.allPaths(), [])
+        }
+    }
+
+    func testAProcessThatCannotBeReadIsRefused() async throws {
+        let configure: [(FakeInspector) -> Void] = [
+            { $0.listingFails = true }, { $0.path = nil }, { $0.environment = nil }, { $0.signed = nil }
+        ]
+        for (index, change) in configure.enumerated() {
+            let fake = FakeOllama(model: model)
+            let inspector = FakeInspector()
+            change(inspector)
+            do {
+                _ = try await provider(fake, inspector).generateSummary(request)
+                XCTFail("case \(index) must be refused")
+            } catch {
+                guard case .ollamaServerUnverifiable = error as? LocalSummaryError else {
+                    return XCTFail("case \(index): \(error)")
+                }
+            }
+            XCTAssertEqual(fake.allPaths(), [], "case \(index)")
+        }
+    }
+
+    func testAServerChangeBeforeTheChatSendsNothing() async throws {
+        let changes: [(String, @Sendable (FakeInspector) -> Void)] = [
+            ("new PID", { $0.listeners = [5151] }),
+            ("same PID, new start", { $0.start = OllamaProcessStart(seconds: 1_796_999_999, microseconds: 1) }),
+            ("second listener", { $0.listeners = [4242, 5151] }),
+            ("no listener", { $0.listeners = [] })
+        ]
+        for (label, change) in changes {
+            let fake = FakeOllama(model: model)
+            let inspector = FakeInspector()
+            // Restarted while the model metadata was being read.
+            fake.onRequest = { path in if path == "/api/tags" { change(inspector) } }
+            await assertRefused(try provider(fake, inspector), .ollamaServerChanged(afterResponse: false))
+            XCTAssertEqual(fake.allPaths(), ["POST /api/me", "POST /api/show", "GET /api/tags"], label)
+        }
+    }
+
+    func testAServerChangeAfterTheAnswerDiscardsIt() async throws {
+        let fake = FakeOllama(model: model)
+        let inspector = FakeInspector()
+        fake.onRequest = { path in
+            if path == "/api/chat" { inspector.start = OllamaProcessStart(seconds: 1_796_999_999, microseconds: 1) }
+        }
+        let provider = try provider(fake, inspector)
+        do {
+            _ = try await provider.guardedChat(body: ["messages": [["role": "user", "content": "hola"]]])
+            XCTFail("The answer must be discarded")
+        } catch {
+            XCTAssertEqual(error as? LocalSummaryError, .ollamaServerChanged(afterResponse: true))
+            XCTAssertTrue(error.localizedDescription.contains("se ha descartado"), error.localizedDescription)
+        }
+        XCTAssertEqual(fake.allPaths().filter { $0 == "POST /api/chat" }.count, 1)
+    }
+
+    func testTheModelChecksStillRun() async throws {
+        // A cloud name: refused before inspecting anything.
+        let cloud = FakeOllama(model: "gpt-oss:120b-cloud")
+        let inspector = FakeInspector()
+        let provider = try OllamaSummaryProvider(
+            model: "gpt-oss:120b-cloud", transport: cloud.transport,
+            modelGuard: FakeInspector.strictGuard(inspector)
+        )
+        await assertRefused(provider, .modelNotLocal("gpt-oss:120b-cloud"))
+        XCTAssertEqual(inspector.calls, 0)
+        XCTAssertEqual(cloud.allPaths(), [])
+
+        // A healthy server does not excuse a remote alias, a missing model or a tiny size.
+        let alias = FakeOllama(model: model)
+        alias.show = .json(["details": ["family": "gptoss"], "capabilities": ["completion"], "remote_host": "https://ollama.com:443"])
+        await assertRefused(try self.provider(alias, FakeInspector()), .modelNotLocal(model))
+        let absent = FakeOllama(model: "otro:7b")
+        await assertRefused(try self.provider(absent, FakeInspector()), .modelNotLocal(model))
+        let tiny = FakeOllama(model: model)
+        tiny.tags = .json(["models": [FakeOllama.tagsEntry(name: model, size: 384)]])
+        await assertRefused(try self.provider(tiny, FakeInspector()), .modelNotLocal(model))
+        for fake in [alias, absent, tiny] {
+            XCTAssertFalse(fake.allPaths().contains("POST /api/chat"))
+        }
+        // And the answer check.
+        let mismatch = FakeOllama(model: model)
+        mismatch.chat = FakeOllama.chatBody(model: "otro:7b")
+        await assertRefused(try self.provider(mismatch, FakeInspector()), .responseNotFromLocalModel(model))
+    }
+
+    func testTheAppInspectsTheRealProcessesWithTheConfiguredBinary() throws {
+        let app = try OllamaSummaryProvider(
+            modelGuard: FakeInspector.strictGuard(path: "/tmp/otro"), ollamaExecutablePath: nil
+        )
+        XCTAssertEqual(app.modelGuard.mode, .strict)
+        XCTAssertTrue(app.modelGuard.usesSystemInspector, "an injected inspector is ignored for the real session")
+        XCTAssertEqual(app.modelGuard.executablePath, LocalOllamaModelGuard.defaultExecutablePath)
+        XCTAssertTrue(LocalOllamaModelGuard.defaultExecutablePath.hasSuffix("/Library/CompanyOS-llm/ollama-0.40.16/bin/ollama"))
+
+        let defaults = UserDefaults(suiteName: "TwinVaultServerGuardTests-\(UUID().uuidString)")!
+        XCTAssertEqual(
+            OllamaSummaryProvider.fromUserDefaults(defaults)?.modelGuard.executablePath,
+            LocalOllamaModelGuard.defaultExecutablePath
+        )
+        defaults.set("~/bin/ollama", forKey: OllamaSummaryProvider.executablePathDefaultsKey)
+        let configured = try XCTUnwrap(OllamaSummaryProvider.fromUserDefaults(defaults))
+        XCTAssertEqual(configured.modelGuard.executablePath, ("~/bin/ollama" as NSString).expandingTildeInPath)
+        XCTAssertTrue(configured.modelGuard.usesSystemInspector)
+        XCTAssertEqual(configured.modelGuard.mode, .strict)
+        XCTAssertEqual(OllamaSummaryProvider.executablePathDefaultsKey, "summaryOllamaExecutablePath")
+    }
+
+    // MARK: KERN_PROCARGS2 parsing
+
+    private func procArgs(argc: Int32, path: String, padding: Int = 3, strings: [String], tail: [UInt8] = []) -> [UInt8] {
+        var bytes = withUnsafeBytes(of: argc) { Array($0) }
+        bytes += Array(path.utf8) + [UInt8](repeating: 0, count: 1 + padding)
+        for string in strings { bytes += Array(string.utf8) + [0] }
+        return bytes + tail
+    }
+
+    func testProcArgs2IsParsedSafely() throws {
+        let path = "/Users/test/Library/CompanyOS-llm/ollama-0.40.16/bin/ollama"
+        let normal = procArgs(argc: 2, path: path, strings: [
+            path, "serve", "HOME=/Users/test", "OLLAMA_NO_CLOUD=1", "OLLAMA_HOST=127.0.0.1:11434",
+            "EMPTY=", "NOEQUALS", "=novalue", "OLLAMA_NO_CLOUD=0", "", "executable_path=/x", "ptr_munge="
+        ])
+        let environment = try DarwinOllamaServerInspector.parseProcArgs2(normal)
+        XCTAssertEqual(environment, [
+            "HOME": "/Users/test", "OLLAMA_NO_CLOUD": "1", "OLLAMA_HOST": "127.0.0.1:11434", "EMPTY": ""
+        ], "first value wins; apple[] strings after the empty string are ignored")
+
+        // An argument that looks like the variable is not the environment.
+        let argumentOnly = procArgs(argc: 2, path: path, padding: 0, strings: [path, "OLLAMA_NO_CLOUD=1", "HOME=/h"])
+        XCTAssertEqual(try DarwinOllamaServerInspector.parseProcArgs2(argumentOnly), ["HOME": "/h"])
+
+        // No environment at all, and an unterminated tail.
+        XCTAssertEqual(try DarwinOllamaServerInspector.parseProcArgs2(procArgs(argc: 1, path: path, strings: [path])), [:])
+        let unterminated = procArgs(argc: 1, path: path, strings: [path, "A=1"], tail: Array("OLLAMA_NO_CLOUD=1".utf8))
+        XCTAssertEqual(try DarwinOllamaServerInspector.parseProcArgs2(unterminated), ["A": "1"])
+
+        // Malformed buffers throw instead of reading out of bounds.
+        for bad: [UInt8] in [
+            [], [1, 0, 0], withUnsafeBytes(of: Int32(-1)) { Array($0) } + Array("x\0".utf8),
+            procArgs(argc: 5, path: path, strings: [path, "serve"]),
+            withUnsafeBytes(of: Int32(1)) { Array($0) } + Array(path.utf8),
+            withUnsafeBytes(of: Int32(Int32.max)) { Array($0) } + [0]
+        ] {
+            XCTAssertThrowsError(try DarwinOllamaServerInspector.parseProcArgs2(bad), "\(bad.prefix(8))")
+        }
+    }
 }

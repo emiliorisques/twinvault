@@ -42,6 +42,17 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
     case responseNotFromLocalModel(String)
     /// An Ollama endpoint outside `LocalOllamaModelGuard.allowedEndpoints`.
     case endpointNotAllowed(String)
+    /// The Ollama process was not started with `OLLAMA_NO_CLOUD=1`.
+    case ollamaCloudNotDisabled
+    /// The process on the Ollama port is not the expected signed binary.
+    case unexpectedOllamaExecutable(String)
+    /// `/api/me` says an Ollama account is signed in.
+    case ollamaSignedIn
+    /// The Ollama process could not be identified or checked.
+    case ollamaServerUnverifiable(String)
+    /// The process on the Ollama port changed during the checks (nothing
+    /// sent) or while answering (answer discarded).
+    case ollamaServerChanged(afterResponse: Bool)
 
     var errorDescription: String? {
         switch self {
@@ -63,6 +74,18 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
             "El modelo «\(model)» no se ejecuta en este Mac (modelo en la nube o sin archivos locales); el resumen no se ha generado y nada ha salido del Mac."
         case let .responseNotFromLocalModel(model):
             "La respuesta no procede del modelo local «\(model)» (otro modelo o ejecución remota); se ha descartado y el resumen no se ha generado."
+        case .ollamaCloudNotDisabled:
+            "El Ollama de este Mac no tiene la nube desactivada (falta OLLAMA_NO_CLOUD=1); el resumen no se ha generado y nada ha salido del Mac."
+        case let .unexpectedOllamaExecutable(path):
+            "El programa que atiende en el puerto de Ollama («\(path)») no es el Ollama esperado de este Mac; el resumen no se ha generado y nada ha salido del Mac."
+        case .ollamaSignedIn:
+            "El Ollama de este Mac tiene una cuenta iniciada (podría usar la nube); cierra la sesión con «ollama signout». El resumen no se ha generado y nada ha salido del Mac."
+        case let .ollamaServerUnverifiable(reason):
+            "No se pudo comprobar el Ollama de este Mac (\(reason)); el resumen no se ha generado y nada ha salido del Mac."
+        case .ollamaServerChanged(afterResponse: false):
+            "El proceso de Ollama cambió durante la comprobación; no se ha enviado la transcripción y el resumen no se ha generado."
+        case .ollamaServerChanged(afterResponse: true):
+            "El proceso de Ollama cambió mientras respondía; la respuesta se ha descartado y el resumen no se ha generado."
         case let .endpointNotAllowed(path):
             "TwinVault no usa la función «\(path)» de Ollama; no se ha enviado nada."
         }
@@ -134,6 +157,9 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
     static let modelDefaultsKey = "summaryModelName"
     /// UserDefaults key for the Ollama address (must be loopback).
     static let baseURLDefaultsKey = "summaryOllamaURL"
+    /// UserDefaults key for the Ollama binary that must serve the port
+    /// (default `LocalOllamaModelGuard.defaultExecutablePath`).
+    static let executablePathDefaultsKey = "summaryOllamaExecutablePath"
 
     let baseURL: URL
     let model: String
@@ -150,7 +176,8 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         timeout: TimeInterval = 600,
         transport: Transport? = nil,
         sessionConfiguration: URLSessionConfiguration? = nil,
-        modelGuard: LocalOllamaModelGuard? = nil
+        modelGuard: LocalOllamaModelGuard? = nil,
+        ollamaExecutablePath: String? = nil
     ) throws {
         self.baseURL = try Self.numericLoopback(baseURL)
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -158,9 +185,14 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         self.timeout = max(1, timeout)
         // The checks can only be skipped for an injected test transport or
         // session configuration, and only when not asked for explicitly;
-        // the app's real session is always strict.
+        // the app's real session is always strict and inspects the real
+        // processes of this Mac.
         if transport == nil, sessionConfiguration == nil {
-            self.modelGuard = .strict
+            self.modelGuard = LocalOllamaModelGuard(
+                mode: .strict,
+                inspector: DarwinOllamaServerInspector(),
+                executablePath: ollamaExecutablePath ?? LocalOllamaModelGuard.defaultExecutablePath
+            )
         } else {
             self.modelGuard = modelGuard ?? LocalOllamaModelGuard(mode: .skippedForInjectedTestTransport)
         }
@@ -177,7 +209,10 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
     static func fromUserDefaults(_ defaults: UserDefaults = .standard) -> OllamaSummaryProvider? {
         let model = defaults.string(forKey: modelDefaultsKey) ?? defaultModel
         let url = defaults.string(forKey: baseURLDefaultsKey).flatMap(URL.init(string:)) ?? defaultBaseURL
-        return try? OllamaSummaryProvider(baseURL: url, model: model)
+        let executable = defaults.string(forKey: executablePathDefaultsKey)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath }
+        return try? OllamaSummaryProvider(baseURL: url, model: model, ollamaExecutablePath: executable)
     }
 
     /// Plain HTTP to `127.0.0.1` or `::1` only. `localhost` is accepted as
@@ -296,15 +331,26 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
     /// approved summary) must call this method.
     func guardedChat(body: [String: Any]) async throws -> OllamaChatReply {
         let urlRequest = try chatURLRequest(body: body)
-        try await modelGuard.verifyBeforeChat(model: model, baseURL: baseURL, transport: transport)
+        let server = try await modelGuard.verifyBeforeChat(model: model, baseURL: baseURL, transport: transport)
         // Checked again right before sending.
         guard let url = urlRequest.url, try Self.numericLoopback(url) == url else {
             throw LocalSummaryError.nonLoopbackHost(urlRequest.url?.absoluteString ?? "")
         }
+        // The listener must still be the verified process (same PID and
+        // start time) or nothing is sent. Residual race: if Ollama restarts
+        // between this check and the moment URLSession opens the TCP
+        // connection, and the new process lacks OLLAMA_NO_CLOUD=1 and is
+        // signed in, it could receive the request. That window is
+        // microseconds to a few milliseconds; the check after the answer
+        // then discards the text and reports it, but cannot undo the send.
+        // Keeping OLLAMA_NO_CLOUD=1 in how Ollama is always started (the
+        // LaunchAgent) closes it in practice.
+        try modelGuard.verifyServerUnchanged(server, baseURL: baseURL, afterResponse: false)
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await transport(urlRequest)
+            try modelGuard.verifyServerUnchanged(server, baseURL: baseURL, afterResponse: true)
         } catch let error as URLError {
             switch error.code {
             case .timedOut: throw LocalSummaryError.timedOut(seconds: Int(timeout))
