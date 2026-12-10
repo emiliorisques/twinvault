@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import TwinVault
 
@@ -644,14 +645,224 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         var prints = await store.voiceprints()
         XCTAssertEqual(prints.map(\.personID), [bea], "a refused replace touches nothing")
         // A stale unlink of Ana, and even of Bea while she is still named: Bea's stays.
-        await store.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: micVoice, personIDs: [ana, bea])
+        await store.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: micVoice, generation: nil, personIDs: [ana, bea])
         prints = await store.voiceprints()
         XCTAssertEqual(prints.map(\.personID), [bea])
         let unnamed = InMemoryVoiceprintStore(sourceVoiceIsNamed: { _ in false })
         await unnamed.addVoiceprint(print(ana), cap: 12)
-        await unnamed.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: micVoice, personIDs: [ana])
+        await unnamed.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: micVoice, generation: nil, personIDs: [ana])
         let left = await unnamed.voiceprints()
         XCTAssertTrue(left.isEmpty)
+    }
+
+    // MARK: Review r4: diarization generations
+
+    /// A model whose diarizer re-separates the microphone reusing the ids
+    /// `speaker-1` and `speaker-2` for other voices (embeddings at 30°/210°).
+    private func makeRediarizingModel() async throws -> Fixture {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let model = makeAppModel(
+            repository: fixture.repository, audioDirectory: fixture.root.appending(path: "audio"),
+            diarizer: EchoReusingDiarizer()
+        )
+        return Fixture(model: model, repository: fixture.repository, root: fixture.root, embeddings: fixture.embeddings)
+    }
+
+    func testReusedSpeakerIDAfterRediarizationNeverReachesTheOldVoiceprint() async throws {
+        let fixture = try await makeRediarizingModel()
+        let ana = Person(displayName: "Ana"), bea = Person(displayName: "Bea")
+        try await fixture.repository.save(ana)
+        try await fixture.repository.save(bea)
+        let model = fixture.model
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        // Ana is named on the room's speaker-2 and on the call's speaker-1.
+        await model.nameVoice(meetingID: meetingID, voice: micVoice, personID: ana.id)
+        await model.nameVoice(meetingID: meetingID, voice: MeetingVoice(sourceRecordingID: system.id, speakerID: "speaker-1"), personID: ana.id)
+        var prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(Set(prints.map(\.sourceRecordingID)), [microphone.id, system.id])
+        XCTAssertTrue(prints.allSatisfy { $0.sourceDiarizationGeneration == nil }, "legacy: never diarized here")
+
+        // The microphone is diarized again; speaker-2 is now another voice.
+        await model.diarizeRecording(meetingID: meetingID, recordingID: microphone.id)
+        XCTAssertNil(model.errorMessage)
+        let generation = try XCTUnwrap(model.currentDiarizationGeneration(meetingID: meetingID, recordingID: microphone.id))
+        prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceRecordingID), [system.id], "the room's old voiceprint went with its diarization")
+
+        // Naming the new speaker-2 Bea, then removing it and marking it «No
+        // es una voz», only ever touches the new generation.
+        await model.nameVoice(meetingID: meetingID, voice: micVoice, personID: bea.id)
+        prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(Set(prints.map(\.personID)), [ana.id, bea.id])
+        XCTAssertEqual(prints.first { $0.personID == bea.id }?.sourceDiarizationGeneration, generation)
+        await model.unlinkSpeakerFromPerson(meetingID: meetingID, sourceRecordingID: microphone.id, temporarySpeakerID: "speaker-2")
+        await model.markVoiceAsNotAVoice(meetingID: meetingID, voice: micVoice)
+        XCTAssertNil(model.errorMessage)
+        prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.personID), [ana.id])
+        XCTAssertEqual(prints.map(\.sourceRecordingID), [system.id], "Ana's other voiceprint is untouched")
+    }
+
+    func testOldInsertResumedAfterRediarizationIsRejected() async throws {
+        let fixture = try await makeRediarizingModel()
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        let model = fixture.model
+        let meetingID = self.meetingID
+        let micID = microphone.id
+        let voice = micVoice
+        let store = PausedInsertStore(base: fixture.repository)
+        // Naming Ana is pending; meanwhile the microphone is diarized again
+        // and the reused speaker-2 is named Ana again.
+        store.beforeInsert = {
+            await model.diarizeRecording(meetingID: meetingID, recordingID: micID)
+            await model.nameVoice(meetingID: meetingID, voice: voice, personID: ana.id)
+        }
+        model.voiceprintStore = store
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(meetingID: meetingID, voice: voice, personID: ana.id)
+
+        XCTAssertEqual(store.results, [.saved, .sourceDiarizationReplaced])
+        let generation = model.currentDiarizationGeneration(meetingID: meetingID, recordingID: micID)
+        XCTAssertNotNil(generation)
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.count, 1, "the old insert left nothing")
+        XCTAssertEqual(prints.first?.sourceDiarizationGeneration, generation)
+        XCTAssertEqual(try XCTUnwrap(VoiceVector.cosine(prints[0].vector, vector(210))), 1, accuracy: 1e-5)
+    }
+
+    func testRediarizationInvalidatesTheRecordingsVoiceDataAtomically() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        let repository = fixture.repository
+        for recording in [microphone, system] {
+            try await repository.addVoiceprint(
+                Voiceprint(personID: ana.id, vector: vector(0), sourceMeetingID: meetingID,
+                           sourceRecordingID: recording.id, sourceTemporarySpeakerID: "speaker-1"),
+                cap: 12
+            )
+        }
+        struct Abort: Error {}
+        let micID = microphone.id
+        let generation = UUID()
+        // A save that fails after changing the generation changes nothing.
+        do {
+            _ = try await repository.updateMeeting(id: meetingID) { meeting in
+                meeting.setDiarizationGeneration(generation, for: micID)
+                throw Abort()
+            }
+            XCTFail("expected the abort")
+        } catch is Abort {}
+        var prints = try await repository.voiceprints()
+        XCTAssertEqual(prints.count, 2)
+        var embeddings = try await repository.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertEqual(Set(embeddings.map(\.sourceRecordingID)), [microphone.id, system.id])
+
+        // The save that accepts the new diarization removes the recording's
+        // voiceprints and embeddings in the same transaction.
+        _ = try await repository.updateMeeting(id: meetingID) { meeting in
+            meeting.diarizationTurns.removeAll { $0.sourceRecordingID == micID }
+            meeting.setDiarizationGeneration(generation, for: micID)
+        }
+        prints = try await repository.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceRecordingID), [system.id], "other recordings are unaffected")
+        embeddings = try await repository.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertEqual(Set(embeddings.map(\.sourceRecordingID)), [system.id])
+
+        // Embeddings of an older generation are refused; the current one is stamped.
+        let stale = try await repository.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: micID, generation: UUID(),
+            with: [embedding(microphone, "speaker-1", angle: 5)]
+        )
+        XCTAssertEqual(stale, .sourceDiarizationReplaced)
+        let legacy = try await repository.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: micID, with: [embedding(microphone, "speaker-1", angle: 5)]
+        )
+        XCTAssertEqual(legacy, .sourceDiarizationReplaced, "legacy rows only while never re-diarized")
+        let current = try await repository.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: micID, generation: generation,
+            with: [embedding(microphone, "speaker-1", angle: 5)]
+        )
+        XCTAssertEqual(current, .saved)
+        embeddings = try await repository.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertEqual(embeddings.first { $0.sourceRecordingID == micID }?.diarizationGeneration, generation)
+        // The generation is local bookkeeping: not part of what is reviewed.
+        let stored = try await storedMeeting(repository)
+        XCTAssertEqual(stored.diarizationGeneration(for: micID), generation)
+        var withoutGeneration = stored
+        withoutGeneration.diarizationGenerations = []
+        XCTAssertEqual(stored.reviewableContentFingerprint, withoutGeneration.reviewableContentFingerprint)
+        XCTAssertEqual(stored.publishablePayloadFingerprint, withoutGeneration.publishablePayloadFingerprint)
+    }
+
+    func testRowsWrittenBeforeGenerationsLoadAsLegacy() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "TwinVaultEchoLegacy-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = VaultPaths(root: root)
+        let ana = Person(displayName: "Ana")
+        do {
+            let repository = try SQLiteMeetingRepository(paths: paths)
+            try await repository.save(ana)
+            try await repository.save(makeMeeting())
+        }
+        // Turn the database into the previous schema and write rows as the
+        // previous build did.
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(paths.sqliteStore.path, &database), SQLITE_OK)
+        func exec(_ sql: String) {
+            XCTAssertEqual(sqlite3_exec(database, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(database)))
+        }
+        exec("ALTER TABLE voiceprints DROP COLUMN source_diarization_generation")
+        exec("ALTER TABLE meeting_voice_embeddings DROP COLUMN diarization_generation")
+        let vectorHex = VoiceVector.encode(vector(0)).map { String(format: "%02x", $0) }.joined()
+        exec("""
+            INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id, source_recording_id,
+                source_temporary_speaker_id)
+            VALUES('\(UUID().uuidString)', '\(ana.id.uuidString)', x'\(vectorHex)', 1, '\(meetingID.uuidString)',
+                '\(microphone.id.uuidString)', 'speaker-1')
+            """)
+        exec("""
+            INSERT INTO meeting_voice_embeddings(meeting_id, source_recording_id, temporary_speaker_id, vector, speech_duration)
+            VALUES('\(meetingID.uuidString)', '\(microphone.id.uuidString)', 'speaker-1', x'\(vectorHex)', 10)
+            """)
+        sqlite3_close(database)
+
+        let reopened = try SQLiteMeetingRepository(paths: paths)
+        let prints = try await reopened.voiceprints()
+        XCTAssertEqual(prints.count, 1)
+        XCTAssertNil(prints.first?.sourceDiarizationGeneration, "legacy")
+        let embeddings = try await reopened.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertEqual(embeddings.count, 1)
+        XCTAssertNil(embeddings.first?.diarizationGeneration)
+        // Legacy rows still behave as the recording's voice data until it is
+        // diarized again: a guarded prune of the never re-diarized recording
+        // reaches them.
+        try await reopened.pruneVoiceprintsOfUnnamedVoice(
+            meetingID: meetingID, voice: MeetingVoice(sourceRecordingID: microphone.id, speakerID: "speaker-1"),
+            generation: nil, personIDs: [ana.id]
+        )
+        let pruned = try await reopened.voiceprints()
+        XCTAssertTrue(pruned.isEmpty)
+    }
+
+    func testInMemoryStoreMirrorsGenerations() async {
+        let current = UUID()
+        let store = InMemoryVoiceprintStore(currentGeneration: { _, _ in current })
+        let old = Voiceprint(personID: UUID(), vector: vector(0), sourceMeetingID: meetingID,
+                             sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-1")
+        let refused = await store.replaceVoiceprintOfNamedVoice(old, cap: 12)
+        XCTAssertEqual(refused, .sourceDiarizationReplaced)
+        let stale = await store.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: microphone.id, generation: nil, with: [embedding(microphone, "speaker-1", angle: 0)]
+        )
+        XCTAssertEqual(stale, .sourceDiarizationReplaced)
+        await store.addVoiceprint(old, cap: 12)
+        await store.invalidateDiarization(meetingID: meetingID, recordingID: microphone.id, keeping: current)
+        let prints = await store.voiceprints()
+        XCTAssertTrue(prints.isEmpty)
     }
 
     // MARK: Helpers
@@ -729,7 +940,10 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         return Fixture(model: model, repository: repository, root: root, embeddings: call + mic)
     }
 
-    private func makeAppModel(repository: SQLiteMeetingRepository, audioDirectory: URL) -> AppModel {
+    private func makeAppModel(
+        repository: SQLiteMeetingRepository, audioDirectory: URL,
+        diarizer: any DiarizationProvider = EchoTestDiarizer()
+    ) -> AppModel {
         AppModel(
             repository: repository,
             audio: EchoTestMicrophone(),
@@ -740,7 +954,7 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
             speechTurnDetector: EchoTestDetector(),
             channelAlignmentAnalyzer: EchoTestNoAlignment(),
             acousticLeakageAnalyzer: EchoTestNoLeakage(),
-            diarizationProvider: EchoTestDiarizer()
+            diarizationProvider: diarizer
         )
     }
 }
@@ -833,11 +1047,11 @@ private final class PausedInsertStore: VoiceprintStore, @unchecked Sendable {
         results.append(result)
         return result
     }
-    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws {
+    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, generation: UUID?, personIDs: Set<UUID>) async throws {
         let hook = beforePrune
         beforePrune = nil
         await hook?()
-        try await base.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: voice, personIDs: personIDs)
+        try await base.pruneVoiceprintsOfUnnamedVoice(meetingID: meetingID, voice: voice, generation: generation, personIDs: personIDs)
     }
     nonisolated func deleteVoiceprints(personID: UUID) async throws { try await base.deleteVoiceprints(personID: personID) }
     nonisolated func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws {
@@ -850,5 +1064,35 @@ private final class PausedInsertStore: VoiceprintStore, @unchecked Sendable {
         meetingID: UUID, sourceRecordingID: UUID, with embeddings: [MeetingVoiceEmbedding]
     ) async throws -> VoiceDataWriteResult {
         try await base.replaceMeetingVoiceEmbeddings(meetingID: meetingID, sourceRecordingID: sourceRecordingID, with: embeddings)
+    }
+    nonisolated func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID, sourceRecordingID: UUID, generation: UUID?, with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult {
+        try await base.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: sourceRecordingID, generation: generation, with: embeddings
+        )
+    }
+}
+
+/// Re-separates a recording reusing `speaker-1`/`speaker-2` for other voices.
+private struct EchoReusingDiarizer: VoiceEmbeddingDiarizationProvider {
+    let identifier = "test.echo.reusing"
+    func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
+        try await diarizeWithVoiceEmbeddings(request).turns
+    }
+    func diarizeWithVoiceEmbeddings(_ request: DiarizationRequest) async throws -> DiarizationOutput {
+        let turns = [("speaker-1", 0.0, 10.0), ("speaker-2", 10.3, 19.8)].map { speaker, start, end in
+            DiarizationTurn(
+                meetingID: request.meetingID, startTime: start, endTime: end, sourceRecordingID: request.recording.id,
+                providerIdentifier: identifier, temporarySpeakerID: speaker
+            )
+        }
+        func vector(_ degrees: Double) -> [Float] {
+            let radians = degrees * .pi / 180
+            return [Float(cos(radians)), Float(sin(radians)), 0, 0, 0, 0, 0, 0]
+        }
+        return DiarizationOutput(turns: turns, voiceEmbeddings: [
+            "speaker-1": (vector(30), 10), "speaker-2": (vector(210), 9.5)
+        ])
     }
 }

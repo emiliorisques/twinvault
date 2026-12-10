@@ -878,7 +878,9 @@ final class AppModel {
             // given meanwhile keeps its voiceprint.
             if let store = voiceprintStore {
                 try? await store.pruneVoiceprintsOfUnnamedVoice(
-                    meetingID: meetingID, voice: unlinkedVoice, personIDs: unlinkedPersonIDs
+                    meetingID: meetingID, voice: unlinkedVoice,
+                    generation: meeting.diarizationGeneration(for: sourceRecordingID),
+                    personIDs: unlinkedPersonIDs
                 )
                 voiceprints = (try? await store.voiceprints()) ?? voiceprints
             }
@@ -888,6 +890,16 @@ final class AppModel {
     }
 
     // MARK: - Phase 6: voices and voiceprints
+
+    /// The diarization generation of a recording's current turns, for work
+    /// that derives voice data from those turns without diarizing again
+    /// («Calcular huellas»): pass it to
+    /// `VoiceprintStore.replaceMeetingVoiceEmbeddings(meetingID:sourceRecordingID:generation:with:)`,
+    /// which refuses the write if the recording was diarized again since.
+    /// Nil for a recording diarized before generations existed (legacy).
+    func currentDiarizationGeneration(meetingID: UUID, recordingID: UUID) -> UUID? {
+        meetings.first { $0.id == meetingID }?.diarizationGeneration(for: recordingID)
+    }
 
     /// Loads the voiceprints and this meeting's voice embeddings.
     func loadVoiceData(meetingID: UUID) async {
@@ -1089,7 +1101,9 @@ final class AppModel {
             let result = try await store.replaceVoiceprintOfNamedVoice(
                 Voiceprint(
                     personID: personID, vector: embedding.vector, sourceMeetingID: meetingID,
-                    sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical
+                    sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical,
+                    // Refused if the recording is diarized again meanwhile.
+                    sourceDiarizationGeneration: meeting.diarizationGeneration(for: sourceRecordingID)
                 ),
                 cap: VoiceIdentityPolicy.maximumVoiceprintsPerPerson
             )
@@ -2689,9 +2703,14 @@ final class AppModel {
             // before the model ran: notes, title or other channels edited
             // meanwhile are kept. Only this channel's turns change.
             let recordingID = recording.id
+            // A new generation for this run: the save that stores these
+            // turns also removes the recording's voiceprints and embeddings
+            // of earlier runs, in the same transaction (SQLite `saveMeeting`).
+            let generation = UUID()
             try await updateMeeting(meetingID) { meeting in
                 meeting.diarizationTurns.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.diarizationTurns.append(contentsOf: turns)
+                meeting.setDiarizationGeneration(generation, for: recordingID)
                 // Corrections describe a specific clustering result. A fresh
                 // model run must not silently inherit mappings for clusters
                 // it recreated.
@@ -2708,8 +2727,10 @@ final class AppModel {
             // The new run's voices replace the old ones (also when this
             // provider gives no embeddings). Never blocks the diarization.
             if let store = voiceprintStore {
+                // Refused if another run replaced this one meanwhile.
                 _ = try? await store.replaceMeetingVoiceEmbeddings(
-                    meetingID: meetingID, sourceRecordingID: recordingID, with: voiceEmbeddings ?? []
+                    meetingID: meetingID, sourceRecordingID: recordingID, generation: generation,
+                    with: voiceEmbeddings ?? []
                 )
                 meetingVoiceEmbeddings[meetingID] = try? await store.meetingVoiceEmbeddings(meetingID: meetingID)
             }

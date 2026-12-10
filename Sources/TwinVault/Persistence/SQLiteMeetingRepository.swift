@@ -373,6 +373,35 @@ actor SQLiteMeetingRepository: MeetingRepository {
                 PRIMARY KEY(meeting_id, source_recording_id, temporary_speaker_id)
             )
             """)
+        // Additive, nullable: the diarization generation a row came from.
+        // Rows written before it existed read as legacy (NULL), and older
+        // builds ignore the column.
+        try addColumnIfMissing(table: "voiceprints", column: "source_diarization_generation", type: "TEXT")
+        try addColumnIfMissing(table: "meeting_voice_embeddings", column: "diarization_generation", type: "TEXT")
+    }
+
+    private func addColumnIfMissing(table: String, column: String, type: String) throws {
+        let info = try prepare("PRAGMA table_info(\(table))")
+        defer { sqlite3_finalize(info) }
+        while try stepHasRow(info) {
+            if stringColumn(info, index: 1) == column { return }
+        }
+        try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(type)")
+    }
+
+    /// The diarization generations stored in the meeting's payload (nil when
+    /// the meeting is not stored yet).
+    private func storedDiarizationGenerations(meetingID: UUID) throws -> [UUID: UUID]? {
+        struct Stored: Decodable { let diarizationGenerations: [RecordingDiarizationGeneration]? }
+        let statement = try prepare("SELECT payload FROM meetings WHERE id = ?")
+        defer { sqlite3_finalize(statement) }
+        bind(meetingID.uuidString, to: 1, in: statement)
+        guard try stepHasRow(statement) else { return nil }
+        let stored = try decoder.decode(Stored.self, from: dataColumn(statement, index: 0))
+        return Dictionary(
+            (stored.diarizationGenerations ?? []).map { ($0.recordingID, $0.generation) },
+            uniquingKeysWith: { _, last in last }
+        )
     }
 
     private func migrateSchema() throws {
@@ -418,6 +447,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
     }
 
     private func saveMeeting(_ meeting: Meeting) throws {
+        let previousGenerations = try storedDiarizationGenerations(meetingID: meeting.id)
         var payloadMeeting = meeting
         payloadMeeting.participants = []
         payloadMeeting.speakerPersonAssignments = []
@@ -437,18 +467,55 @@ actor SQLiteMeetingRepository: MeetingRepository {
         bind(payload, to: 4, in: statement)
         try stepDone(statement)
 
-        // «No es una voz»: the voice's voiceprints go in this same write, so
-        // a voiceprint insert pending meanwhile is either removed here or
-        // refused afterwards (`replaceVoiceprintOfNamedVoice`).
+        // A recording whose diarization generation changed in this save (a
+        // new diarization replaced its turns): its voiceprints and embeddings
+        // of any other generation, legacy ones included, go in this same
+        // transaction. Their speaker ids now name other voices, so keeping
+        // them would let a voice-scoped delete or a pending insert hit the
+        // wrong voice. Deleted rather than kept as stale: a voiceprint is
+        // biometric data and its origin is no longer meaningful; the person's
+        // voiceprints from other recordings and meetings stay.
+        if let previousGenerations {
+            let current = Dictionary(
+                meeting.diarizationGenerations.map { ($0.recordingID, $0.generation) },
+                uniquingKeysWith: { _, last in last }
+            )
+            for recordingID in Set(previousGenerations.keys).union(current.keys)
+            where previousGenerations[recordingID] != current[recordingID] {
+                for sql in [
+                    """
+                    DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
+                        AND source_diarization_generation IS NOT ?
+                    """,
+                    """
+                    DELETE FROM meeting_voice_embeddings WHERE meeting_id = ? AND source_recording_id = ?
+                        AND diarization_generation IS NOT ?
+                    """
+                ] {
+                    let invalidate = try prepare(sql)
+                    defer { sqlite3_finalize(invalidate) }
+                    bind(meeting.id.uuidString, to: 1, in: invalidate)
+                    bind(recordingID.uuidString, to: 2, in: invalidate)
+                    bindOptional(current[recordingID]?.uuidString, to: 3, in: invalidate)
+                    try stepDone(invalidate)
+                }
+            }
+        }
+
+        // «No es una voz»: the voice's voiceprints (of the recording's
+        // current generation only) go in this same write, so a voiceprint
+        // replace pending meanwhile is either removed here or refused
+        // afterwards (`replaceVoiceprintOfNamedVoice`).
         for decision in meeting.voiceNamingDecisions where decision.kind == .notAVoice {
             let discard = try prepare("""
                 DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
-                    AND source_temporary_speaker_id = ?
+                    AND source_temporary_speaker_id = ? AND source_diarization_generation IS ?
                 """)
             defer { sqlite3_finalize(discard) }
             bind(meeting.id.uuidString, to: 1, in: discard)
             bind(decision.sourceRecordingID.uuidString, to: 2, in: discard)
             bind(decision.speakerID, to: 3, in: discard)
+            bindOptional(meeting.diarizationGeneration(for: decision.sourceRecordingID)?.uuidString, to: 4, in: discard)
             try stepDone(discard)
         }
 
@@ -983,7 +1050,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
         try await prepareIfNeeded()
         let statement = try prepare("""
             SELECT id, person_id, vector, created_at, source_meeting_id, source_recording_id,
-                source_temporary_speaker_id FROM voiceprints ORDER BY created_at, id
+                source_temporary_speaker_id, source_diarization_generation FROM voiceprints ORDER BY created_at, id
             """)
         defer { sqlite3_finalize(statement) }
         var result: [Voiceprint] = []
@@ -995,7 +1062,8 @@ extension SQLiteMeetingRepository: VoiceprintStore {
                 createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3)),
                 sourceMeetingID: UUID(uuidString: stringColumn(statement, index: 4)),
                 sourceRecordingID: UUID(uuidString: stringColumn(statement, index: 5)),
-                sourceTemporarySpeakerID: optionalStringColumn(statement, index: 6)
+                sourceTemporarySpeakerID: optionalStringColumn(statement, index: 6),
+                sourceDiarizationGeneration: optionalStringColumn(statement, index: 7).flatMap(UUID.init(uuidString:))
             ))
         }
         return result
@@ -1032,6 +1100,10 @@ extension SQLiteMeetingRepository: VoiceprintStore {
                 result = .sourceMeetingGone
                 return
             }
+            guard VoiceNaming.voiceprintSourceIsCurrent(voiceprint, in: meeting) else {
+                result = .sourceDiarizationReplaced
+                return
+            }
             guard VoiceNaming.voiceprintSourceIsStillNamed(voiceprint, in: meeting) else {
                 result = .sourceVoiceNoLongerNamed
                 return
@@ -1039,12 +1111,13 @@ extension SQLiteMeetingRepository: VoiceprintStore {
             if let recordingID = voiceprint.sourceRecordingID, let speakerID = voiceprint.sourceTemporarySpeakerID {
                 let previous = try prepare("""
                     DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
-                        AND source_temporary_speaker_id = ?
+                        AND source_temporary_speaker_id = ? AND source_diarization_generation IS ?
                     """)
                 defer { sqlite3_finalize(previous) }
                 bind(meetingID.uuidString, to: 1, in: previous)
                 bind(recordingID.uuidString, to: 2, in: previous)
                 bind(speakerID, to: 3, in: previous)
+                bindOptional(voiceprint.sourceDiarizationGeneration?.uuidString, to: 4, in: previous)
                 try stepDone(previous)
             }
             result = try insertVoiceprint(voiceprint, cap: cap)
@@ -1056,22 +1129,27 @@ extension SQLiteMeetingRepository: VoiceprintStore {
     /// the voice's voiceprints of `personIDs`, except those of the person the
     /// voice is named as by now. Voiceprints of other people are never
     /// touched, so a newer name keeps its voiceprint.
-    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws {
+    func pruneVoiceprintsOfUnnamedVoice(
+        meetingID: UUID, voice: MeetingVoice, generation: UUID?, personIDs: Set<UUID>
+    ) async throws {
         try await prepareIfNeeded()
         try transaction {
-            // A deleted meeting has no voiceprints left (see `delete(id:)`).
-            guard let meeting = try meetingValue(id: meetingID) else { return }
+            // A deleted meeting has no voiceprints left (see `delete(id:)`);
+            // a recording diarized again has none of the old voice either.
+            guard let meeting = try meetingValue(id: meetingID),
+                  meeting.diarizationGeneration(for: voice.sourceRecordingID) == generation else { return }
             let current = VoiceNaming.assignedPersonID(of: voice, in: meeting)
             for personID in personIDs where personID != current {
                 let statement = try prepare("""
                     DELETE FROM voiceprints WHERE source_meeting_id = ? AND source_recording_id = ?
-                        AND source_temporary_speaker_id = ? AND person_id = ?
+                        AND source_temporary_speaker_id = ? AND person_id = ? AND source_diarization_generation IS ?
                     """)
                 defer { sqlite3_finalize(statement) }
                 bind(meetingID.uuidString, to: 1, in: statement)
                 bind(voice.sourceRecordingID.uuidString, to: 2, in: statement)
                 bind(voice.speakerID, to: 3, in: statement)
                 bind(personID.uuidString, to: 4, in: statement)
+                bindOptional(generation?.uuidString, to: 5, in: statement)
                 try stepDone(statement)
             }
         }
@@ -1081,8 +1159,8 @@ extension SQLiteMeetingRepository: VoiceprintStore {
     private func insertVoiceprint(_ voiceprint: Voiceprint, cap: Int) throws -> VoiceDataWriteResult {
         let insert = try prepare("""
             INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id,
-                source_recording_id, source_temporary_speaker_id)
-            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                source_recording_id, source_temporary_speaker_id, source_diarization_generation)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
             WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM meetings WHERE id = ?5)
             """)
         defer { sqlite3_finalize(insert) }
@@ -1093,6 +1171,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
         bindOptional(voiceprint.sourceMeetingID?.uuidString, to: 5, in: insert)
         bindOptional(voiceprint.sourceRecordingID?.uuidString, to: 6, in: insert)
         bindOptional(voiceprint.sourceTemporarySpeakerID, to: 7, in: insert)
+        bindOptional(voiceprint.sourceDiarizationGeneration?.uuidString, to: 8, in: insert)
         try stepDone(insert)
         guard sqlite3_changes(database) > 0 else { return .sourceMeetingGone }
         // Keep the newest `cap` of this person.
@@ -1132,7 +1211,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
     func meetingVoiceEmbeddings(meetingID: UUID) async throws -> [MeetingVoiceEmbedding] {
         try await prepareIfNeeded()
         let statement = try prepare("""
-            SELECT source_recording_id, temporary_speaker_id, vector, speech_duration
+            SELECT source_recording_id, temporary_speaker_id, vector, speech_duration, diarization_generation
             FROM meeting_voice_embeddings WHERE meeting_id = ? ORDER BY source_recording_id, temporary_speaker_id
             """)
         defer { sqlite3_finalize(statement) }
@@ -1144,28 +1223,45 @@ extension SQLiteMeetingRepository: VoiceprintStore {
                 sourceRecordingID: try uuidColumn(statement, index: 0),
                 temporarySpeakerID: stringColumn(statement, index: 1),
                 vector: VoiceVector.decode(dataColumn(statement, index: 2)),
-                speechDuration: sqlite3_column_double(statement, 3)
+                speechDuration: sqlite3_column_double(statement, 3),
+                diarizationGeneration: optionalStringColumn(statement, index: 4).flatMap(UUID.init(uuidString:))
             ))
         }
         return result
     }
 
-    /// Nothing is written when the meeting no longer exists (checked in
-    /// the same transaction; the foreign key would refuse it anyway).
+    /// Legacy form: rows without a generation, accepted only while the
+    /// recording has none (it has not been diarized since generations exist).
     @discardableResult
     func replaceMeetingVoiceEmbeddings(
         meetingID: UUID,
         sourceRecordingID: UUID,
         with embeddings: [MeetingVoiceEmbedding]
     ) async throws -> VoiceDataWriteResult {
+        try await replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: sourceRecordingID, generation: nil, with: embeddings
+        )
+    }
+
+    /// Nothing is written when the meeting no longer exists (checked in
+    /// the same transaction; the foreign key would refuse it anyway) or when
+    /// `generation` is no longer the recording's current one.
+    @discardableResult
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID,
+        sourceRecordingID: UUID,
+        generation: UUID?,
+        with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult {
         try await prepareIfNeeded()
         var result = VoiceDataWriteResult.saved
         try transaction {
-            let exists = try prepare("SELECT 1 FROM meetings WHERE id = ?")
-            defer { sqlite3_finalize(exists) }
-            bind(meetingID.uuidString, to: 1, in: exists)
-            guard try stepHasRow(exists) else {
+            guard let generations = try storedDiarizationGenerations(meetingID: meetingID) else {
                 result = .sourceMeetingGone
+                return
+            }
+            guard generations[sourceRecordingID] == generation else {
+                result = .sourceDiarizationReplaced
                 return
             }
             let delete = try prepare("""
@@ -1178,7 +1274,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
             for embedding in embeddings {
                 let insert = try prepare("""
                     INSERT INTO meeting_voice_embeddings(meeting_id, source_recording_id,
-                        temporary_speaker_id, vector, speech_duration) VALUES(?, ?, ?, ?, ?)
+                        temporary_speaker_id, vector, speech_duration, diarization_generation) VALUES(?, ?, ?, ?, ?, ?)
                     """)
                 defer { sqlite3_finalize(insert) }
                 bind(meetingID.uuidString, to: 1, in: insert)
@@ -1186,6 +1282,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
                 bind(embedding.temporarySpeakerID, to: 3, in: insert)
                 bind(VoiceVector.encode(embedding.vector), to: 4, in: insert)
                 sqlite3_bind_double(insert, 5, embedding.speechDuration)
+                bindOptional(generation?.uuidString, to: 6, in: insert)
                 try stepDone(insert)
             }
         }

@@ -136,6 +136,29 @@ enum VoiceVector {
     }
 }
 
+/// The diarization run behind one recording's current turns: a fresh random
+/// token per accepted run (not a counter, so a run can never reuse the
+/// generation of a run that was overwritten). Voiceprints and meeting voice
+/// embeddings record the generation they came from; a temporary speaker id
+/// such as `speaker-1` only means the same voice within one generation.
+struct RecordingDiarizationGeneration: Codable, Equatable, Sendable {
+    let recordingID: UUID
+    let generation: UUID
+}
+
+extension Meeting {
+    /// The generation of the recording's current turns; nil for a recording
+    /// diarized before generations existed (or never diarized).
+    func diarizationGeneration(for recordingID: UUID) -> UUID? {
+        diarizationGenerations.last { $0.recordingID == recordingID }?.generation
+    }
+
+    mutating func setDiarizationGeneration(_ generation: UUID, for recordingID: UUID) {
+        diarizationGenerations.removeAll { $0.recordingID == recordingID }
+        diarizationGenerations.append(RecordingDiarizationGeneration(recordingID: recordingID, generation: generation))
+    }
+}
+
 /// One saved sample of a person's voice, from a voice the owner named.
 struct Voiceprint: Identifiable, Equatable, Sendable {
     let id: UUID
@@ -145,6 +168,8 @@ struct Voiceprint: Identifiable, Equatable, Sendable {
     let sourceMeetingID: UUID?
     let sourceRecordingID: UUID?
     let sourceTemporarySpeakerID: String?
+    /// The diarization generation of the source voice; nil for legacy rows.
+    let sourceDiarizationGeneration: UUID?
 
     init(
         id: UUID = UUID(),
@@ -153,7 +178,8 @@ struct Voiceprint: Identifiable, Equatable, Sendable {
         createdAt: Date = .now,
         sourceMeetingID: UUID? = nil,
         sourceRecordingID: UUID? = nil,
-        sourceTemporarySpeakerID: String? = nil
+        sourceTemporarySpeakerID: String? = nil,
+        sourceDiarizationGeneration: UUID? = nil
     ) {
         self.id = id
         self.personID = personID
@@ -162,6 +188,7 @@ struct Voiceprint: Identifiable, Equatable, Sendable {
         self.sourceMeetingID = sourceMeetingID
         self.sourceRecordingID = sourceRecordingID
         self.sourceTemporarySpeakerID = sourceTemporarySpeakerID
+        self.sourceDiarizationGeneration = sourceDiarizationGeneration
     }
 }
 
@@ -173,6 +200,9 @@ struct MeetingVoiceEmbedding: Equatable, Sendable {
     let vector: [Float]
     /// Seconds of speech the embedding was averaged over.
     let speechDuration: TimeInterval
+    /// The diarization generation of the turns it was computed from; nil
+    /// for legacy rows.
+    var diarizationGeneration: UUID? = nil
 }
 
 /// What a voiceprint or embedding write did.
@@ -185,12 +215,23 @@ enum VoiceDataWriteResult: Equatable, Sendable {
     /// removed or changed meanwhile) or was marked «No es una voz»: nothing
     /// was written.
     case sourceVoiceNoLongerNamed
+    /// The recording was diarized again since the voice was taken: its
+    /// speaker ids now mean other voices. Nothing was written or deleted.
+    case sourceDiarizationReplaced
 }
 
 extension VoiceNaming {
     /// Whether a voiceprint may still be taken from its source voice: the
     /// voice is named as the voiceprint's person and not marked «No es una
     /// voz». A voiceprint with no source voice is not restricted.
+    /// Whether the voiceprint's source voice belongs to the recording's
+    /// current diarization (legacy nil only matches a recording that has not
+    /// been diarized again since generations exist).
+    static func voiceprintSourceIsCurrent(_ voiceprint: Voiceprint, in meeting: Meeting) -> Bool {
+        guard let recordingID = voiceprint.sourceRecordingID else { return true }
+        return voiceprint.sourceDiarizationGeneration == meeting.diarizationGeneration(for: recordingID)
+    }
+
     static func voiceprintSourceIsStillNamed(_ voiceprint: Voiceprint, in meeting: Meeting) -> Bool {
         guard let recordingID = voiceprint.sourceRecordingID,
               let speakerID = voiceprint.sourceTemporarySpeakerID else { return true }
@@ -221,7 +262,12 @@ protocol VoiceprintStore: Sendable {
     /// `personIDs` (the people unlinked), re-checking the stored meeting in
     /// the same step: a person the voice is named as again by then keeps
     /// them, and voiceprints of anyone else (a newer name) are never touched.
-    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws
+    /// `generation` is the recording's diarization generation the unlinked
+    /// voice belonged to: if the recording was diarized again since, nothing
+    /// is deleted; otherwise only voiceprints of that generation are.
+    func pruneVoiceprintsOfUnnamedVoice(
+        meetingID: UUID, voice: MeetingVoice, generation: UUID?, personIDs: Set<UUID>
+    ) async throws
     func deleteVoiceprints(personID: UUID) async throws
     /// Removes voiceprints taken from one voice (when its name is removed).
     func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws
@@ -232,6 +278,19 @@ protocol VoiceprintStore: Sendable {
     func replaceMeetingVoiceEmbeddings(
         meetingID: UUID,
         sourceRecordingID: UUID,
+        with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult
+    /// Replaces one recording's embeddings computed from the turns of
+    /// diarization `generation` (a diarization run, or «Calcular huellas»
+    /// from the existing turns: pass `currentDiarizationGeneration`). Written
+    /// only while that is still the recording's current generation, checked
+    /// in the same step (`.sourceDiarizationReplaced` otherwise). The rows
+    /// are stamped with `generation`.
+    @discardableResult
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID,
+        sourceRecordingID: UUID,
+        generation: UUID?,
         with embeddings: [MeetingVoiceEmbedding]
     ) async throws -> VoiceDataWriteResult
 }
@@ -251,8 +310,18 @@ extension VoiceprintStore {
 
     /// Only for test wrappers (see above): removes the voice's voiceprints
     /// without re-checking the meeting.
-    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async throws {
+    func pruneVoiceprintsOfUnnamedVoice(
+        meetingID: UUID, voice: MeetingVoice, generation: UUID?, personIDs: Set<UUID>
+    ) async throws {
         try await deleteVoiceprints(meetingID: meetingID, sourceRecordingID: voice.sourceRecordingID, temporarySpeakerID: voice.speakerID)
+    }
+
+    /// Only for test wrappers (see above): no generation check.
+    @discardableResult
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID, sourceRecordingID: UUID, generation: UUID?, with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult {
+        try await replaceMeetingVoiceEmbeddings(meetingID: meetingID, sourceRecordingID: sourceRecordingID, with: embeddings)
     }
 }
 
@@ -262,17 +331,35 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
     private var deletedMeetingIDs: Set<UUID> = []
     private let meetingExists: @Sendable (UUID) async -> Bool
     private let sourceVoiceIsNamed: @Sendable (Voiceprint) async -> Bool
+    private let currentGeneration: @Sendable (_ meetingID: UUID, _ recordingID: UUID) async -> UUID?
 
     /// `meetingExists` plays the role of the meetings table; meetings passed
     /// to `deleteMeeting(id:)` never exist again. `sourceVoiceIsNamed` plays
     /// the role of the meeting's assignments and decisions for
     /// `replaceVoiceprintOfNamedVoice` (see `VoiceNaming.voiceprintSourceIsStillNamed`).
+    /// `currentGeneration` plays the role of the meeting's diarization
+    /// generations; `invalidateDiarization` the meeting save that replaces
+    /// a recording's turns.
     init(
         meetingExists: @escaping @Sendable (UUID) async -> Bool = { _ in true },
-        sourceVoiceIsNamed: @escaping @Sendable (Voiceprint) async -> Bool = { _ in true }
+        sourceVoiceIsNamed: @escaping @Sendable (Voiceprint) async -> Bool = { _ in true },
+        currentGeneration: @escaping @Sendable (_ meetingID: UUID, _ recordingID: UUID) async -> UUID? = { _, _ in nil }
     ) {
         self.meetingExists = meetingExists
         self.sourceVoiceIsNamed = sourceVoiceIsNamed
+        self.currentGeneration = currentGeneration
+    }
+
+    /// Like the meeting save of a new diarization: the recording's
+    /// voiceprints and embeddings of any other generation go.
+    func invalidateDiarization(meetingID: UUID, recordingID: UUID, keeping generation: UUID?) {
+        prints.removeAll {
+            $0.sourceMeetingID == meetingID && $0.sourceRecordingID == recordingID
+                && $0.sourceDiarizationGeneration != generation
+        }
+        embeddings.removeAll {
+            $0.meetingID == meetingID && $0.sourceRecordingID == recordingID && $0.diarizationGeneration != generation
+        }
     }
 
     func voiceprints() -> [Voiceprint] { prints }
@@ -312,6 +399,10 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
     @discardableResult
     func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async -> VoiceDataWriteResult {
         if let source = voiceprint.sourceMeetingID, !(await exists(source)) { return .sourceMeetingGone }
+        if let meetingID = voiceprint.sourceMeetingID, let recordingID = voiceprint.sourceRecordingID,
+           await currentGeneration(meetingID, recordingID) != voiceprint.sourceDiarizationGeneration {
+            return .sourceDiarizationReplaced
+        }
         guard await sourceVoiceIsNamed(voiceprint) else { return .sourceVoiceNoLongerNamed }
         if let source = voiceprint.sourceMeetingID, deletedMeetingIDs.contains(source) { return .sourceMeetingGone }
         if let meetingID = voiceprint.sourceMeetingID, let recordingID = voiceprint.sourceRecordingID,
@@ -319,6 +410,7 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
             prints.removeAll {
                 $0.sourceMeetingID == meetingID && $0.sourceRecordingID == recordingID
                     && $0.sourceTemporarySpeakerID == speakerID
+                    && $0.sourceDiarizationGeneration == voiceprint.sourceDiarizationGeneration
             }
         }
         append(voiceprint, cap: cap)
@@ -327,10 +419,14 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
 
     /// Mirrors the SQLite semantics: a voiceprint of the unlinked people
     /// goes unless its voice is named as that person again.
-    func pruneVoiceprintsOfUnnamedVoice(meetingID: UUID, voice: MeetingVoice, personIDs: Set<UUID>) async {
+    func pruneVoiceprintsOfUnnamedVoice(
+        meetingID: UUID, voice: MeetingVoice, generation: UUID?, personIDs: Set<UUID>
+    ) async {
+        guard await currentGeneration(meetingID, voice.sourceRecordingID) == generation else { return }
         let candidates = prints.filter {
             $0.sourceMeetingID == meetingID && $0.sourceRecordingID == voice.sourceRecordingID
                 && $0.sourceTemporarySpeakerID == voice.speakerID && personIDs.contains($0.personID)
+                && $0.sourceDiarizationGeneration == generation
         }
         var doomed = Set<UUID>()
         for candidate in candidates where !(await sourceVoiceIsNamed(candidate)) { doomed.insert(candidate.id) }
@@ -359,6 +455,21 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
         guard await exists(meetingID) else { return .sourceMeetingGone }
         embeddings.removeAll { $0.meetingID == meetingID && $0.sourceRecordingID == sourceRecordingID }
         embeddings.append(contentsOf: new)
+        return .saved
+    }
+
+    @discardableResult
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID, sourceRecordingID: UUID, generation: UUID?, with new: [MeetingVoiceEmbedding]
+    ) async -> VoiceDataWriteResult {
+        guard await exists(meetingID) else { return .sourceMeetingGone }
+        guard await currentGeneration(meetingID, sourceRecordingID) == generation else { return .sourceDiarizationReplaced }
+        embeddings.removeAll { $0.meetingID == meetingID && $0.sourceRecordingID == sourceRecordingID }
+        embeddings.append(contentsOf: new.map {
+            var stamped = $0
+            stamped.diarizationGeneration = generation
+            return stamped
+        })
         return .saved
     }
 }

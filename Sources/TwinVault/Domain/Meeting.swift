@@ -18,6 +18,10 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     var transcriptionVersions: [TranscriptionVersion]
     var transcriptReviewAttestations: [TranscriptReviewAttestation]
     var diarizationTurns: [DiarizationTurn]
+    /// Which diarization run produced each recording's current turns (see
+    /// `RecordingDiarizationGeneration`). Absent for recordings diarized
+    /// before generations existed (legacy). Encoded only when not empty.
+    var diarizationGenerations: [RecordingDiarizationGeneration]
     var speakerClusterCorrections: [SpeakerClusterCorrection]
     var speakerLabels: [MeetingSpeakerLabel]
     var participants: [MeetingParticipant]
@@ -70,6 +74,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         transcriptionVersions: [TranscriptionVersion] = [],
         transcriptReviewAttestations: [TranscriptReviewAttestation] = [],
         diarizationTurns: [DiarizationTurn] = [],
+        diarizationGenerations: [RecordingDiarizationGeneration] = [],
         speakerClusterCorrections: [SpeakerClusterCorrection] = [],
         speakerLabels: [MeetingSpeakerLabel] = [],
         participants: [MeetingParticipant] = [],
@@ -105,6 +110,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.transcriptionVersions = transcriptionVersions
         self.transcriptReviewAttestations = transcriptReviewAttestations
         self.diarizationTurns = diarizationTurns
+        self.diarizationGenerations = diarizationGenerations
         self.speakerClusterCorrections = speakerClusterCorrections
         self.speakerLabels = speakerLabels
         self.participants = participants
@@ -144,7 +150,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, workspaceID, title, startDate, endDate, notes, importantMoments
         case audioRecordings, audioRecording, transcriptSegments, transcriptCorrections, transcriptionVersions
-        case transcriptReviewAttestations, diarizationTurns
+        case transcriptReviewAttestations, diarizationTurns, diarizationGenerations
         case speakerClusterCorrections, speakerLabels, participants, speakerPersonAssignments
         case voiceNamingDecisions
         case transcriptReviewIntervals
@@ -187,6 +193,10 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
             forKey: .transcriptReviewAttestations
         ) ?? []
         diarizationTurns = try container.decodeIfPresent([DiarizationTurn].self, forKey: .diarizationTurns) ?? []
+        diarizationGenerations = try container.decodeIfPresent(
+            [RecordingDiarizationGeneration].self,
+            forKey: .diarizationGenerations
+        ) ?? []
         speakerClusterCorrections = try container.decodeIfPresent(
             [SpeakerClusterCorrection].self,
             forKey: .speakerClusterCorrections
@@ -269,6 +279,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(transcriptionVersions, forKey: .transcriptionVersions)
         try container.encode(transcriptReviewAttestations, forKey: .transcriptReviewAttestations)
         try container.encode(diarizationTurns, forKey: .diarizationTurns)
+        if !diarizationGenerations.isEmpty { try container.encode(diarizationGenerations, forKey: .diarizationGenerations) }
         try container.encode(speakerClusterCorrections, forKey: .speakerClusterCorrections)
         try container.encode(speakerLabels, forKey: .speakerLabels)
         try container.encode(participants, forKey: .participants)
