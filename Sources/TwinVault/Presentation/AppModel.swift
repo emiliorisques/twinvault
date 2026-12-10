@@ -152,6 +152,9 @@ final class AppModel {
     /// The cleanup list exists but cannot be read: which files remain is
     /// unknown, so the deletion counts as incomplete.
     private(set) var pendingFileCleanupUnreadable = false
+    /// Test seam: runs before each write of the cleanup record (nil in the
+    /// app); throwing makes that write fail.
+    var pendingCleanupBeforeWrite: (@Sendable (URL) throws -> Void)?
     /// Listed files that «Reintentar» (and every launch and deletion) acts
     /// upon. Part of `pendingFileCleanupPaths`.
     private(set) var retryableFileCleanupPaths: [String] = []
@@ -251,6 +254,7 @@ final class AppModel {
             storeURL: storeURL, allowedDirectories: allowed, trustedAncestor: vaultPaths?.trustedAncestor
         )
         cleanup.fingerprintFailure = pendingCleanupFingerprintFailure
+        cleanup.beforeWrite = pendingCleanupBeforeWrite
         return cleanup
     }
 
@@ -286,14 +290,21 @@ final class AppModel {
             refreshPendingFileCleanup(cleanup)
             return
         case .unreadable:
-            // Left untouched (see `PendingFileCleanup.LoadState`).
-            pendingFileCleanupUnreadable = true
-            pendingFileCleanupPaths = []
+            // Left untouched (see `PendingFileCleanup.LoadState`). Every
+            // collection is refreshed (all empty), so no stale retryable
+            // path keeps «Reintentar» offered.
+            refreshPendingFileCleanup(cleanup)
             return
         case .entries:
             pendingFileCleanupUnreadable = false
         }
-        cleanup.retry(referenced: referenced)
+        if cleanup.retryReport(referenced: referenced).writeFailed {
+            // Nothing tracked is lost (the file a path moves into is written
+            // first), but the owner is told instead of the failure passing
+            // silently.
+            errorMessage = errorMessage ?? "No se ha podido guardar el registro de limpieza de reuniones borradas. "
+                + "Los archivos siguen anotados y se volverá a intentar al abrir TwinVault."
+        }
         refreshPendingFileCleanup(cleanup)
     }
 

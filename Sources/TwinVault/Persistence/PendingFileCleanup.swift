@@ -492,6 +492,13 @@ struct PendingFileCleanup: Sendable {
                 }
             }
         }
+        // Temporary names left by this pass are new to the record: they are
+        // held in a write of their own (plans gain only, so plans first),
+        // before the plan → list move below (list first). One write mixing
+        // both directions would have no safe order.
+        if !stranded.isEmpty {
+            try modify { record in Self.hold(stranded, for: meetingID, in: &record) }
+        }
         try modify { record in
             record.plans.removeAll { $0.meetingID == meetingID }
             if !held.isEmpty {
@@ -520,10 +527,9 @@ struct PendingFileCleanup: Sendable {
         case .record(let existing): record = existing
         case .unreadable: throw RecordError.unreadableRecord
         }
+        let previous = record
         change(&record)
-        let listed = Set(record.entries)
-        record.entryFingerprints = record.entryFingerprints.filter { listed.contains($0.path) }
-        try write(record)
+        try write(record, replacing: previous)
     }
 
     /// Relative entries (`audio/x.m4a`) still waiting to be removed; empty
@@ -583,8 +589,12 @@ struct PendingFileCleanup: Sendable {
         /// Every entry still pending (none known when `unreadable`).
         var pending: [String] { Array(Set(failed + refused + unverified + inUse)).sorted() }
         /// Nothing left: every listed file was removed or is already gone.
+        /// The record could not be written after this pass. Nothing it
+        /// tracks is lost (see `write`): the old state, or both, stays.
+        var writeFailed = false
         var isEmpty: Bool {
-            !unreadable && failed.isEmpty && refused.isEmpty && unverified.isEmpty && inUse.isEmpty && held.isEmpty
+            !unreadable && !writeFailed && failed.isEmpty && refused.isEmpty && unverified.isEmpty && inUse.isEmpty
+                && held.isEmpty
         }
     }
 
@@ -624,6 +634,7 @@ struct PendingFileCleanup: Sendable {
             result.unreadable = true
             return result
         }
+        let previous = current
         var stranded: [String] = []
         for stored in stored {
             let entry = migrated(stored) ?? stored
@@ -662,11 +673,11 @@ struct PendingFileCleanup: Sendable {
         }
         // Plans are left as they are (they belong to deletions in progress),
         // except for temporary names left by this retry, which are held.
+        // Entries moved to a held plan go list → plan: `write` puts the plans
+        // first, so a failed second write leaves them in both, never in none.
         current.entries = result.pending
         Self.hold(stranded + result.held, for: Self.strayPlanID, in: &current)
-        let listed = Set(current.entries)
-        current.entryFingerprints = current.entryFingerprints.filter { listed.contains($0.path) }
-        try? write(current)
+        do { try write(current, replacing: previous) } catch { result.writeFailed = true }
         return result
     }
 
@@ -877,22 +888,38 @@ struct PendingFileCleanup: Sendable {
     /// `[String]` (format 1, what every version reads); an empty file is
     /// removed instead.
     ///
-    /// Order: normally the **list first**, then the plans. Transitions only
-    /// ever move paths from a plan to the list, so if the second write
-    /// fails the plan is still there (recovery redoes it) and the path may
-    /// be in both, which is harmless. Only while migrating a format-2 list
-    /// (plans inside it) are the **plans first**: rewriting that list first
-    /// would drop its plans if the plans write then failed.
-    private func write(_ record: Record) throws {
+    /// Writes `record` over `previous` (what was read before the change) so
+    /// that a failure of either write never leaves a path in neither file.
+    /// The file a path moves **into** is written first; a failed second
+    /// write then leaves it in both, which is harmless (a held path is never
+    /// removed; a listed one is only removed while it matches its identity).
+    ///
+    /// - Plans first when the plans gain a path they did not have (list →
+    ///   held, temporary names) or while migrating a format-2 list (its
+    ///   plans live inside the list). Fingerprints of entries leaving the
+    ///   list are kept in that write, so if the list write then fails, the
+    ///   entries still listed keep their identity.
+    /// - List first otherwise: plan → list moves (pending entries), and
+    ///   entries added to the list.
+    /// A single transition never moves paths both ways (see `resumeDeletion`).
+    private func write(_ record: Record, replacing previous: Record) throws {
         try FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        if needsMigration() {
-            try writePlans(record.plans, entryFingerprints: record.entryFingerprints)
+        let listed = Set(record.entries)
+        let fingerprints = record.entryFingerprints.filter { listed.contains($0.path) }
+        let planned = Set(previous.plans.flatMap(\.paths))
+        let plansGain = record.plans.contains { $0.paths.contains { !planned.contains($0) } }
+        if plansGain || needsMigration() {
+            let stillListed = listed.union(previous.entries)
+            try writePlans(record.plans, entryFingerprints: record.entryFingerprints.filter { stillListed.contains($0.path) })
             try writeList(record.entries)
+            if fingerprints.count != record.entryFingerprints.filter({ stillListed.contains($0.path) }).count {
+                try writePlans(record.plans, entryFingerprints: fingerprints)
+            }
         } else {
             try writeList(record.entries)
-            try writePlans(record.plans, entryFingerprints: record.entryFingerprints)
+            try writePlans(record.plans, entryFingerprints: fingerprints)
         }
     }
 

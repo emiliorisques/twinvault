@@ -1762,6 +1762,108 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(record.load(), [])
     }
 
+    // MARK: list → held never loses the path (Codex r14 P1)
+
+    /// An entry without identity pointing at a regular file moves from the
+    /// list to the held stray plan. With either write failing, the path is
+    /// always in the list or held (never in neither), the file is kept, and
+    /// after a relaunch it is still shown.
+    func testListToHeldWithAFailedWriteKeepsThePath() async throws {
+        for failing in [record.plansURL, record.storeURL] {
+            try? FileManager.default.removeItem(at: record.plansURL)
+            let file = paths.audioDirectory.appending(path: "sin-huella.m4a")
+            try Data("x".utf8).write(to: file)
+            try JSONEncoder().encode(["audio/sin-huella.m4a"]).write(to: record.storeURL)
+            let label = failing.lastPathComponent
+
+            let report = failingRecord(on: failing).retryReport()
+            XCTAssertTrue(report.writeFailed, label)
+            XCTAssertFalse(report.isEmpty, label)
+            XCTAssertTrue(tracked("audio/sin-huella.m4a"), "tracked after the failed write (\(label))")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), label)
+
+            let model = makeModel(DeletionTestRepository())
+            await model.load()
+            XCTAssertTrue(tracked("audio/sin-huella.m4a"), "tracked after relaunch (\(label))")
+            XCTAssertEqual(model.heldFileCleanupPaths, [file.standardizedFileURL.path], label)
+            XCTAssertTrue(model.hasIncompleteDeletion, label)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), label)
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
+    /// The plans are written first for this move: with the list write
+    /// failing the path is in both; with the plans write failing, in the
+    /// list only (nothing written).
+    func testListToHeldWritesThePlansFirst() throws {
+        let file = paths.audioDirectory.appending(path: "orden.m4a")
+        try Data("x".utf8).write(to: file)
+        try JSONEncoder().encode(["audio/orden.m4a"]).write(to: record.storeURL)
+
+        _ = failingRecord(on: record.storeURL).retryReport()
+        XCTAssertEqual(record.load(), ["audio/orden.m4a"])
+        XCTAssertEqual(heldPaths(), ["audio/orden.m4a"])
+
+        try? FileManager.default.removeItem(at: record.plansURL)
+        _ = failingRecord(on: record.plansURL).retryReport()
+        XCTAssertEqual(record.load(), ["audio/orden.m4a"])
+        XCTAssertEqual(heldPaths(), [])
+
+        // Without failures: held only.
+        XCTAssertFalse(record.retryReport().writeFailed)
+        XCTAssertEqual(record.load(), [])
+        XCTAssertEqual(heldPaths(), ["audio/orden.m4a"])
+    }
+
+    /// A failed write during the retry at launch is told to the owner, not
+    /// swallowed; the path stays tracked.
+    func testFailedRecordWriteAtLaunchIsReported() async throws {
+        let file = paths.audioDirectory.appending(path: "aviso.m4a")
+        try Data("x".utf8).write(to: file)
+        try JSONEncoder().encode(["audio/aviso.m4a"]).write(to: record.storeURL)
+        let model = makeModel(DeletionTestRepository())
+        let plansURL = record.plansURL
+        model.pendingCleanupBeforeWrite = { if $0 == plansURL { throw WriteFailure() } }
+
+        await model.load()
+
+        XCTAssertTrue(model.errorMessage?.contains("registro de limpieza") == true, model.errorMessage ?? "nil")
+        XCTAssertTrue(tracked("audio/aviso.m4a"))
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    private func heldPaths() -> [String] {
+        record.plans().filter { $0.state == .held }.flatMap(\.paths).sorted()
+    }
+
+    private func tracked(_ entry: String) -> Bool {
+        record.load().contains(entry) || heldPaths().contains(entry)
+    }
+
+    // MARK: Unreadable record clears every collection (Codex r14 P2)
+
+    /// Valid with a retryable entry, then the record becomes unreadable: no
+    /// stale path keeps «Reintentar» offered.
+    func testUnreadableRecordClearsRetryableAndHeldPaths() async throws {
+        let outside = root.appending(path: "fuera-p2.m4a")
+        try JSONEncoder().encode([outside.path]).write(to: record.storeURL)
+        let model = makeModel(DeletionTestRepository())
+        await model.load()
+        XCTAssertTrue(model.canRetryPendingFileCleanup)
+        XCTAssertEqual(model.retryableFileCleanupPaths, [outside.path])
+
+        try Data("{ roto".utf8).write(to: record.storeURL)
+        model.retryPendingFileCleanup()
+
+        XCTAssertTrue(model.pendingFileCleanupUnreadable)
+        XCTAssertFalse(model.canRetryPendingFileCleanup)
+        XCTAssertEqual(model.retryableFileCleanupPaths, [])
+        XCTAssertEqual(model.heldFileCleanupPaths, [])
+        XCTAssertEqual(model.pendingFileCleanupPaths, [])
+        XCTAssertTrue(model.hasIncompleteDeletion)
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default
