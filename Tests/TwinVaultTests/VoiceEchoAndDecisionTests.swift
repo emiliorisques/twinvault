@@ -490,6 +490,63 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         XCTAssertEqual(summary(stored.voiceNamingDecisions), ["distinctVoices:speaker-1/speaker-4"])
     }
 
+    // MARK: Review r2: a refused «No es una voz» deletes nothing
+
+    func testMarkResumingAfterTheVoiceWasNamedKeepsItsVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        await fixture.model.load()
+        await fixture.model.loadVoiceData(meetingID: meetingID)
+        // The model still shows the voice unnamed: «No es una voz» starts.
+        // Before it resumes, the naming and its voiceprint insert complete.
+        var named = try await storedMeeting(fixture.repository)
+        let participant = MeetingParticipant(meetingID: meetingID, personID: ana.id)
+        named.participants = [participant]
+        named.speakerPersonAssignments = [MeetingSpeakerPersonAssignment(
+            meetingID: meetingID, meetingParticipantID: participant.id,
+            sourceRecordingID: microphone.id, canonicalTemporarySpeakerID: "speaker-2"
+        )]
+        try await fixture.repository.save(named)
+        let inserted = try await fixture.repository.addVoiceprintOfNamedVoice(
+            Voiceprint(personID: ana.id, vector: vector(180), sourceMeetingID: meetingID,
+                       sourceRecordingID: microphone.id, sourceTemporarySpeakerID: "speaker-2"),
+            cap: 12
+        )
+        XCTAssertEqual(inserted, .saved)
+
+        await fixture.model.markVoiceAsNotAVoice(meetingID: meetingID, voice: micVoice)
+
+        let stored = try await storedMeeting(fixture.repository)
+        XCTAssertEqual(VoiceNaming.assignedPersonID(of: micVoice, in: stored), ana.id, "still named")
+        XCTAssertFalse(VoiceNaming.isNotAVoice(micVoice, in: stored), "no decision")
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceTemporarySpeakerID), ["speaker-2"], "its voiceprint stays")
+    }
+
+    func testNormalMarkDeletesTheVoicesVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        try await fixture.repository.save(ana)
+        // A stray voiceprint from the (unnamed) voice, and one from another voice.
+        for speaker in ["speaker-2", "speaker-1"] {
+            try await fixture.repository.addVoiceprint(
+                Voiceprint(personID: ana.id, vector: vector(0), sourceMeetingID: meetingID,
+                           sourceRecordingID: microphone.id, sourceTemporarySpeakerID: speaker),
+                cap: 12
+            )
+        }
+        await fixture.model.load()
+        await fixture.model.loadVoiceData(meetingID: meetingID)
+        await fixture.model.markVoiceAsNotAVoice(meetingID: meetingID, voice: micVoice)
+
+        let stored = try await storedMeeting(fixture.repository)
+        XCTAssertTrue(VoiceNaming.isNotAVoice(micVoice, in: stored))
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceTemporarySpeakerID), ["speaker-1"], "only the marked voice's print goes")
+        XCTAssertEqual(fixture.model.voiceprints.map(\.sourceTemporarySpeakerID), ["speaker-1"])
+    }
+
     // MARK: Helpers
 
     private var callEmbeddings: [MeetingVoiceEmbedding] {

@@ -972,8 +972,9 @@ final class AppModel {
 
     /// «No es una voz (eco/ruido)»: the voice (and its echo on the
     /// microphone) is no longer offered nor counted as a speaker. No
-    /// voiceprint and no person: any voiceprint taken from it goes. A voice
-    /// already named is left alone (remove the name first).
+    /// voiceprint and no person: any voiceprint taken from it goes, in the
+    /// same save as the decision. A voice already named, also one named
+    /// while this was pending, is left alone (remove the name first).
     func markVoiceAsNotAVoice(meetingID: UUID, voice: MeetingVoice) async {
         guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
         guard VoiceNaming.assignedPersonID(of: voice, in: meeting) == nil else {
@@ -983,12 +984,11 @@ final class AppModel {
         let targets = [voice] + echoes(of: voice, in: meeting)
             .filter { VoiceNaming.assignedPersonID(of: $0, in: meeting) == nil }
         await recordVoiceDecisions(meetingID: meetingID, kind: .notAVoice, voices: targets)
+        // No deletion here: the voiceprints of the voices actually marked go
+        // in the meeting save itself (`SQLiteMeetingRepository.saveMeeting`),
+        // in the same transaction as the decision. A voice named meanwhile is
+        // skipped there and keeps its voiceprint.
         if let store = voiceprintStore {
-            for target in targets {
-                try? await store.deleteVoiceprints(
-                    meetingID: meetingID, sourceRecordingID: target.sourceRecordingID, temporarySpeakerID: target.speakerID
-                )
-            }
             voiceprints = (try? await store.voiceprints()) ?? voiceprints
         }
     }
