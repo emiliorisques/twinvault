@@ -96,12 +96,23 @@ actor SQLiteMeetingRepository: MeetingRepository {
         return result
     }
 
+    /// Removes the meeting and, in the same transaction, the voiceprints
+    /// taken from it (`voiceprints.source_meeting_id` has no foreign key).
+    /// The person's voiceprints from other meetings stay. Every deletion
+    /// path (`AppModel.deleteMeeting`, with its Trash copy and phases) ends
+    /// here.
     func delete(id: UUID) async throws {
         try await prepareIfNeeded()
-        let statement = try prepare("DELETE FROM meetings WHERE id = ?")
-        defer { sqlite3_finalize(statement) }
-        bind(id.uuidString, to: 1, in: statement)
-        try stepDone(statement)
+        try transaction {
+            let voiceprints = try prepare("DELETE FROM voiceprints WHERE source_meeting_id = ?")
+            defer { sqlite3_finalize(voiceprints) }
+            bind(id.uuidString, to: 1, in: voiceprints)
+            try stepDone(voiceprints)
+            let statement = try prepare("DELETE FROM meetings WHERE id = ?")
+            defer { sqlite3_finalize(statement) }
+            bind(id.uuidString, to: 1, in: statement)
+            try stepDone(statement)
+        }
     }
 
     func persons() async throws -> [Person] {
@@ -213,6 +224,7 @@ actor SQLiteMeetingRepository: MeetingRepository {
         try createVoiceTables()
         try insertWorkspaceIfMissing(.local)
         if try metadataValue(for: "legacy_json_imported") == "1" {
+            try removeOrphanVoiceprints()
             isPrepared = true
             return
         }
@@ -235,7 +247,18 @@ actor SQLiteMeetingRepository: MeetingRepository {
         } else {
             try setMetadataValue("1", for: "legacy_json_imported")
         }
+        try removeOrphanVoiceprints()
         isPrepared = true
+    }
+
+    /// Voiceprints left behind by meetings deleted before `delete(id:)`
+    /// removed them too: biometric data of a meeting that no longer exists.
+    /// Runs once the stored meetings are all in the database.
+    private func removeOrphanVoiceprints() throws {
+        try execute("""
+            DELETE FROM voiceprints WHERE source_meeting_id IS NOT NULL
+                AND source_meeting_id NOT IN (SELECT id FROM meetings)
+            """)
     }
 
     private func createSchema() throws {

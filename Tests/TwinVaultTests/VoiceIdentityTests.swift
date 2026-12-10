@@ -337,6 +337,132 @@ final class VoiceIdentityTests: XCTestCase {
         XCTAssertTrue(reopenedPrints.isEmpty)
     }
 
+    // MARK: Meeting deletion removes its voiceprints (Codex P2)
+
+    func testRepositoryDeleteRemovesTheMeetingsVoiceprintsOnly() async throws {
+        let fixture = try await namedVoiceFixture()
+        try await fixture.repository.delete(id: meetingID)
+        try await assertOnlyOtherVoiceprintsRemain(fixture)
+    }
+
+    func testDeletingTheMeetingThroughTheTrashRemovesItsVoiceprints() async throws {
+        let fixture = try await namedVoiceFixture()
+        await fixture.model.deleteMeeting(meetingID: meetingID)
+        XCTAssertFalse(fixture.model.meetings.contains { $0.id == meetingID })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.trash.path).count, 1, "a copy in the Trash")
+        try await assertOnlyOtherVoiceprintsRemain(fixture)
+    }
+
+    func testDeletionInterruptedBeforeTheDatabaseKeepsVoiceprintsUntilItIsDone() async throws {
+        let fixture = try await namedVoiceFixture()
+        fixture.model.deletionInterruption = { $0 == .trashed }
+        await fixture.model.deleteMeeting(meetingID: meetingID)
+        let stillStored = try await fixture.repository.meeting(id: meetingID)
+        XCTAssertNotNil(stillStored, "the meeting was not deleted")
+        let kept = try await fixture.repository.voiceprints()
+        XCTAssertTrue(kept.contains { $0.sourceMeetingID == meetingID }, "nor its voiceprint")
+
+        fixture.model.deletionInterruption = nil
+        await fixture.model.deleteMeeting(meetingID: meetingID)
+        XCTAssertNil(fixture.model.errorMessage)
+        try await assertOnlyOtherVoiceprintsRemain(fixture)
+    }
+
+    func testDeletionInterruptedAfterTheDatabaseHasAlreadyRemovedTheVoiceprints() async throws {
+        for phase in [AppModel.DeletionPhase.deletedFromDatabase, .committed, .removedFile] {
+            let fixture = try await namedVoiceFixture()
+            fixture.model.deletionInterruption = { $0 == phase }
+            await fixture.model.deleteMeeting(meetingID: meetingID)
+            try await assertOnlyOtherVoiceprintsRemain(fixture)
+            await fixture.model.recoverPendingDeletions()
+            try await assertOnlyOtherVoiceprintsRemain(fixture)
+        }
+    }
+
+    func testVoiceprintsOfMeetingsDeletedEarlierAreRemovedWhenTheVaultOpens() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "TwinVaultVoice-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = VaultPaths(root: root)
+        let ana = Person(displayName: "Ana")
+        let kept = Meeting(id: UUID(), title: "Sigue")
+        do {
+            let repository = try SQLiteMeetingRepository(paths: paths)
+            try await repository.save(ana)
+            try await repository.save(kept)
+            try await repository.addVoiceprint(
+                Voiceprint(personID: ana.id, vector: vector(0), sourceMeetingID: UUID()), cap: 12
+            )
+            try await repository.addVoiceprint(
+                Voiceprint(personID: ana.id, vector: vector(10), sourceMeetingID: kept.id), cap: 12
+            )
+            try await repository.addVoiceprint(Voiceprint(personID: ana.id, vector: vector(20)), cap: 12)
+        }
+        let reopened = try SQLiteMeetingRepository(paths: paths)
+        let prints = try await reopened.voiceprints()
+        XCTAssertEqual(Set(prints.map(\.sourceMeetingID)), [kept.id, nil])
+    }
+
+    private struct NamedVoiceFixture {
+        let model: AppModel
+        let repository: SQLiteMeetingRepository
+        let trash: URL
+        let otherMeetingID: UUID
+    }
+
+    /// The meeting with a named voice (one voiceprint from it), plus a
+    /// voiceprint of the same person from another meeting and one with no
+    /// meeting. Deletion uses a fake Trash in a temporary folder.
+    private func namedVoiceFixture() async throws -> NamedVoiceFixture {
+        let (model, repository, store) = try await makeModel()
+        let trash = FileManager.default.temporaryDirectory.appending(path: "TwinVaultVoiceTrash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: trash) }
+        model.fileOperations = MeetingFileOperations(
+            trashItem: { url in
+                // Like the real Trash, a second copy with the same name is kept apart.
+                let slot = trash.appending(path: UUID().uuidString)
+                try FileManager.default.createDirectory(at: slot, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: url, to: slot.appending(path: url.lastPathComponent))
+            },
+            removeItem: { try FileManager.default.removeItem(at: $0) }
+        )
+        let ana = Person(displayName: "Ana")
+        try await repository.save(ana)
+        let other = Meeting(id: UUID(), title: "Otra")
+        try await repository.save(other)
+        try await store.addVoiceprint(
+            Voiceprint(personID: ana.id, vector: vector(30), createdAt: Date(timeIntervalSince1970: 1_000),
+                       sourceMeetingID: other.id, sourceRecordingID: UUID(), sourceTemporarySpeakerID: "speaker-1"),
+            cap: 12
+        )
+        try await store.addVoiceprint(
+            Voiceprint(personID: ana.id, vector: vector(40), createdAt: Date(timeIntervalSince1970: 1_001)), cap: 12
+        )
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(
+            meetingID: meetingID, voice: MeetingVoice(sourceRecordingID: system.id, speakerID: "speaker-1"), personID: ana.id
+        )
+        XCTAssertNil(model.errorMessage)
+        let prints = try await store.voiceprints()
+        XCTAssertEqual(prints.filter { $0.sourceMeetingID == meetingID }.count, 1, "naming the voice saved a voiceprint")
+        XCTAssertEqual(prints.count, 3)
+        return NamedVoiceFixture(model: model, repository: repository, trash: trash, otherMeetingID: other.id)
+    }
+
+    private func assertOnlyOtherVoiceprintsRemain(
+        _ fixture: NamedVoiceFixture, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let stored = try await fixture.repository.meeting(id: meetingID)
+        XCTAssertNil(stored, "the meeting is gone", file: file, line: line)
+        let prints = try await fixture.repository.voiceprints()
+        XCTAssertFalse(prints.contains { $0.sourceMeetingID == meetingID }, "its voiceprint is gone", file: file, line: line)
+        XCTAssertEqual(
+            Set(prints.map(\.sourceMeetingID)), [fixture.otherMeetingID, nil],
+            "voiceprints from other meetings stay", file: file, line: line
+        )
+    }
+
     // MARK: Helpers
 
     private func vector(_ degrees: Double) -> [Float] {

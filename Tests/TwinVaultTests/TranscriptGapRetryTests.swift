@@ -159,6 +159,50 @@ final class TranscriptGapRetryTests: XCTestCase {
         XCTAssertNil(output.engines.first?.parameters["gapRetryTried"])
     }
 
+    // MARK: Partial recovery (Codex P2)
+
+    func testPartialRecoveryKeepsTheUncoveredRemainder() async throws {
+        let regional = GapRegionalProvider { region in [(region.startTime, region.startTime + 2, gapRetrySpanishGap)] }
+        let output = try await route(gaps: [gap(10, 30)], regional: regional)
+        XCTAssertEqual(output.segments.map(\.text), [spanish, spanishGap])
+        XCTAssertEqual(output.reviewIntervals.map(\.startTime), [12])
+        XCTAssertEqual(output.reviewIntervals.map(\.endTime), [30])
+        XCTAssertEqual(output.reviewIntervals.map(\.reason), [.longUntranscribedInterval])
+        XCTAssertEqual(output.engines.first?.parameters["gapRetryFilled"], "1")
+
+        // A remainder shorter than the minimum gap is not a gap.
+        let mostly = GapRegionalProvider { region in [(region.startTime, region.endTime - 5, gapRetrySpanishGap)] }
+        let nearlyFull = try await route(gaps: [gap(10, 30)], regional: mostly)
+        XCTAssertTrue(nearlyFull.reviewIntervals.isEmpty)
+    }
+
+    func testFullRecoveryRemovesTheInterval() async throws {
+        let regional = GapRegionalProvider { region in [(region.startTime, region.endTime, gapRetrySpanishGap)] }
+        let output = try await route(gaps: [gap(10, 30), gap(50, 70)], regional: regional)
+        XCTAssertTrue(output.reviewIntervals.isEmpty)
+        XCTAssertEqual(output.engines.first?.parameters["gapRetryFilled"], "2")
+    }
+
+    func testRecoveryInTheMiddleSplitsTheGapInTwo() async throws {
+        let regional = GapRegionalProvider { region in region.startTime == 10 ? [(18, 22, gapRetrySpanishGap)] : [] }
+        let other = gap(60, 75)
+        let output = try await route(gaps: [gap(10, 40), other], regional: regional)
+        XCTAssertEqual(output.reviewIntervals.map(\.startTime), [10, 22, 60])
+        XCTAssertEqual(output.reviewIntervals.map(\.endTime), [18, 40, 75])
+        XCTAssertEqual(output.reviewIntervals.last?.id, other.id, "an untouched gap keeps its id")
+        XCTAssertTrue(output.reviewIntervals.allSatisfy {
+            $0.sourceRecordingID == recording.id && $0.meetingID == meetingID && $0.reason == .longUntranscribedInterval
+        })
+    }
+
+    func testUncoveredKeepsTheIntervalWhenNothingOverlapsIt() {
+        let interval = gap(10, 30)
+        let outside = TranscriptSegment(
+            meetingID: meetingID, startTime: 7, endTime: 9.5, text: spanishGap, sourceRecordingID: recording.id
+        )
+        XCTAssertEqual(TranscriptGapRetry.uncovered(interval, by: [outside]), [interval])
+    }
+
     // MARK: Helpers
 
     private func gap(_ start: TimeInterval, _ end: TimeInterval) -> TranscriptReviewInterval {

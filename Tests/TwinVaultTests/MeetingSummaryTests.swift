@@ -607,3 +607,134 @@ func summaryFingerprintFixture() -> Meeting {
     ])
     return meeting
 }
+
+// MARK: - Local model transport (Codex P1: no redirect, numeric loopback)
+
+/// The provider's real URLSession with a `URLProtocol` stub instead of the
+/// network: the local address answers 307 to an external host, which would
+/// answer 200. Nothing reaches the network.
+final class OllamaLoopbackTransportTests: XCTestCase {
+    private let request = MeetingSummaryRequest(
+        title: "T", date: Date(timeIntervalSince1970: 0), attendeeNames: [], transcript: "[00:01] micro: secreto"
+    )
+
+    override func setUp() {
+        RedirectingStubProtocol.reset()
+    }
+
+    private func stubbedConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RedirectingStubProtocol.self]
+        return configuration
+    }
+
+    func testARedirectToAnExternalHostIsNeverFollowed() async throws {
+        for status in [307, 308] {
+            RedirectingStubProtocol.reset(status: status)
+            let provider = try OllamaSummaryProvider(sessionConfiguration: stubbedConfiguration())
+            do {
+                _ = try await provider.generateSummary(request)
+                XCTFail("A redirect must fail (\(status))")
+            } catch {
+                XCTAssertEqual(error as? LocalSummaryError, .redirectRefused(status))
+                XCTAssertTrue(error.localizedDescription.contains("no ha salido de este Mac"), error.localizedDescription)
+            }
+            let hosts = RedirectingStubProtocol.requestedHosts()
+            XCTAssertEqual(hosts, ["127.0.0.1"], "no second request to the external host (\(status))")
+            XCTAssertFalse(hosts.contains("summaries.example.com"))
+        }
+    }
+
+    func testTheSessionHasNoProxyCookiesOrCache() {
+        let configuration = LoopbackURLSession.configuration()
+        XCTAssertEqual(configuration.connectionProxyDictionary?.count, 0)
+        XCTAssertNil(configuration.httpCookieStorage)
+        XCTAssertFalse(configuration.httpShouldSetCookies)
+        XCTAssertEqual(configuration.httpCookieAcceptPolicy, .never)
+        XCTAssertNil(configuration.urlCache)
+        XCTAssertNil(configuration.urlCredentialStorage)
+        XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+    }
+
+    func testLocalhostIsRewrittenToTheNumericLoopback() async throws {
+        let provider = try OllamaSummaryProvider(
+            baseURL: URL(string: "http://localhost:11434")!, sessionConfiguration: stubbedConfiguration()
+        )
+        XCTAssertEqual(provider.baseURL.absoluteString, "http://127.0.0.1:11434")
+        XCTAssertEqual(try provider.chatRequest(for: request).url?.absoluteString, "http://127.0.0.1:11434/api/chat")
+        XCTAssertEqual(
+            try OllamaSummaryProvider.numericLoopback(URL(string: "http://LOCALHOST:8080/x")!).absoluteString,
+            "http://127.0.0.1:8080/x"
+        )
+        XCTAssertEqual(
+            try OllamaSummaryProvider(baseURL: URL(string: "http://[::1]:11434")!).baseURL.absoluteString,
+            "http://[::1]:11434"
+        )
+        // Through the real session: the only request goes to 127.0.0.1.
+        RedirectingStubProtocol.reset(status: 200)
+        let result = try await provider.generateSummary(request)
+        XCTAssertEqual(result.rawResponse, "{}")
+        XCTAssertEqual(RedirectingStubProtocol.requestedHosts(), ["127.0.0.1"])
+    }
+
+    func testNonLoopbackOrNonNumericHostsAreRejected() {
+        for address in ["http://example.com:11434", "http://192.168.1.20:11434", "http://127.0.0.2:11434",
+                        "http://127.1:11434", "http://localhost.example.com:11434", "http://0.0.0.0:11434",
+                        "http://user@127.0.0.1:11434", "https://localhost:11434"] {
+            XCTAssertThrowsError(try OllamaSummaryProvider(baseURL: URL(string: address)!), address) {
+                guard case .nonLoopbackHost = $0 as? LocalSummaryError else { return XCTFail("\(address): \($0)") }
+            }
+            XCTAssertThrowsError(try OllamaSummaryProvider.numericLoopback(URL(string: address)!), address)
+        }
+        XCTAssertEqual(RedirectingStubProtocol.requestedHosts(), [], "nothing was sent")
+    }
+}
+
+/// Answers `127.0.0.1` with the configured status (a 3xx points to an
+/// external host) and anything else with a valid Ollama answer. Records
+/// every host asked for.
+private final class RedirectingStubProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var hosts: [String] = []
+    nonisolated(unsafe) private static var status = 307
+
+    static func reset(status: Int = 307) {
+        lock.withLock {
+            hosts = []
+            self.status = status
+        }
+    }
+
+    static func requestedHosts() -> [String] { lock.withLock { hosts } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        let host = url.host(percentEncoded: false) ?? ""
+        let status = Self.lock.withLock {
+            Self.hosts.append(host)
+            return Self.status
+        }
+        let ollama = Data(#"{"model":"m","message":{"role":"assistant","content":"{}"}}"#.utf8)
+        if host == "127.0.0.1", (300..<400).contains(status) {
+            let external = URL(string: "http://summaries.example.com/api/chat")!
+            let response = HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Location": external.absoluteString]
+            )!
+            var redirected = request
+            redirected.url = external
+            client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: ollama)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

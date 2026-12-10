@@ -29,6 +29,9 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
     case unreachable(String)
     case timedOut(seconds: Int)
     case httpStatus(Int, String?)
+    /// The local service answered with a redirect. It is never followed, so
+    /// the transcript is not sent anywhere else.
+    case redirectRefused(Int)
     case malformedResponse
     case emptyTranscript
 
@@ -42,6 +45,8 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
             "El modelo local no respondió en \(Self.duration(seconds)). Vuelve a intentarlo con «Generar resumen» cuando el Mac esté menos ocupado."
         case let .httpStatus(code, message):
             "El modelo local respondió con un error (\(code))" + (message.map { ": \($0)" } ?? ".")
+        case let .redirectRefused(code):
+            "El modelo local intentó redirigir la petición a otra dirección (\(code)); no se ha seguido y la transcripción no ha salido de este Mac."
         case .malformedResponse:
             "El modelo local devolvió una respuesta que no se pudo leer."
         case .emptyTranscript:
@@ -54,8 +59,50 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
     }
 }
 
-/// Ollama on this Mac (`POST /api/chat`). Only loopback hosts are accepted:
-/// the transcript never leaves the Mac.
+/// Refuses every HTTP redirect: a local service answering 3xx can never
+/// make the request (transcript included) be sent again to another host.
+final class RedirectRefusingSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// The only URLSession that talks to the local model: ephemeral, no
+/// redirects, no proxies, no cookies, no cache.
+enum LoopbackURLSession {
+    /// `base` lets tests install a `URLProtocol`; the app uses `.ephemeral`.
+    static func configuration(base: URLSessionConfiguration = .ephemeral) -> URLSessionConfiguration {
+        let configuration = base
+        configuration.connectionProxyDictionary = [:]
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return configuration
+    }
+
+    static func make(base: URLSessionConfiguration = .ephemeral) -> URLSession {
+        URLSession(
+            configuration: configuration(base: base),
+            delegate: RedirectRefusingSessionDelegate(),
+            delegateQueue: nil
+        )
+    }
+}
+
+/// Ollama on this Mac (`POST /api/chat`). Only loopback hosts are accepted,
+/// and the request always goes to a numeric loopback address (`127.0.0.1`
+/// or `::1`; `localhost` is rewritten to `127.0.0.1`), through a session
+/// that never follows redirects or uses a proxy: the transcript never
+/// leaves the Mac.
 struct OllamaSummaryProvider: LocalSummaryProvider {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
@@ -77,14 +124,19 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         baseURL: URL = OllamaSummaryProvider.defaultBaseURL,
         model: String = OllamaSummaryProvider.defaultModel,
         timeout: TimeInterval = 600,
-        transport: Transport? = nil
+        transport: Transport? = nil,
+        sessionConfiguration: URLSessionConfiguration? = nil
     ) throws {
-        try Self.requireLoopback(baseURL)
-        self.baseURL = baseURL
+        self.baseURL = try Self.numericLoopback(baseURL)
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = trimmed.isEmpty ? Self.defaultModel : trimmed
         self.timeout = max(1, timeout)
-        self.transport = transport ?? { request in try await URLSession.shared.data(for: request) }
+        if let transport {
+            self.transport = transport
+        } else {
+            let session = LoopbackURLSession.make(base: sessionConfiguration ?? .ephemeral)
+            self.transport = { request in try await session.data(for: request) }
+        }
     }
 
     /// The provider configured in UserDefaults (model name and, optionally,
@@ -95,15 +147,33 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         return try? OllamaSummaryProvider(baseURL: url, model: model)
     }
 
-    /// Plain HTTP to localhost, 127.0.0.0/8 or ::1 only.
+    /// Plain HTTP to `127.0.0.1` or `::1` only. `localhost` is accepted as
+    /// a name for `127.0.0.1` and must be rewritten by `numericLoopback`
+    /// before sending.
     static func requireLoopback(_ url: URL) throws {
+        _ = try numericLoopback(url)
+    }
+
+    /// The same URL with its host as a numeric loopback address
+    /// (`localhost` becomes `127.0.0.1`), so name resolution can never send
+    /// it elsewhere. Anything else is refused.
+    static func numericLoopback(_ url: URL) throws -> URL {
         let host = (url.host(percentEncoded: false) ?? "").lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        let isLoopback = host == "localhost" || host == "::1"
-            || (host.hasPrefix("127.") && host.split(separator: ".").count == 4
-                && host.split(separator: ".").allSatisfy { UInt8($0) != nil })
-        guard url.scheme?.lowercased() == "http", isLoopback, url.user == nil else {
-            throw LocalSummaryError.nonLoopbackHost(host.isEmpty ? url.absoluteString : host)
+        let refused = LocalSummaryError.nonLoopbackHost(host.isEmpty ? url.absoluteString : host)
+        guard url.scheme?.lowercased() == "http", url.user == nil, url.password == nil,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw refused
+        }
+        switch host {
+        case "127.0.0.1", "::1":
+            return url
+        case "localhost":
+            components.host = "127.0.0.1"
+            guard let rewritten = components.url else { throw refused }
+            return rewritten
+        default:
+            throw refused
         }
     }
 
@@ -116,8 +186,7 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
     }
 
     func chatRequest(for request: MeetingSummaryRequest) throws -> URLRequest {
-        let endpoint = baseURL.appending(path: "api/chat")
-        try Self.requireLoopback(endpoint)
+        let endpoint = try Self.numericLoopback(baseURL.appending(path: "api/chat"))
         let user = MeetingSummaryPrompt.user(
             title: request.title, date: request.date,
             attendeeNames: request.attendeeNames, transcript: request.transcript
@@ -164,6 +233,10 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
             throw LocalSummaryError.emptyTranscript
         }
         let urlRequest = try chatRequest(for: request)
+        // Checked again right before sending.
+        guard let url = urlRequest.url, try Self.numericLoopback(url) == url else {
+            throw LocalSummaryError.nonLoopbackHost(urlRequest.url?.absoluteString ?? "")
+        }
         let data: Data
         let response: URLResponse
         do {
@@ -174,6 +247,9 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
             case .cancelled: throw CancellationError()
             default: throw LocalSummaryError.unreachable(baseURL.absoluteString)
             }
+        }
+        if let http = response as? HTTPURLResponse, (300..<400).contains(http.statusCode) {
+            throw LocalSummaryError.redirectRefused(http.statusCode)
         }
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {

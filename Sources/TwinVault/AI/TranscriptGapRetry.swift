@@ -167,9 +167,13 @@ enum TranscriptGapRetry {
         }
     }
 
-    /// Inserts the new segments of a gap and removes its review interval only
-    /// when the text is non-empty, not a hallucination and in the gap's
-    /// language. `retranscribed` nil means the pass failed: nothing changes.
+    /// Inserts the new segments of a gap when the text is non-empty, not a
+    /// hallucination and in the gap's language. Its review interval is then
+    /// replaced by what the new segments still leave uncovered, with the
+    /// same minimum-gap rule as the original detection
+    /// (`TranscriptCoveragePlanner`): a full recovery removes it, a partial
+    /// one keeps the remainder, one in the middle splits it in two.
+    /// `retranscribed` nil means the pass failed: nothing changes.
     static func apply(
         plan: TranscriptGapRetryPlanner.Plan,
         segments: [TranscriptSegment],
@@ -193,7 +197,9 @@ enum TranscriptGapRetry {
                 continue
             }
             output.append(contentsOf: candidates)
-            remaining.removeAll { $0.id == gap.interval.id }
+            if let index = remaining.firstIndex(where: { $0.id == gap.interval.id }) {
+                remaining.replaceSubrange(index...index, with: uncovered(gap.interval, by: candidates))
+            }
             filled += 1
         }
         return Result(
@@ -203,5 +209,30 @@ enum TranscriptGapRetry {
             rejectedAsHallucination: hallucinations,
             rejectedForLanguage: wrongLanguage
         )
+    }
+
+    /// The parts of `interval` the recovered segments leave without text
+    /// (at least `TranscriptGapRepairPlanner.minimumGapDuration` long). An
+    /// unchanged interval keeps its id.
+    static func uncovered(
+        _ interval: TranscriptReviewInterval,
+        by recovered: [TranscriptSegment]
+    ) -> [TranscriptReviewInterval] {
+        let gaps = TranscriptCoveragePlanner.uncoveredSpeechIntervals(
+            speechTurns: [SpeechTurn(startTime: interval.startTime, endTime: interval.endTime)],
+            transcriptSegments: recovered
+        )
+        if gaps == [TranscriptGap(startTime: interval.startTime, endTime: interval.endTime)] {
+            return [interval]
+        }
+        return gaps.map {
+            TranscriptReviewInterval(
+                meetingID: interval.meetingID,
+                sourceRecordingID: interval.sourceRecordingID,
+                startTime: $0.startTime,
+                endTime: $0.endTime,
+                reason: interval.reason
+            )
+        }
     }
 }
