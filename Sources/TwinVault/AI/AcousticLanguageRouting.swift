@@ -423,11 +423,16 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             return try await multilingualProvider.transcribe(request)
         case .fastSpanishEnglish:
             let fastOutput = try await transcribeFast(request)
-            guard !fastOutput.reviewIntervals.isEmpty else { return fastOutput }
-            return try await repairFastCoverage(
-                fastOutput,
+            let covered = fastOutput.reviewIntervals.isEmpty
+                ? fastOutput
+                : try await repairFastCoverage(fastOutput, request: request, recording: recording)
+            return try await repairLanguageMismatches(
+                covered,
+                fastSegmentIDs: Set(fastOutput.segments.map(\.id)),
                 request: request,
-                recording: recording
+                recording: recording,
+                observations: observations,
+                handledRegions: []
             )
         case .hybridCatalanRegions:
             guard let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider else {
@@ -438,14 +443,84 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
                 return try await multilingualProvider.transcribe(request)
             }
             let fastOutput = try await transcribeFast(request)
-            return try await transcribeHybrid(
+            let hybrid = try await transcribeHybrid(
                 fastOutput: fastOutput,
                 request: request,
                 recording: recording,
                 regions: regions,
                 regionalProvider: regionalProvider
             )
+            // Catalan regions (replaced or failed) were already handled by
+            // the Catalan pass; the check covers the rest of the fast text.
+            return try await repairLanguageMismatches(
+                hybrid,
+                fastSegmentIDs: Set(fastOutput.segments.map(\.id)),
+                request: request,
+                recording: recording,
+                observations: observations,
+                handledRegions: regions
+            )
         }
+    }
+
+    /// Phase 2: fast-engine segments whose text is English where the
+    /// evidence says Spanish or Catalan (or isolated English in a recording
+    /// with little English) are transcribed again by the multilingual engine
+    /// with the language forced, through the same regional capability the
+    /// Catalan pass uses. A range is replaced only when the new text is in
+    /// the forced language; otherwise the original stays and a
+    /// `languageMismatchUnresolved` review interval is added. What was done
+    /// is recorded in the engine parameters.
+    private func repairLanguageMismatches(
+        _ output: TranscriptionOutput,
+        fastSegmentIDs: Set<UUID>,
+        request: TranscriptionRequest,
+        recording: AudioRecordingReference,
+        observations: [AcousticLanguageObservation],
+        handledRegions: [TranscriptionRegion]
+    ) async throws -> TranscriptionOutput {
+        guard let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider else {
+            return output
+        }
+        let excluded = handledRegions.map { (start: $0.startTime, end: $0.endTime) }
+            + output.reviewIntervals
+                .filter { $0.reason == .regionalLanguageVerificationFailed }
+                .map { (start: $0.startTime, end: $0.endTime) }
+        let ranges = LanguageMismatchDetector.ranges(
+            segments: output.segments.filter { fastSegmentIDs.contains($0.id) },
+            observations: observations,
+            excluded: excluded
+        )
+        guard !ranges.isEmpty else { return output }
+        var retranscribed: [TranscriptSegment]?
+        do {
+            retranscribed = try await regionalProvider.transcribe(request, regions: ranges.map(\.region)).segments
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            retranscribed = nil
+        }
+        let result = LanguageMismatchRepair.apply(
+            ranges: ranges,
+            to: output.segments,
+            retranscribed: retranscribed,
+            meetingID: request.meetingID,
+            recordingID: recording.id
+        )
+        var engines = output.engines
+        for engine in TranscriptionEngineMetadata.uniqueProviders(from: result.segments)
+        where !engines.contains(where: { $0.providerIdentifier == engine.providerIdentifier }) {
+            engines.append(engine)
+        }
+        let parameters = result.parameters(ranges: ranges)
+        return TranscriptionOutput(
+            segments: result.segments,
+            reviewIntervals: deduplicatedReviewIntervals(output.reviewIntervals + result.reviewIntervals)
+                .sorted { $0.startTime < $1.startTime },
+            unavailableLocaleIdentifiers: output.unavailableLocaleIdentifiers,
+            engines: engines.map { $0.adding(parameters: parameters) }
+        )
     }
 
     private func transcribeFast(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {

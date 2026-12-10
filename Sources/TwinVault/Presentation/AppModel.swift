@@ -1951,6 +1951,11 @@ final class AppModel {
                     "Transcription completed. Catalan was detected, but its verification pass returned no replacement; the fast transcript was retained and marked for review.",
                     kind: .reviewIntervalsPresent
                 )
+            } else if output.reviewIntervals.contains(where: { $0.reason == .languageMismatchUnresolved }) {
+                report(
+                    "Transcripción terminada. Algunos tramos salieron en inglés aunque se hablaba español o catalán y la segunda pasada no los mejoró: se conservan y quedan marcados para revisar.",
+                    kind: .reviewIntervalsPresent
+                )
             } else if !output.reviewIntervals.isEmpty {
                 report(
                     "Transcription completed, but some long audio intervals contain no transcript. They are marked for review and must not be treated as complete evidence.",

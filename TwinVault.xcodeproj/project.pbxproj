@@ -42,6 +42,7 @@
 		A10000000000000000000017 /* AppleSpeechTranscriptionProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000020 /* AppleSpeechTranscriptionProvider.swift */; };
 		A10000000000000000000018 /* MultilingualTranscriptSelector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* MultilingualTranscriptSelector.swift */; };
 		A10000000000000000000019 /* WhisperKitSpeechToTextProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* WhisperKitSpeechToTextProvider.swift */; };
+		A100000000000000000000B2 /* TranscriptLanguageMismatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */; };
 		A100000000000000000000AF /* LocalSummaryProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AF /* LocalSummaryProvider.swift */; };
 		A10000000000000000000020 /* WhisperKitSpeechToTextProviderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000023 /* WhisperKitSpeechToTextProviderTests.swift */; };
 		A10000000000000000000021 /* LocalTranscriptionBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000024 /* LocalTranscriptionBenchmarkTests.swift */; };
@@ -88,6 +89,7 @@
 		A100000000000000000000A8 /* HiddenAgendaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A8 /* HiddenAgendaTests.swift */; };
 		A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A9 /* HomeOverviewTests.swift */; };
 		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
+		A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */; };
 		A100000000000000000000B1 /* MeetingSummaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B1 /* MeetingSummaryTests.swift */; };
 		A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AB /* MeetingDeletionTests.swift */; };
 		A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AC /* MeetingTemplateTests.swift */; };
@@ -143,6 +145,7 @@
 		B10000000000000000000020 /* AppleSpeechTranscriptionProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleSpeechTranscriptionProvider.swift; sourceTree = "<group>"; };
 		B10000000000000000000021 /* MultilingualTranscriptSelector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultilingualTranscriptSelector.swift; sourceTree = "<group>"; };
 		B10000000000000000000022 /* WhisperKitSpeechToTextProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhisperKitSpeechToTextProvider.swift; sourceTree = "<group>"; };
+		B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatch.swift; sourceTree = "<group>"; };
 		B100000000000000000000AF /* LocalSummaryProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSummaryProvider.swift; sourceTree = "<group>"; };
 		B10000000000000000000023 /* WhisperKitSpeechToTextProviderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhisperKitSpeechToTextProviderTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000024 /* LocalTranscriptionBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalTranscriptionBenchmarkTests.swift; sourceTree = "<group>"; };
@@ -187,6 +190,7 @@
 		B100000000000000000000A8 /* HiddenAgendaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenAgendaTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000A9 /* HomeOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatchTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B1 /* MeetingSummaryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingSummaryTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AB /* MeetingDeletionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDeletionTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AC /* MeetingTemplateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTemplateTests.swift; sourceTree = "<group>"; };
@@ -313,6 +317,7 @@
 				B10000000000000000000020 /* AppleSpeechTranscriptionProvider.swift */,
 				B10000000000000000000021 /* MultilingualTranscriptSelector.swift */,
 				B10000000000000000000022 /* WhisperKitSpeechToTextProvider.swift */,
+				B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */,
 				B100000000000000000000AF /* LocalSummaryProvider.swift */,
 				B10000000000000000000025 /* LocalSpeechTurnDetector.swift */,
 				B10000000000000000000026 /* ParakeetSpeechToTextProvider.swift */,
@@ -361,6 +366,7 @@
 				B100000000000000000000A8 /* HiddenAgendaTests.swift */,
 				B100000000000000000000A9 /* HomeOverviewTests.swift */,
 				B100000000000000000000AA /* MeetingApprovalTests.swift */,
+				B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */,
 				B100000000000000000000B1 /* MeetingSummaryTests.swift */,
 				B100000000000000000000AB /* MeetingDeletionTests.swift */,
 				B100000000000000000000AC /* MeetingTemplateTests.swift */,
@@ -513,6 +519,7 @@
 				A10000000000000000000017 /* AppleSpeechTranscriptionProvider.swift in Sources */,
 				A10000000000000000000018 /* MultilingualTranscriptSelector.swift in Sources */,
 				A10000000000000000000019 /* WhisperKitSpeechToTextProvider.swift in Sources */,
+				A100000000000000000000B2 /* TranscriptLanguageMismatch.swift in Sources */,
 				A100000000000000000000AF /* LocalSummaryProvider.swift in Sources */,
 				A10000000000000000000022 /* LocalSpeechTurnDetector.swift in Sources */,
 				A10000000000000000000023 /* ParakeetSpeechToTextProvider.swift in Sources */,
@@ -552,6 +559,7 @@
 				A100000000000000000000A8 /* HiddenAgendaTests.swift in Sources */,
 				A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */,
 				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
+				A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */,
 				A100000000000000000000B1 /* MeetingSummaryTests.swift in Sources */,
 				A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */,
 				A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */,

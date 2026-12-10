@@ -299,6 +299,10 @@ struct TranscriptReviewInterval: Identifiable, Codable, Equatable, Sendable {
     enum Reason: String, Codable, Sendable {
         case longUntranscribedInterval
         case regionalLanguageVerificationFailed
+        /// The fast transcript looked like English where the evidence (or the
+        /// rest of the meeting) says Spanish or Catalan, and the forced-language
+        /// second pass gave no text in that language: the original is kept.
+        case languageMismatchUnresolved
     }
 
     let id: UUID

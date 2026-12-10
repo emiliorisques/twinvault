@@ -1609,6 +1609,9 @@ struct MeetingDetailView: View {
                                 case .regionalLanguageVerificationFailed:
                                     Text("Catalan was detected from \(duration(interval.startTime)) to \(duration(interval.endTime)), but the Catalan verification pass returned no replacement. The fast transcript was retained.")
                                         .font(.caption)
+                                case .languageMismatchUnresolved:
+                                    Text("De \(duration(interval.startTime)) a \(duration(interval.endTime)) la transcripción salió en inglés aunque se hablaba español o catalán, y la segunda pasada no dio un texto mejor. Se conserva el original: revísalo.")
+                                        .font(.caption)
                                 }
                             }
                         }
