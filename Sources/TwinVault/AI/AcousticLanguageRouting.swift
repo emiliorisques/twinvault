@@ -423,16 +423,21 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             return try await multilingualProvider.transcribe(request)
         case .fastSpanishEnglish:
             let fastOutput = try await transcribeFast(request)
-            let covered = fastOutput.reviewIntervals.isEmpty
+            // With a regional multilingual engine the gaps are retried one by
+            // one below (Phase 4); otherwise the whole-recording repair.
+            let covered = fastOutput.reviewIntervals.isEmpty || multilingualProvider is any RegionalSpeechToTextProvider
                 ? fastOutput
                 : try await repairFastCoverage(fastOutput, request: request, recording: recording)
-            return try await repairLanguageMismatches(
+            let checked = try await repairLanguageMismatches(
                 covered,
                 fastSegmentIDs: Set(fastOutput.segments.map(\.id)),
                 request: request,
                 recording: recording,
                 observations: observations,
                 handledRegions: []
+            )
+            return try await retryUntranscribedGaps(
+                checked, request: request, recording: recording, observations: observations
             )
         case .hybridCatalanRegions:
             guard let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider else {
@@ -452,13 +457,16 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             )
             // Catalan regions (replaced or failed) were already handled by
             // the Catalan pass; the check covers the rest of the fast text.
-            return try await repairLanguageMismatches(
+            let checked = try await repairLanguageMismatches(
                 hybrid,
                 fastSegmentIDs: Set(fastOutput.segments.map(\.id)),
                 request: request,
                 recording: recording,
                 observations: observations,
                 handledRegions: regions
+            )
+            return try await retryUntranscribedGaps(
+                checked, request: request, recording: recording, observations: observations
             )
         }
     }
@@ -492,15 +500,7 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             excluded: excluded
         )
         guard !ranges.isEmpty else { return output }
-        var retranscribed: [TranscriptSegment]?
-        do {
-            retranscribed = try await regionalProvider.transcribe(request, regions: ranges.map(\.region)).segments
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            try Task.checkCancellation()
-            retranscribed = nil
-        }
+        let retranscribed = try await regionalPass(regionalProvider, request: request, regions: ranges.map(\.region))
         let result = LanguageMismatchRepair.apply(
             ranges: ranges,
             to: output.segments,
@@ -508,18 +508,87 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             meetingID: request.meetingID,
             recordingID: recording.id
         )
-        var engines = output.engines
-        for engine in TranscriptionEngineMetadata.uniqueProviders(from: result.segments)
-        where !engines.contains(where: { $0.providerIdentifier == engine.providerIdentifier }) {
-            engines.append(engine)
-        }
-        let parameters = result.parameters(ranges: ranges)
-        return TranscriptionOutput(
+        return Self.output(
             segments: result.segments,
             reviewIntervals: deduplicatedReviewIntervals(output.reviewIntervals + result.reviewIntervals)
                 .sorted { $0.startTime < $1.startTime },
-            unavailableLocaleIdentifiers: output.unavailableLocaleIdentifiers,
+            replacing: output,
+            parameters: result.parameters(ranges: ranges)
+        )
+    }
+
+    /// The regional multilingual pass shared by the language-mismatch repair
+    /// and the gap retry. Nil when it failed (other than by cancellation).
+    private func regionalPass(
+        _ provider: any RegionalSpeechToTextProvider,
+        request: TranscriptionRequest,
+        regions: [TranscriptionRegion]
+    ) async throws -> [TranscriptSegment]? {
+        try Task.checkCancellation()
+        do {
+            return try await provider.transcribe(request, regions: regions).segments
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
+    /// `previous` with new segments and review intervals; engines of new
+    /// providers are added and every engine gets `parameters`.
+    private static func output(
+        segments: [TranscriptSegment],
+        reviewIntervals: [TranscriptReviewInterval],
+        replacing previous: TranscriptionOutput,
+        parameters: [String: String]
+    ) -> TranscriptionOutput {
+        var engines = previous.engines
+        for engine in TranscriptionEngineMetadata.uniqueProviders(from: segments)
+        where !engines.contains(where: { $0.providerIdentifier == engine.providerIdentifier }) {
+            engines.append(engine)
+        }
+        return TranscriptionOutput(
+            segments: segments,
+            reviewIntervals: reviewIntervals,
+            unavailableLocaleIdentifiers: previous.unavailableLocaleIdentifiers,
             engines: engines.map { $0.adding(parameters: parameters) }
+        )
+    }
+
+    /// Phase 4: retries the fast engine's `longUntranscribedInterval` gaps
+    /// with the regional multilingual pass (±3 s context, the gap's language,
+    /// the request's vocabulary), within `TranscriptGapRetryPlanner`'s caps.
+    /// A gap is filled only by non-empty, non-hallucinated text in its
+    /// language; otherwise its review interval stays.
+    private func retryUntranscribedGaps(
+        _ output: TranscriptionOutput,
+        request: TranscriptionRequest,
+        recording: AudioRecordingReference,
+        observations: [AcousticLanguageObservation]
+    ) async throws -> TranscriptionOutput {
+        guard let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider else {
+            return output
+        }
+        let fallback = request.localeIdentifiers.first.map(LanguageMismatchDetector.code) ?? "es"
+        let plan = TranscriptGapRetryPlanner.plan(
+            reviewIntervals: output.reviewIntervals.filter { $0.sourceRecordingID == recording.id },
+            observations: observations,
+            fallbackLanguage: fallback
+        )
+        guard !plan.gaps.isEmpty else { return output }
+        let retranscribed = try await regionalPass(regionalProvider, request: request, regions: plan.gaps.map(\.region))
+        let result = TranscriptGapRetry.apply(
+            plan: plan,
+            segments: output.segments,
+            reviewIntervals: output.reviewIntervals,
+            retranscribed: retranscribed
+        )
+        return Self.output(
+            segments: result.segments,
+            reviewIntervals: result.reviewIntervals,
+            replacing: output,
+            parameters: result.parameters(plan: plan)
         )
     }
 
