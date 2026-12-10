@@ -1,0 +1,245 @@
+import SwiftUI
+
+/// «Resumen» of a recorded meeting: the local summary draft (minutes, the
+/// summary for Company OS and commitments with their quotes), which the owner
+/// reads, corrects and signs with «Dar por buena». Imported meetings keep
+/// their own view (`ImportedMeetingDetailView`).
+struct MeetingSummarySection: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+    @State private var editing = false
+    @State private var minutesText = ""
+    @State private var coreText = ""
+    @State private var confirmingRegenerate = false
+
+    private var isSummarizing: Bool { model.activeWork(for: meeting.id) == .summarizing }
+    private var canGenerate: Bool {
+        model.summaryProvider != nil && !meeting.transcriptSegments.isEmpty
+            && model.activeWork(for: meeting.id) == nil && meeting.status == .completed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if isSummarizing {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Generando el resumen en este Mac con \(model.summaryProvider?.displayName ?? "el modelo local")…")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if model.summaryTaskMeetingID == meeting.id {
+                        Button("Cancelar", role: .cancel) { model.cancelSummaryGeneration() }
+                    }
+                }
+            }
+            if let draft = meeting.summaryDraft {
+                if editing {
+                    editor(draft)
+                } else {
+                    content(draft)
+                }
+            } else if !isSummarizing {
+                Text(meeting.transcriptSegments.isEmpty
+                     ? "Cuando haya transcripción, un modelo de este Mac escribirá aquí el acta y el resumen."
+                     : "Aún no hay resumen de esta reunión.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        .onChange(of: meeting.id) { editing = false }
+        .confirmationDialog(
+            "¿Regenerar el resumen?",
+            isPresented: $confirmingRegenerate,
+            titleVisibility: .visible
+        ) {
+            Button("Regenerar", role: .destructive) { model.startSummaryGeneration(meetingID: meeting.id) }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Se sustituye el borrador actual, también tus cambios. Si ya la diste por buena, tendrás que volver a hacerlo.")
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("Resumen").font(.title2.bold())
+            if let draft = meeting.summaryDraft {
+                statusBadge
+                Text(generatedLine(draft)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let draft = meeting.summaryDraft, !editing {
+                Button("Editar", systemImage: "pencil") {
+                    minutesText = draft.minutes
+                    coreText = draft.coreSummary
+                    editing = true
+                }
+                .disabled(isSummarizing)
+                Button("Regenerar", systemImage: "arrow.clockwise") { confirmingRegenerate = true }
+                    .disabled(!canGenerate)
+                    .help(generateHelp)
+            } else if meeting.summaryDraft == nil {
+                Button("Generar resumen", systemImage: "text.badge.star") {
+                    model.startSummaryGeneration(meetingID: meeting.id)
+                }
+                .disabled(!canGenerate)
+                .help(generateHelp)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if case .approved = meeting.approvalState {
+            badge("Firmado al darla por buena", color: .green)
+        } else {
+            badge("Borrador sin revisar", color: .orange)
+        }
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+            .foregroundStyle(color)
+    }
+
+    private func generatedLine(_ draft: MeetingSummaryDraft) -> String {
+        var text = "Generado por \(draft.generatedBy.model) (\(draft.generatedBy.provider)) · "
+            + draft.generatedAt.formatted(date: .abbreviated, time: .shortened)
+        if draft.editedByOwner { text += " · editado por ti" }
+        return text
+    }
+
+    private var generateHelp: String {
+        if model.summaryProvider == nil { return "No hay ningún modelo local configurado." }
+        if meeting.transcriptSegments.isEmpty { return "Primero hace falta la transcripción." }
+        if model.activeWork(for: meeting.id) != nil { return "Espera a que termine lo que se está haciendo con esta reunión." }
+        return "Lo escribe \(model.summaryProvider?.displayName ?? "un modelo local") en este Mac. Nada sale del Mac."
+    }
+
+    // MARK: Reading
+
+    @ViewBuilder
+    private func content(_ draft: MeetingSummaryDraft) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Para Company OS").font(.headline)
+            Text(draft.coreSummary.isEmpty ? "Vacío: edítalo antes de darla por buena." : draft.coreSummary)
+                .foregroundStyle(draft.coreSummary.isEmpty ? .orange : .primary)
+                .textSelection(.enabled)
+            coreCounter(draft.coreSummary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Acta").font(.headline)
+            if draft.minutes.isEmpty {
+                Text("El modelo no escribió acta.").foregroundStyle(.secondary)
+            } else {
+                MarkdownBlocksView(markdown: draft.minutes)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Compromisos").font(.headline)
+            if draft.commitments.isEmpty {
+                Text("Ninguno con cita literal en la transcripción.").foregroundStyle(.secondary)
+            }
+            ForEach(draft.commitments) { commitment in
+                commitmentRow(commitment)
+            }
+            if draft.discardedCommitmentCount > 0 {
+                Label(
+                    draft.discardedCommitmentCount == 1
+                        ? "Se descartó 1 compromiso: su cita no aparece tal cual en la transcripción."
+                        : "Se descartaron \(draft.discardedCommitmentCount) compromisos: su cita no aparece tal cual en la transcripción.",
+                    systemImage: "line.3.horizontal.decrease.circle"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func commitmentRow(_ commitment: MeetingSummaryCommitment) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(commitment.owner): \(commitment.what)").fontWeight(.medium)
+                if let due = commitment.due { Text("Plazo: \(due)").font(.caption) }
+                Text(quoteLine(commitment))
+                    .font(.caption)
+                    .italic()
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Spacer()
+            Button(role: .destructive) {
+                Task { await model.removeSummaryCommitment(meetingID: meeting.id, commitmentID: commitment.id) }
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .disabled(isSummarizing)
+            .help("Quitar este compromiso del resumen")
+        }
+    }
+
+    private func quoteLine(_ commitment: MeetingSummaryCommitment) -> String {
+        let time = commitment.quoteStartTime.map { "[\(MeetingSummaryTranscriptBuilder.timestamp($0))] " } ?? ""
+        return "\(time)«\(commitment.quote)»"
+    }
+
+    private func coreCounter(_ text: String) -> some View {
+        let lines = CoreSummaryLimits.lines(of: text).count
+        let characters = CoreSummaryLimits.characterCount(text)
+        let violation = CoreSummaryLimits.violation(in: text)
+        return Text("\(lines) de 1–6 líneas · \(characters) de \(CoreSummaryLimits.maximumCharacters) caracteres"
+                    + (violation.map { " · \($0.localizedDescription)" } ?? ""))
+            .font(.caption)
+            .foregroundStyle(violation == nil ? Color.secondary : Color.red)
+    }
+
+    // MARK: Editing
+
+    @ViewBuilder
+    private func editor(_ draft: MeetingSummaryDraft) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Para Company OS").font(.headline)
+            TextEditor(text: $coreText)
+                .font(.body)
+                .frame(minHeight: 90)
+                .border(.quaternary)
+            coreCounter(coreText)
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Acta (Markdown)").font(.headline)
+            TextEditor(text: $minutesText)
+                .font(.body.monospaced())
+                .frame(minHeight: 260)
+                .border(.quaternary)
+        }
+        HStack {
+            Text("Los compromisos se quitan con la papelera; no se editan para que su cita siga siendo literal.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Cancelar", role: .cancel) { editing = false }
+            Button("Guardar") {
+                Task {
+                    if await model.updateSummary(meetingID: meeting.id, minutes: minutesText, coreSummary: coreText) {
+                        editing = false
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(CoreSummaryLimits.violation(in: coreText) != nil)
+        }
+    }
+}

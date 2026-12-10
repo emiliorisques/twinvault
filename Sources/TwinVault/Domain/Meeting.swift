@@ -40,6 +40,9 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     var attendeeEmails: [String]
     /// «Dar por buena» (see `MeetingApproval`). Nil until the owner approves.
     var approval: MeetingApproval?
+    /// Local summary draft (see `MeetingSummaryDraft`). Nil until a local
+    /// model writes one; old payloads decode without it.
+    var summaryDraft: MeetingSummaryDraft?
     var processingState: MeetingProcessingState?
     var status: Status
     let createdAt: Date
@@ -74,6 +77,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         contextTerms: [String] = [],
         attendeeEmails: [String] = [],
         approval: MeetingApproval? = nil,
+        summaryDraft: MeetingSummaryDraft? = nil,
         processingState: MeetingProcessingState? = nil,
         status: Status = .recording, createdAt: Date = .now,
         updatedAt: Date = .now, importedSource: ImportedMeetingSource? = nil
@@ -106,6 +110,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.contextTerms = contextTerms
         self.attendeeEmails = attendeeEmails
         self.approval = approval
+        self.summaryDraft = summaryDraft
         self.processingState = processingState
         self.status = status
         self.createdAt = createdAt
@@ -135,7 +140,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case transcriptionLocaleIdentifiers
         case requestedSystemAudioCapture, audioCaptureIssues
         case evidenceRepairRecords
-        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, approval, processingState
+        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, approval, summaryDraft, processingState
         case status, createdAt, updatedAt
     }
 
@@ -220,6 +225,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         contextTerms = try container.decodeIfPresent([String].self, forKey: .contextTerms) ?? []
         attendeeEmails = try container.decodeIfPresent([String].self, forKey: .attendeeEmails) ?? []
         approval = try container.decodeIfPresent(MeetingApproval.self, forKey: .approval)
+        summaryDraft = try container.decodeIfPresent(MeetingSummaryDraft.self, forKey: .summaryDraft)
         processingState = try container.decodeIfPresent(
             MeetingProcessingState.self,
             forKey: .processingState
@@ -260,6 +266,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(contextTerms, forKey: .contextTerms)
         if !attendeeEmails.isEmpty { try container.encode(attendeeEmails, forKey: .attendeeEmails) }
         try container.encodeIfPresent(approval, forKey: .approval)
+        try container.encodeIfPresent(summaryDraft, forKey: .summaryDraft)
         try container.encodeIfPresent(processingState, forKey: .processingState)
         try container.encode(status, forKey: .status)
         try container.encode(createdAt, forKey: .createdAt)
@@ -419,7 +426,8 @@ extension Meeting {
     /// Deterministic fingerprint of what the owner reviews: title, notes,
     /// transcript text, the speaker each segment visibly shows (resolved from
     /// diarization turns and merges, not the turns' random ids), corrections,
-    /// speaker names and processing warnings. Certification, version status, audio repairs and
+    /// speaker names, processing warnings and, when there is one, the summary
+    /// draft's minutes. Certification, version status, audio repairs and
     /// `updatedAt` are deliberately left out, so technical changes do not send
     /// a reviewed meeting back to «Pendiente de revisar».
     var reviewableContentFingerprint: String {
@@ -433,6 +441,10 @@ extension Meeting {
             let speakerPersons: [MeetingSpeakerPersonAssignment]
             let warnings: [MeetingProcessingWarning]
             let visibleSpeakers: [VisibleSpeaker]
+            /// The summary draft's minutes. Optional and encoded only when
+            /// present, so a meeting without a summary keeps exactly the
+            /// fingerprint it had before summaries existed.
+            let summaryMinutes: String?
         }
         struct VisibleSpeaker: Encodable {
             let segmentID: UUID
@@ -457,7 +469,8 @@ extension Meeting {
             title: title, notes: notes, segments: transcriptSegments, corrections: transcriptCorrections,
             clusterCorrections: speakerClusterCorrections, speakerLabels: speakerLabels,
             speakerPersons: speakerPersonAssignments, warnings: warnings,
-            visibleSpeakers: visibleSpeakers
+            visibleSpeakers: visibleSpeakers,
+            summaryMinutes: summaryDraft?.minutes
         ))) ?? Data()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -468,7 +481,8 @@ extension Meeting {
     /// reviewable content (`reviewableContentFingerprint`, which the Home list
     /// keeps using on its own) plus the attendee e-mails (normalised, unique,
     /// sorted), the confirmed participants, the planned attendees and which
-    /// person each detected speaker was assigned to.
+    /// person each detected speaker was assigned to and, when there is a
+    /// summary draft, its Core summary, commitments and generating model.
     ///
     /// For those added fields, ids, confirmation times and list order are
     /// left out: re-linking the same person or reordering e-mails is not a
@@ -490,6 +504,21 @@ extension Meeting {
             let participants: [Participant]
             let plannedAttendeePersonIDs: [String]
             let speakerPersons: [SpeakerPerson]
+            /// Present only when the meeting has a summary draft; omitted from
+            /// the JSON otherwise, so older fingerprints do not change.
+            let summary: Summary?
+        }
+        struct Summary: Encodable {
+            let coreSummary: String
+            let commitments: [Commitment]
+            let generatedBy: MeetingSummaryGenerator
+        }
+        struct Commitment: Encodable {
+            let owner: String
+            let what: String
+            let due: String?
+            let quote: String
+            let quoteStartTime: TimeInterval?
         }
         struct Participant: Encodable, Comparable {
             let personID: String
@@ -526,7 +555,19 @@ extension Meeting {
                     personID: personByParticipant[$0.meetingParticipantID]?.uuidString.lowercased(),
                     basis: $0.basis.rawValue
                 )
-            }.sorted()
+            }.sorted(),
+            summary: summaryDraft.map { draft in
+                Summary(
+                    coreSummary: draft.coreSummary,
+                    commitments: draft.commitments.map {
+                        Commitment(
+                            owner: $0.owner, what: $0.what, due: $0.due,
+                            quote: $0.quote, quoteStartTime: $0.quoteStartTime
+                        )
+                    },
+                    generatedBy: draft.generatedBy
+                )
+            }
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

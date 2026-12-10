@@ -30,19 +30,24 @@ struct MeetingApproval: Codable, Equatable, Sendable {
     let payloadFingerprint: String?
     var coreDelivery: CoreDelivery
     var sentToCoreAt: Date?
+    /// D2: the owner ticked «Avisé de que se grababa» when approving. Nil in
+    /// approvals saved before the checkbox existed.
+    let recordingNotified: Bool?
 
     init(
         approvedAt: Date,
         contentFingerprint: String,
         payloadFingerprint: String?,
         coreDelivery: CoreDelivery = .pending,
-        sentToCoreAt: Date? = nil
+        sentToCoreAt: Date? = nil,
+        recordingNotified: Bool? = nil
     ) {
         self.approvedAt = approvedAt
         self.contentFingerprint = contentFingerprint
         self.payloadFingerprint = payloadFingerprint
         self.coreDelivery = coreDelivery
         self.sentToCoreAt = sentToCoreAt
+        self.recordingNotified = recordingNotified
     }
 }
 
@@ -57,6 +62,8 @@ enum MeetingApprovalError: Error, Equatable, LocalizedError {
     case shownTranscriptNotCertified(segmentID: UUID)
     /// Something else is changing the meeting right now (AppModel only).
     case meetingBusy
+    /// The summary draft cannot be signed as it is.
+    case summaryNotSignable(MeetingSummaryIssue)
 
     var errorDescription: String? {
         switch self {
@@ -70,6 +77,8 @@ enum MeetingApprovalError: Error, Equatable, LocalizedError {
             "No se ha dado por buena: parte de la transcripción visible no pertenece a una versión certificable. Vuelve a transcribir la reunión."
         case .meetingBusy:
             "Espera a que termine lo que se está haciendo con esta reunión antes de darla por buena."
+        case let .summaryNotSignable(issue):
+            "No se ha dado por buena: \(issue.localizedDescription)"
         }
     }
 }
@@ -134,8 +143,14 @@ extension Meeting {
     /// (data from before versioning) are first preserved as version 1 so they
     /// can be certified too.
     @discardableResult
-    mutating func approve(at date: Date = .now) throws -> MeetingApproval {
+    mutating func approve(at date: Date = .now, recordingNotified: Bool? = nil) throws -> MeetingApproval {
         guard canBeApproved else { throw MeetingApprovalError.notApprovable }
+        // The summary draft, when there is one, is signed with the meeting:
+        // its Core summary must fit Core's limits and every commitment quote
+        // must be in the transcript about to be certified.
+        if let issue = summaryDraft?.approvalIssue(in: self) {
+            throw MeetingApprovalError.summaryNotSignable(issue)
+        }
         var candidate = self
         for recording in candidate.audioRecordings
         where candidate.transcriptSegments.contains(where: { $0.sourceRecordingID == recording.id }) {
@@ -197,7 +212,8 @@ extension Meeting {
         let approval = MeetingApproval(
             approvedAt: date,
             contentFingerprint: candidate.reviewableContentFingerprint,
-            payloadFingerprint: candidate.publishablePayloadFingerprint
+            payloadFingerprint: candidate.publishablePayloadFingerprint,
+            recordingNotified: recordingNotified
         )
         candidate.approval = approval
         candidate.updatedAt = date

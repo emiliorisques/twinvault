@@ -77,6 +77,9 @@ struct TwinVaultApplication: App {
                 diarizationProvider: diarization
             )
             appModel.automaticProcessingEnabled = true
+            // Local summary draft with Ollama on this Mac (loopback only);
+            // model name from UserDefaults «summaryModelName».
+            appModel.summaryProvider = OllamaSummaryProvider.fromUserDefaults()
             appModel.calendarContextProvider = EventKitCalendarContextProvider()
             appModel.vaultPaths = paths
             appModel.liveLanguageAnalysis = LocalLiveLanguageAnalysisService(

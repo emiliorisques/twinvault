@@ -588,6 +588,12 @@ struct MeetingActivityBanner: View {
             row(fraction: nil, text: "Borrando la reunión…", cancel: nil)
         case .evidenceMaintenance:
             row(fraction: nil, text: "Revisando el audio guardado…", cancel: nil)
+        case .summarizing:
+            row(
+                fraction: nil,
+                text: "Generando el resumen en este Mac…",
+                cancel: model.summaryTaskMeetingID == meeting.id ? { model.cancelSummaryGeneration() } : nil
+            )
         }
     }
 
@@ -733,6 +739,8 @@ struct RecordingView: View {
 struct MeetingApprovalBar: View {
     @Environment(AppModel.self) private var model
     let meeting: Meeting
+    /// D2: «Avisé de que se grababa». Off by default; stored with the approval.
+    @State private var recordingNotified = false
 
     var body: some View {
         switch meeting.approvalState {
@@ -746,6 +754,11 @@ struct MeetingApprovalBar: View {
                      : "Lista para Company OS: se enviará sola cuando la conexión con Core esté activa")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if approval.recordingNotified == true {
+                    Label("Avisaste de que se grababa", systemImage: "checkmark.square")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         case .changedAfterApproval:
             row(
@@ -771,8 +784,12 @@ struct MeetingApprovalBar: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
+            Toggle("Avisé de que se grababa", isOn: $recordingNotified)
+                .toggleStyle(.checkbox)
+                .help("Márcalo si avisaste a los asistentes de que la reunión se grababa. Se guarda con la aprobación.")
             Button("Dar por buena", systemImage: "checkmark.seal") {
-                Task { await model.approveMeeting(meetingID: meeting.id) }
+                let notified = recordingNotified
+                Task { await model.approveMeeting(meetingID: meeting.id, recordingNotified: notified) }
             }
             .buttonStyle(.borderedProminent)
             .disabled(!model.canApproveMeeting(meeting.id))
@@ -1033,6 +1050,7 @@ struct MeetingDetailView: View {
                     ScriptProgressSummary(progress: progress)
                 }
                 SpeakerNameProposalsView(meeting: meeting)
+                MeetingSummarySection(meeting: meeting)
                 LabeledContent("Inicio", value: meeting.startDate.formatted(date: .long, time: .shortened))
                 LabeledContent("Duración", value: duration(meeting.duration))
                 LabeledContent(

@@ -25,6 +25,8 @@ enum MeetingActiveWork: Equatable {
     case diarizing(DiarizationActivity?)
     /// Historical audio metadata being completed or repaired.
     case evidenceMaintenance
+    /// A local model is writing the summary draft.
+    case summarizing
 }
 
 enum TranscriptionCommitError: Error, LocalizedError {
@@ -405,6 +407,14 @@ final class AppModel {
     /// Step A: read-only local calendar context for vocabulary and attendees.
     var calendarContextProvider: any CalendarContextProviding = NoCalendarContextProvider()
     private(set) var processingMeetingID: UUID?
+    /// Local model that writes the summary draft (Phase 1, 10 Dec). Nil: no
+    /// summary is generated. The app composition sets the Ollama provider.
+    var summaryProvider: (any LocalSummaryProvider)?
+    /// Meeting whose summary draft is being written right now.
+    private(set) var summarizingMeetingID: UUID?
+    /// «Generar resumen» started from the meeting page.
+    private var summaryTask: Task<Void, Never>?
+    private(set) var summaryTaskMeetingID: UUID?
     /// Step A: outcome of loading local models while recording (nil = not attempted).
     private(set) var modelPreparation: ModelPreparationResult?
     private var modelWarmUpTask: Task<Void, Never>?
@@ -1202,14 +1212,14 @@ final class AppModel {
     /// on the meeting: recording, deletion, automatic processing, manual
     /// transcription or diarization, evidence repair (`activeWork(for:)`).
     @discardableResult
-    func approveMeeting(meetingID: UUID) async -> Bool {
+    func approveMeeting(meetingID: UUID, recordingNotified: Bool? = nil) async -> Bool {
         guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
         guard activeWork(for: meetingID) == nil else {
             errorMessage = MeetingApprovalError.meetingBusy.localizedDescription
             return false
         }
         do {
-            try meeting.approve()
+            try meeting.approve(recordingNotified: recordingNotified)
             try await persistMeeting(meeting)
             await load()
             return true
@@ -1258,6 +1268,7 @@ final class AppModel {
     /// meeting, ignoring recording and deletion.
     private func workInProgress(on meetingID: UUID) -> MeetingActiveWork? {
         if processingMeetingID == meetingID { return .automaticProcessing }
+        if summarizingMeetingID == meetingID || summaryTaskMeetingID == meetingID { return .summarizing }
         if let activity = transcriptionActivity, activity.meetingID == meetingID {
             return .transcribing(activity)
         }
@@ -1280,7 +1291,7 @@ final class AppModel {
     func canDeleteMeeting(_ meetingID: UUID) -> Bool {
         switch activeWork(for: meetingID) {
         case .recording, .deleting, .evidenceMaintenance: false
-        case .none, .automaticProcessing, .transcribing, .diarizing: true
+        case .none, .automaticProcessing, .transcribing, .diarizing, .summarizing: true
         }
     }
 
@@ -1299,6 +1310,10 @@ final class AppModel {
             pending.append(task)
         }
         if diarizationTaskMeetingID == meetingID, let task = diarizationTask {
+            task.cancel()
+            pending.append(task)
+        }
+        if summaryTaskMeetingID == meetingID, let task = summaryTask {
             task.cancel()
             pending.append(task)
         }
@@ -2566,11 +2581,24 @@ final class AppModel {
         }
     }
 
+    /// The automatic chain, then the summary draft. The meeting is already
+    /// «Lista para revisar» while the summary is written; a summary failure
+    /// only adds a warning (`generateSummary(meetingID:automatic:)`).
     func runAutomaticProcessing(meetingID: UUID) async {
+        guard await runAutomaticProcessingChain(meetingID: meetingID) else { return }
+        guard summaryProvider != nil, !Task.isCancelled,
+              let meeting = meetings.first(where: { $0.id == meetingID }),
+              meeting.summaryDraft == nil, !meeting.transcriptSegments.isEmpty else { return }
+        await generateSummary(meetingID: meetingID, automatic: true)
+    }
+
+    /// Returns true when the meeting reached «Lista para revisar».
+    @discardableResult
+    private func runAutomaticProcessingChain(meetingID: UUID) async -> Bool {
         guard processingMeetingID == nil, transcriptionActivity == nil,
               diarizationActivity == nil, !deletingMeetingIDs.contains(meetingID),
               let meeting = meetings.first(where: { $0.id == meetingID }),
-              Self.isEligibleForAutomaticProcessing(meeting) else { return }
+              Self.isEligibleForAutomaticProcessing(meeting) else { return false }
         processingMeetingID = meetingID
         processingWarnings = []
         if let diarizer = diarizationProvider as? any ModelPreparing,
@@ -2612,7 +2640,7 @@ final class AppModel {
                 }
             } catch is CancellationError {
                 await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
-                return
+                return false
             } catch {
                 report(error.localizedDescription, kind: .stageFailed)
                 continue
@@ -2622,7 +2650,7 @@ final class AppModel {
             transcribingMeetingID = nil
             if Task.isCancelled {
                 await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
-                return
+                return false
             }
         }
 
@@ -2640,7 +2668,7 @@ final class AppModel {
                 await diarizeRecording(meetingID: meetingID, recordingID: recording.id)
                 if Task.isCancelled {
                     await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
-                    return
+                    return false
                 }
             }
         } else if diarizationProvider == nil,
@@ -2654,6 +2682,7 @@ final class AppModel {
             .readyForReview(warnings: processingWarnings ?? []),
             meetingID: meetingID
         )
+        return true
     }
 
     /// Display-only suggestions; confirming one uses `linkSpeakerToPerson`.
@@ -2671,6 +2700,139 @@ final class AppModel {
             attendeeNames: names,
             contextTerms: meeting.contextTerms
         )
+    }
+
+    // MARK: - Local summary draft
+
+    /// «Generar resumen» / «Regenerar» from the meeting page. Runs in the
+    /// background; approval waits until it ends (`activeWork`).
+    func startSummaryGeneration(meetingID: UUID) {
+        guard summaryProvider != nil else {
+            errorMessage = "No hay ningún modelo local configurado para generar el resumen."
+            return
+        }
+        guard summaryTask == nil, summarizingMeetingID == nil else {
+            errorMessage = "Ya se está generando otro resumen. Espera a que termine."
+            return
+        }
+        guard activeWork(for: meetingID) == nil else {
+            errorMessage = "Espera a que termine lo que se está haciendo con esta reunión."
+            return
+        }
+        summaryTaskMeetingID = meetingID
+        summaryTask = Task { @MainActor [weak self] in
+            defer {
+                self?.summaryTask = nil
+                self?.summaryTaskMeetingID = nil
+            }
+            await self?.generateSummary(meetingID: meetingID, automatic: false)
+        }
+    }
+
+    func cancelSummaryGeneration() {
+        summaryTask?.cancel()
+    }
+
+    /// Writes the summary draft with the local model and saves it with the
+    /// meeting. Never blocks the pipeline: when it fails inside the automatic
+    /// chain the meeting stays «Lista para revisar» with a visible warning
+    /// and «Generar resumen» on its page; a manual run reports the error.
+    /// Returns whether a draft was saved.
+    @discardableResult
+    func generateSummary(meetingID: UUID, automatic: Bool) async -> Bool {
+        guard let provider = summaryProvider,
+              let meeting = meetings.first(where: { $0.id == meetingID }),
+              meeting.importedSource == nil, summarizingMeetingID == nil else { return false }
+        summarizingMeetingID = meetingID
+        defer { summarizingMeetingID = nil }
+        let names = Dictionary(persons.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        let request = MeetingSummaryRequest(
+            title: meeting.title,
+            date: meeting.startDate,
+            attendeeNames: meeting.plannedAttendeePersonIDs.compactMap { names[$0] },
+            transcript: MeetingSummaryTranscriptBuilder.transcript(for: meeting, personNames: names)
+        )
+        do {
+            let result = try await provider.generateSummary(request)
+            try Task.checkCancellation()
+            let parsed = try MeetingSummaryResponseParser.parse(result.rawResponse)
+            let generatedAt = Date.now
+            try await updateMeeting(meetingID) { current in
+                // Quotes are checked against the transcript as it is now.
+                current.summaryDraft = MeetingSummaryDraft.make(
+                    from: parsed, meeting: current, generatedBy: result.generatedBy, at: generatedAt
+                )
+                if case var .readyForReview(warnings) = current.processingState {
+                    warnings.removeAll { $0.kind == .summaryUnavailable }
+                    current.processingState = .readyForReview(warnings: warnings)
+                }
+                current.updatedAt = generatedAt
+            }
+            await load()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            if Task.isCancelled { return false }
+            let reason = error.localizedDescription
+            guard automatic else {
+                errorMessage = "No se pudo generar el resumen. \(reason)"
+                return false
+            }
+            let warning = MeetingProcessingWarning(
+                kind: .summaryUnavailable,
+                stage: nil,
+                message: "No se pudo generar el resumen local. \(reason) Pulsa «Generar resumen» en la reunión para intentarlo de nuevo."
+            )
+            do {
+                try await updateMeeting(meetingID) { current in
+                    guard case var .readyForReview(warnings) = current.processingState else { return }
+                    warnings.removeAll { $0.kind == .summaryUnavailable }
+                    warnings.append(warning)
+                    current.processingState = .readyForReview(warnings: warnings)
+                    current.updatedAt = .now
+                }
+                await load()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return false
+        }
+    }
+
+    /// The owner's edit of the minutes and the Core summary. Returns whether
+    /// it was saved; a Core summary outside Core's limits is refused.
+    @discardableResult
+    func updateSummary(meetingID: UUID, minutes: String, coreSummary: String) async -> Bool {
+        guard workInProgress(on: meetingID) == nil else {
+            errorMessage = "Espera a que termine lo que se está haciendo con esta reunión."
+            return false
+        }
+        do {
+            try await updateMeeting(meetingID) { meeting in
+                try meeting.editSummary(minutes: minutes, coreSummary: coreSummary)
+            }
+            await load()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeSummaryCommitment(meetingID: UUID, commitmentID: UUID) async {
+        guard workInProgress(on: meetingID) == nil else {
+            errorMessage = "Espera a que termine lo que se está haciendo con esta reunión."
+            return
+        }
+        do {
+            try await updateMeeting(meetingID) { meeting in
+                meeting.removeSummaryCommitment(id: commitmentID)
+            }
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func setProcessingState(_ state: MeetingProcessingState, meetingID: UUID) async {

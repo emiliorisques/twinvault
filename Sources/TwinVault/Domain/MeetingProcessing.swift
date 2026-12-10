@@ -18,6 +18,8 @@ struct MeetingProcessingWarning: Codable, Equatable, Sendable {
         case reviewIntervalsPresent
         case stageFailed
         case diarizationUnavailable
+        /// The local summary could not be written; «Generar resumen» retries.
+        case summaryUnavailable
         case other
     }
 
