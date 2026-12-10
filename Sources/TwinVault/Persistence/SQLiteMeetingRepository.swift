@@ -986,12 +986,20 @@ extension SQLiteMeetingRepository: VoiceprintStore {
         return result
     }
 
-    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws {
+    /// The insert only happens if the source meeting still exists (or the
+    /// voiceprint has none), in the same statement and transaction: a
+    /// deletion that finished while the caller was between its steps cannot
+    /// be undone by a late insert.
+    @discardableResult
+    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
         try await prepareIfNeeded()
+        var result = VoiceDataWriteResult.saved
         try transaction {
             let insert = try prepare("""
                 INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id,
-                    source_recording_id, source_temporary_speaker_id) VALUES(?, ?, ?, ?, ?, ?, ?)
+                    source_recording_id, source_temporary_speaker_id)
+                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM meetings WHERE id = ?5)
                 """)
             defer { sqlite3_finalize(insert) }
             bind(voiceprint.id.uuidString, to: 1, in: insert)
@@ -1002,6 +1010,10 @@ extension SQLiteMeetingRepository: VoiceprintStore {
             bindOptional(voiceprint.sourceRecordingID?.uuidString, to: 6, in: insert)
             bindOptional(voiceprint.sourceTemporarySpeakerID, to: 7, in: insert)
             try stepDone(insert)
+            guard sqlite3_changes(database) > 0 else {
+                result = .sourceMeetingGone
+                return
+            }
             // Keep the newest `cap` of this person.
             let prune = try prepare("""
                 DELETE FROM voiceprints WHERE person_id = ?1 AND id NOT IN (
@@ -1013,6 +1025,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
             sqlite3_bind_int(prune, 2, Int32(max(1, cap)))
             try stepDone(prune)
         }
+        return result
     }
 
     func deleteVoiceprints(personID: UUID) async throws {
@@ -1057,13 +1070,24 @@ extension SQLiteMeetingRepository: VoiceprintStore {
         return result
     }
 
+    /// Nothing is written when the meeting no longer exists (checked in
+    /// the same transaction; the foreign key would refuse it anyway).
+    @discardableResult
     func replaceMeetingVoiceEmbeddings(
         meetingID: UUID,
         sourceRecordingID: UUID,
         with embeddings: [MeetingVoiceEmbedding]
-    ) async throws {
+    ) async throws -> VoiceDataWriteResult {
         try await prepareIfNeeded()
+        var result = VoiceDataWriteResult.saved
         try transaction {
+            let exists = try prepare("SELECT 1 FROM meetings WHERE id = ?")
+            defer { sqlite3_finalize(exists) }
+            bind(meetingID.uuidString, to: 1, in: exists)
+            guard try stepHasRow(exists) else {
+                result = .sourceMeetingGone
+                return
+            }
             let delete = try prepare("""
                 DELETE FROM meeting_voice_embeddings WHERE meeting_id = ? AND source_recording_id = ?
                 """)
@@ -1085,6 +1109,7 @@ extension SQLiteMeetingRepository: VoiceprintStore {
                 try stepDone(insert)
             }
         }
+        return result
     }
 
     private func bindOptional(_ value: String?, to index: Int32, in statement: OpaquePointer?) {

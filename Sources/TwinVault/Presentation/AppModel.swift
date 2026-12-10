@@ -989,13 +989,16 @@ final class AppModel {
             try await store.deleteVoiceprints(
                 meetingID: meetingID, sourceRecordingID: sourceRecordingID, temporarySpeakerID: canonical
             )
-            try await store.addVoiceprint(
+            let result = try await store.addVoiceprint(
                 Voiceprint(
                     personID: personID, vector: embedding.vector, sourceMeetingID: meetingID,
                     sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical
                 ),
                 cap: VoiceIdentityPolicy.maximumVoiceprintsPerPerson
             )
+            // The meeting was deleted meanwhile: nothing was stored and
+            // nothing is shown as saved.
+            guard result == .saved else { return }
             voiceprints = try await store.voiceprints()
         } catch {
             errorMessage = "El nombre se ha guardado, pero no la huella de voz. \(error.localizedDescription)"
@@ -2604,7 +2607,7 @@ final class AppModel {
             // The new run's voices replace the old ones (also when this
             // provider gives no embeddings). Never blocks the diarization.
             if let store = voiceprintStore {
-                try? await store.replaceMeetingVoiceEmbeddings(
+                _ = try? await store.replaceMeetingVoiceEmbeddings(
                     meetingID: meetingID, sourceRecordingID: recordingID, with: voiceEmbeddings ?? []
                 )
                 meetingVoiceEmbeddings[meetingID] = try? await store.meetingVoiceEmbeddings(meetingID: meetingID)

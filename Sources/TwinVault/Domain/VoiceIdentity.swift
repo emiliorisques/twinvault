@@ -106,35 +106,74 @@ struct MeetingVoiceEmbedding: Equatable, Sendable {
     let speechDuration: TimeInterval
 }
 
+/// What a voiceprint or embedding write did.
+enum VoiceDataWriteResult: Equatable, Sendable {
+    case saved
+    /// The source meeting no longer exists (deleted meanwhile): nothing
+    /// was written, so no biometric data outlives its meeting.
+    case sourceMeetingGone
+}
+
 /// Local storage of voiceprints and meeting voice embeddings.
 protocol VoiceprintStore: Sendable {
     func voiceprints() async throws -> [Voiceprint]
-    /// Adds and keeps only the newest `cap` voiceprints of that person.
-    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws
+    /// Adds and keeps only the newest `cap` voiceprints of that person. A
+    /// voiceprint whose source meeting no longer exists is not written
+    /// (checked in the same step as the insert); one with no source meeting
+    /// always is.
+    @discardableResult
+    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult
     func deleteVoiceprints(personID: UUID) async throws
     /// Removes voiceprints taken from one voice (when its name is removed).
     func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws
     func meetingVoiceEmbeddings(meetingID: UUID) async throws -> [MeetingVoiceEmbedding]
-    /// Replaces one recording's embeddings (a new diarization run).
+    /// Replaces one recording's embeddings (a new diarization run); nothing
+    /// is written when the meeting no longer exists.
+    @discardableResult
     func replaceMeetingVoiceEmbeddings(
         meetingID: UUID,
         sourceRecordingID: UUID,
         with embeddings: [MeetingVoiceEmbedding]
-    ) async throws
+    ) async throws -> VoiceDataWriteResult
 }
 
 actor InMemoryVoiceprintStore: VoiceprintStore {
     private var prints: [Voiceprint] = []
     private var embeddings: [MeetingVoiceEmbedding] = []
+    private var deletedMeetingIDs: Set<UUID> = []
+    private let meetingExists: @Sendable (UUID) async -> Bool
+
+    /// `meetingExists` plays the role of the meetings table; meetings passed
+    /// to `deleteMeeting(id:)` never exist again.
+    init(meetingExists: @escaping @Sendable (UUID) async -> Bool = { _ in true }) {
+        self.meetingExists = meetingExists
+    }
 
     func voiceprints() -> [Voiceprint] { prints }
 
-    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) {
+    /// Like the database deletion: the meeting's voiceprints and embeddings
+    /// go, and later writes for it are refused.
+    func deleteMeeting(id: UUID) {
+        deletedMeetingIDs.insert(id)
+        prints.removeAll { $0.sourceMeetingID == id }
+        embeddings.removeAll { $0.meetingID == id }
+    }
+
+    private func exists(_ meetingID: UUID) async -> Bool {
+        guard !deletedMeetingIDs.contains(meetingID) else { return false }
+        let exists = await meetingExists(meetingID)
+        return exists && !deletedMeetingIDs.contains(meetingID)
+    }
+
+    @discardableResult
+    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async -> VoiceDataWriteResult {
+        if let source = voiceprint.sourceMeetingID, !(await exists(source)) { return .sourceMeetingGone }
         prints.append(voiceprint)
         let own = prints.filter { $0.personID == voiceprint.personID }
             .sorted { $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt > $1.createdAt }
         let kept = Set(own.prefix(max(1, cap)).map(\.id))
         prints.removeAll { $0.personID == voiceprint.personID && !kept.contains($0.id) }
+        return .saved
     }
 
     func deleteVoiceprints(personID: UUID) { prints.removeAll { $0.personID == personID } }
@@ -150,13 +189,16 @@ actor InMemoryVoiceprintStore: VoiceprintStore {
         embeddings.filter { $0.meetingID == meetingID }
     }
 
+    @discardableResult
     func replaceMeetingVoiceEmbeddings(
         meetingID: UUID,
         sourceRecordingID: UUID,
         with new: [MeetingVoiceEmbedding]
-    ) {
+    ) async -> VoiceDataWriteResult {
+        guard await exists(meetingID) else { return .sourceMeetingGone }
         embeddings.removeAll { $0.meetingID == meetingID && $0.sourceRecordingID == sourceRecordingID }
         embeddings.append(contentsOf: new)
+        return .saved
     }
 }
 

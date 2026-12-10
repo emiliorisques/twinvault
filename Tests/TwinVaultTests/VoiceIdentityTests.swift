@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import TwinVault
 
@@ -402,6 +403,127 @@ final class VoiceIdentityTests: XCTestCase {
         XCTAssertEqual(Set(prints.map(\.sourceMeetingID)), [kept.id, nil])
     }
 
+    // MARK: A late insert cannot recreate voice data of a deleted meeting (Codex r4)
+
+    func testLateVoiceprintInsertAfterTheMeetingDeletionIsRefused() async throws {
+        let (_, repository, store) = try await makeModel()
+        let ana = Person(displayName: "Ana")
+        try await repository.save(ana)
+        // The insert a naming captured before the deletion, arriving after it.
+        let late = Voiceprint(
+            personID: ana.id, vector: vector(0), sourceMeetingID: meetingID,
+            sourceRecordingID: system.id, sourceTemporarySpeakerID: "speaker-1"
+        )
+        try await repository.delete(id: meetingID)
+        let result = try await store.addVoiceprint(late, cap: 12)
+
+        XCTAssertEqual(result, .sourceMeetingGone)
+        let meetings = try await repository.meetings()
+        XCTAssertTrue(meetings.isEmpty)
+        let prints = try await store.voiceprints()
+        XCTAssertTrue(prints.isEmpty, "no voiceprint of the deleted meeting")
+        let embeddingResult = try await store.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: system.id, with: [embedding(system, "speaker-1", angle: 0)]
+        )
+        XCTAssertEqual(embeddingResult, .sourceMeetingGone)
+        let embeddings = try await store.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertTrue(embeddings.isEmpty)
+    }
+
+    func testNormalVoiceprintAndEmbeddingInsertsStillWork() async throws {
+        let (_, repository, store) = try await makeModel()
+        let ana = Person(displayName: "Ana")
+        try await repository.save(ana)
+        let fromMeeting = Voiceprint(personID: ana.id, vector: vector(0), sourceMeetingID: meetingID)
+        let withoutMeeting = Voiceprint(personID: ana.id, vector: vector(10))
+        let first = try await store.addVoiceprint(fromMeeting, cap: 12)
+        let second = try await store.addVoiceprint(withoutMeeting, cap: 12)
+        XCTAssertEqual(first, .saved)
+        XCTAssertEqual(second, .saved, "a voiceprint with no source meeting is unaffected")
+        let prints = try await store.voiceprints()
+        XCTAssertEqual(Set(prints.map(\.id)), [fromMeeting.id, withoutMeeting.id])
+        let embeddingResult = try await store.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: system.id, with: [embedding(system, "speaker-9", angle: 30)]
+        )
+        XCTAssertEqual(embeddingResult, .saved)
+        let embeddings = try await store.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertTrue(embeddings.contains { $0.temporarySpeakerID == "speaker-9" })
+    }
+
+    /// The deletion completes while the naming is between its async steps
+    /// (deterministically: the store runs it right before the insert).
+    func testDeletionBetweenNamingStepsLeavesNoVoiceprint() async throws {
+        let (model, repository, _) = try await makeModel()
+        let ana = Person(displayName: "Ana")
+        try await repository.save(ana)
+        let meetingID = self.meetingID
+        model.voiceprintStore = DeleteBeforeInsertStore(base: repository) {
+            try await repository.delete(id: meetingID)
+        }
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)
+        await model.nameVoice(
+            meetingID: meetingID, voice: MeetingVoice(sourceRecordingID: system.id, speakerID: "speaker-1"), personID: ana.id
+        )
+
+        let stored = try await repository.meeting(id: meetingID)
+        XCTAssertNil(stored, "the meeting is deleted")
+        let prints = try await repository.voiceprints()
+        XCTAssertTrue(prints.isEmpty, "and no voiceprint remains")
+        XCTAssertFalse(model.voiceprints.contains { $0.sourceMeetingID == meetingID }, "nothing is shown as saved")
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testInMemoryStoreRefusesWritesForDeletedMeetings() async {
+        let gone = UUID()
+        let store = InMemoryVoiceprintStore(meetingExists: { $0 != gone })
+        let person = UUID()
+        let live = UUID()
+        let saved = await store.addVoiceprint(Voiceprint(personID: person, vector: vector(0), sourceMeetingID: live), cap: 12)
+        XCTAssertEqual(saved, .saved)
+        let noSource = await store.addVoiceprint(Voiceprint(personID: person, vector: vector(5)), cap: 12)
+        XCTAssertEqual(noSource, .saved)
+        let missing = await store.addVoiceprint(Voiceprint(personID: person, vector: vector(10), sourceMeetingID: gone), cap: 12)
+        XCTAssertEqual(missing, .sourceMeetingGone)
+
+        await store.deleteMeeting(id: live)
+        let late = await store.addVoiceprint(Voiceprint(personID: person, vector: vector(20), sourceMeetingID: live), cap: 12)
+        XCTAssertEqual(late, .sourceMeetingGone)
+        let lateEmbeddings = await store.replaceMeetingVoiceEmbeddings(
+            meetingID: live, sourceRecordingID: system.id, with: [embedding(system, "speaker-1", angle: 0)]
+        )
+        XCTAssertEqual(lateEmbeddings, .sourceMeetingGone)
+        let prints = await store.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceMeetingID), [nil])
+        let embeddings = await store.meetingVoiceEmbeddings(meetingID: live)
+        XCTAssertTrue(embeddings.isEmpty)
+    }
+
+    /// The open-time cleanup still removes orphans written outside the
+    /// guarded insert (for example by an earlier build).
+    func testOrphanVoiceprintWrittenDirectlyIsRemovedWhenTheVaultOpens() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "TwinVaultVoice-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = VaultPaths(root: root)
+        let ana = Person(displayName: "Ana")
+        do {
+            let repository = try SQLiteMeetingRepository(paths: paths)
+            try await repository.save(ana)
+        }
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(paths.sqliteStore.path, &handle), SQLITE_OK)
+        let sql = """
+            INSERT INTO voiceprints(id, person_id, vector, created_at, source_meeting_id)
+            VALUES('\(UUID().uuidString)', '\(ana.id.uuidString)', x'00000000', 0, '\(UUID().uuidString)')
+            """
+        XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(handle)
+
+        let reopened = try SQLiteMeetingRepository(paths: paths)
+        let prints = try await reopened.voiceprints()
+        XCTAssertTrue(prints.isEmpty)
+    }
+
     private struct NamedVoiceFixture {
         let model: AppModel
         let repository: SQLiteMeetingRepository
@@ -639,4 +761,31 @@ private final class VoiceTestPlayback: AudioPlaybackService {
     var isPlaying = false
     func play(fileURL: URL, startTime: TimeInterval) async throws {}
     func stop() {}
+}
+
+/// Runs `beforeInsert` (a meeting deletion finishing) right before each
+/// voiceprint insert, then forwards to the real store.
+private struct DeleteBeforeInsertStore: VoiceprintStore {
+    let base: SQLiteMeetingRepository
+    let beforeInsert: @Sendable () async throws -> Void
+
+    func voiceprints() async throws -> [Voiceprint] { try await base.voiceprints() }
+    func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        try await beforeInsert()
+        return try await base.addVoiceprint(voiceprint, cap: cap)
+    }
+    func deleteVoiceprints(personID: UUID) async throws { try await base.deleteVoiceprints(personID: personID) }
+    func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws {
+        try await base.deleteVoiceprints(
+            meetingID: meetingID, sourceRecordingID: sourceRecordingID, temporarySpeakerID: temporarySpeakerID
+        )
+    }
+    func meetingVoiceEmbeddings(meetingID: UUID) async throws -> [MeetingVoiceEmbedding] {
+        try await base.meetingVoiceEmbeddings(meetingID: meetingID)
+    }
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID, sourceRecordingID: UUID, with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult {
+        try await base.replaceMeetingVoiceEmbeddings(meetingID: meetingID, sourceRecordingID: sourceRecordingID, with: embeddings)
+    }
 }
