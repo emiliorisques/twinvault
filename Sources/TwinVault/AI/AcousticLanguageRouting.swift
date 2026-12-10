@@ -130,6 +130,13 @@ enum AutomaticRoutingReason: String, Equatable, Sendable {
     /// so the fast engine ran and the Phase 2 check and Phase 4 gap retry
     /// repair what it got wrong.
     case uncertainFastWithRepair
+    /// Production only: ES/EN was confident, but Catalan was also heard at
+    /// low confidence. The fast engine runs, and regional Whisper decodes
+    /// only where Catalan was heard (multilingual if that is not possible).
+    case confidentSpanishEnglishWithUncertainCatalan
+    /// Production only: ES/EN was confident, but an unsupported language
+    /// reached the caution confidence: the whole recording goes multilingual.
+    case confidentSpanishEnglishWithUnsupportedLanguage
 }
 
 /// What the router does when the evidence is insufficient to trust.
@@ -145,6 +152,21 @@ enum UncertainEvidencePolicy: Equatable, Sendable {
 struct AutomaticRoutingDecision: Equatable, Sendable {
     let target: AutomaticTranscriptionTarget
     let reason: AutomaticRoutingReason
+
+    /// Minimum confidence of the Catalan observations that become regional
+    /// passes on `.hybridCatalanRegions`: the trusted ones (0.8), or every
+    /// Catalan observation when Catalan was only heard at low confidence.
+    var catalanRegionMinimumConfidence: Double {
+        reason == .confidentSpanishEnglishWithUncertainCatalan ? 0 : 0.8
+    }
+}
+
+/// Why the fast ES/EN engine may not take a recording under `.fastWithRepair`.
+enum FastEngineBlocker: Equatable, Sendable {
+    /// Catalan heard at any confidence.
+    case catalan
+    /// A language other than ES/CA/EN at the caution confidence or more.
+    case unsupportedLanguage
 }
 
 /// A deliberately conservative recording-level router. Ambiguous evidence
@@ -229,7 +251,46 @@ struct ConservativeLanguageRouter: Sendable {
         guard trusted.contains(where: { ["es", "en"].contains(Self.code($0.languageCode)) }) else {
             return uncertain(observations)
         }
+        // Production: the same guard as the uncertain exit. An unsupported
+        // language goes multilingual as there (no regional path exists for
+        // it); low-confidence Catalan only gets regional passes where it was
+        // heard, so the rest keeps the fast engine.
+        if uncertainEvidencePolicy == .fastWithRepair {
+            switch fastEngineBlocker(observations: observations) {
+            case .unsupportedLanguage:
+                return AutomaticRoutingDecision(
+                    target: .multilingual, reason: .confidentSpanishEnglishWithUnsupportedLanguage
+                )
+            case .catalan:
+                return AutomaticRoutingDecision(
+                    target: .hybridCatalanRegions, reason: .confidentSpanishEnglishWithUncertainCatalan
+                )
+            case nil:
+                break
+            }
+        }
         return AutomaticRoutingDecision(target: .fastSpanishEnglish, reason: .confidentSpanishEnglish)
+    }
+
+    /// Whether the fast engine may take a recording: no Catalan at any
+    /// confidence and no unsupported language at
+    /// `unsupportedLanguageCautionConfidence` or more. Under `.fastWithRepair`
+    /// both the confident and the uncertain exits to the fast engine use it.
+    func canUseFastEngine(observations: [AcousticLanguageObservation]) -> Bool {
+        fastEngineBlocker(observations: observations) == nil
+    }
+
+    /// The first reason the fast engine may not be used; an unsupported
+    /// language wins over Catalan (it needs the whole multilingual engine).
+    func fastEngineBlocker(observations: [AcousticLanguageObservation]) -> FastEngineBlocker? {
+        let codes = observations.map { (code: Self.code($0.languageCode), confidence: $0.confidence) }
+        if codes.contains(where: {
+            !["es", "en", "ca"].contains($0.code) && $0.confidence >= unsupportedLanguageCautionConfidence
+        }) {
+            return .unsupportedLanguage
+        }
+        if codes.contains(where: { $0.code == "ca" }) { return .catalan }
+        return nil
     }
 
     /// Insufficient evidence (but some observations). With `.fastWithRepair`,
@@ -239,13 +300,8 @@ struct ConservativeLanguageRouter: Sendable {
     private func uncertain(_ observations: [AcousticLanguageObservation]) -> AutomaticRoutingDecision {
         let insufficient = AutomaticRoutingDecision(target: .multilingual, reason: .insufficientEvidence)
         guard uncertainEvidencePolicy == .fastWithRepair else { return insufficient }
-        let codes = observations.map { (code: Self.code($0.languageCode), confidence: $0.confidence) }
-        guard codes.contains(where: { ["es", "en"].contains($0.code) }),
-              !codes.contains(where: { $0.code == "ca" }),
-              !codes.contains(where: {
-                  !["es", "en", "ca"].contains($0.code)
-                      && $0.confidence >= unsupportedLanguageCautionConfidence
-              }) else {
+        guard observations.contains(where: { ["es", "en"].contains(Self.code($0.languageCode)) }),
+              canUseFastEngine(observations: observations) else {
             return insufficient
         }
         return AutomaticRoutingDecision(target: .fastSpanishEnglish, reason: .uncertainFastWithRepair)
@@ -502,7 +558,10 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
     ) async throws -> TranscriptionOutput {
         let decision = router.decision(for: observations)
         return Self.annotated(
-            try await route(request, recording: recording, observations: observations, target: decision.target),
+            try await route(
+                request, recording: recording, observations: observations, target: decision.target,
+                catalanRegionMinimumConfidence: decision.catalanRegionMinimumConfidence
+            ),
             parameters: ["languageRouteReason": decision.reason.rawValue]
         )
     }
@@ -511,7 +570,8 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
         _ request: TranscriptionRequest,
         recording: AudioRecordingReference,
         observations: [AcousticLanguageObservation],
-        target: AutomaticTranscriptionTarget
+        target: AutomaticTranscriptionTarget,
+        catalanRegionMinimumConfidence: Double
     ) async throws -> TranscriptionOutput {
         switch target {
         case .multilingual:
@@ -538,7 +598,9 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             guard let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider else {
                 return try await multilingualProvider.transcribe(request)
             }
-            let regions = CatalanTranscriptionRegionPlanner.regions(from: observations)
+            let regions = CatalanTranscriptionRegionPlanner.regions(
+                from: observations, minimumConfidence: catalanRegionMinimumConfidence
+            )
             guard !regions.isEmpty else {
                 return try await multilingualProvider.transcribe(request)
             }

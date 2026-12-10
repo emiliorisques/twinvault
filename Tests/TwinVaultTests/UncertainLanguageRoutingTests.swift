@@ -282,3 +282,180 @@ private actor ReasonRecordingProvider: SpeechToTextProvider {
         )])
     }
 }
+
+// MARK: - Confident ES/EN under the production guards (Codex mejoras-r2 P2)
+
+/// The confident exit to the fast engine uses the same guards as the
+/// uncertain one, under the production policy only.
+final class ConfidentFastEngineGuardTests: XCTestCase {
+    private let lowCatalan: [AcousticLanguageObservation] = [
+        AcousticLanguageObservation(startTime: 0, endTime: 100, languageCode: "es", confidence: 0.95),
+        AcousticLanguageObservation(startTime: 100, endTime: 104, languageCode: "ca-ES", confidence: 0.3)
+    ]
+    private let someGerman: [AcousticLanguageObservation] = [
+        AcousticLanguageObservation(startTime: 0, endTime: 100, languageCode: "en", confidence: 0.95),
+        AcousticLanguageObservation(startTime: 100, endTime: 104, languageCode: "de", confidence: 0.35)
+    ]
+    private let alone: [AcousticLanguageObservation] = [
+        AcousticLanguageObservation(startTime: 0, endTime: 60, languageCode: "es", confidence: 0.95),
+        AcousticLanguageObservation(startTime: 60, endTime: 100, languageCode: "en", confidence: 0.9),
+        AcousticLanguageObservation(startTime: 100, endTime: 104, languageCode: "de", confidence: 0.25)
+    ]
+
+    func testConfidentSpanishEnglishWithLowConfidenceCatalanGoesHybrid() {
+        let decision = ConservativeLanguageRouter.production.decision(for: lowCatalan)
+        XCTAssertEqual(decision, AutomaticRoutingDecision(
+            target: .hybridCatalanRegions, reason: .confidentSpanishEnglishWithUncertainCatalan
+        ))
+        XCTAssertEqual(decision.catalanRegionMinimumConfidence, 0)
+        XCTAssertEqual(
+            AutomaticRoutingDecision(target: .hybridCatalanRegions, reason: .minorityCatalanDetected)
+                .catalanRegionMinimumConfidence,
+            0.8
+        )
+        XCTAssertEqual(ConservativeLanguageRouter.production.fastEngineBlocker(observations: lowCatalan), .catalan)
+    }
+
+    func testConfidentSpanishEnglishWithGermanAtCautionIsNotFast() {
+        let decision = ConservativeLanguageRouter.production.decision(for: someGerman)
+        XCTAssertNotEqual(decision.target, .fastSpanishEnglish)
+        XCTAssertEqual(decision, AutomaticRoutingDecision(
+            target: .multilingual, reason: .confidentSpanishEnglishWithUnsupportedLanguage
+        ))
+        // German wins over low-confidence Catalan: it needs the whole engine.
+        XCTAssertEqual(
+            ConservativeLanguageRouter.production.decision(for: someGerman + [lowCatalan[1]]).reason,
+            .confidentSpanishEnglishWithUnsupportedLanguage
+        )
+    }
+
+    func testConfidentSpanishEnglishAloneStaysFast() {
+        XCTAssertTrue(ConservativeLanguageRouter.production.canUseFastEngine(observations: alone))
+        XCTAssertEqual(ConservativeLanguageRouter.production.decision(for: alone), AutomaticRoutingDecision(
+            target: .fastSpanishEnglish, reason: .confidentSpanishEnglish
+        ))
+    }
+
+    func testDefaultRouterIsUnchangedForTheSameInputs() {
+        for observations in [lowCatalan, someGerman, alone] {
+            XCTAssertEqual(ConservativeLanguageRouter().decision(for: observations), AutomaticRoutingDecision(
+                target: .fastSpanishEnglish, reason: .confidentSpanishEnglish
+            ))
+        }
+    }
+
+    func testLowConfidenceCatalanIsDecodedRegionallyAndTheRestStaysFast() async throws {
+        let fast = GuardFastProvider()
+        let regional = GuardRegionalProvider()
+        let provider = RoutingSpeechToTextProvider(
+            languageIdentifier: GuardObservations(observations: lowCatalan),
+            fastProvider: fast,
+            multilingualProvider: regional,
+            router: .production
+        )
+        let output = try await provider.transcribe(guardRequest())
+
+        XCTAssertEqual(output.engines.first?.parameters["languageRouteReason"], "confidentSpanishEnglishWithUncertainCatalan")
+        let fastCalls = await fast.calls
+        XCTAssertEqual(fastCalls, 1)
+        let wholeFileCalls = await regional.wholeFileCalls
+        XCTAssertEqual(wholeFileCalls, 0, "the whole file never goes to the multilingual engine")
+        let regions = await regional.regionCalls
+        let catalan = try XCTUnwrap(regions.first)
+        XCTAssertEqual(catalan.map(\.languageCode), ["ca"])
+        XCTAssertEqual(catalan.map(\.startTime), [100])
+        XCTAssertEqual(catalan.map(\.endTime), [104])
+    }
+
+    func testWithoutARegionalEngineLowConfidenceCatalanFallsBackToMultilingual() async throws {
+        let fast = GuardFastProvider()
+        let multilingual = GuardFastProvider(identifier: "test.multilingual")
+        let provider = RoutingSpeechToTextProvider(
+            languageIdentifier: GuardObservations(observations: lowCatalan),
+            fastProvider: fast,
+            multilingualProvider: multilingual,
+            router: .production
+        )
+        let output = try await provider.transcribe(guardRequest())
+        XCTAssertEqual(output.engines.first?.providerIdentifier, "test.multilingual")
+        XCTAssertEqual(output.engines.first?.parameters["languageRouteReason"], "confidentSpanishEnglishWithUncertainCatalan")
+        let fastCalls = await fast.calls
+        XCTAssertEqual(fastCalls, 0)
+    }
+
+    func testGermanAtCautionRecordsItsReasonAndSkipsTheFastEngine() async throws {
+        let fast = GuardFastProvider()
+        let multilingual = GuardFastProvider(identifier: "test.multilingual")
+        let provider = RoutingSpeechToTextProvider(
+            languageIdentifier: GuardObservations(observations: someGerman),
+            fastProvider: fast,
+            multilingualProvider: multilingual,
+            router: .production
+        )
+        let output = try await provider.transcribe(guardRequest())
+        XCTAssertEqual(output.engines.first?.providerIdentifier, "test.multilingual")
+        XCTAssertEqual(
+            output.engines.first?.parameters["languageRouteReason"], "confidentSpanishEnglishWithUnsupportedLanguage"
+        )
+        let fastCalls = await fast.calls
+        XCTAssertEqual(fastCalls, 0)
+    }
+
+    private func guardRequest() -> TranscriptionRequest {
+        let meetingID = UUID()
+        return TranscriptionRequest(
+            meetingID: meetingID,
+            recordings: [AudioRecordingReference(meetingID: meetingID, relativePath: "mic.m4a")],
+            localeIdentifiers: ["es-ES", "ca-ES", "en-US"]
+        )
+    }
+}
+
+private struct GuardObservations: AcousticLanguageIdentifying {
+    let identifier = "test.guard-language-id"
+    let observations: [AcousticLanguageObservation]
+    func identifyLanguages(
+        in recording: AudioRecordingReference,
+        progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> [AcousticLanguageObservation] { observations }
+}
+
+private actor GuardFastProvider: SpeechToTextProvider {
+    nonisolated let identifier: String
+    private(set) var calls = 0
+
+    init(identifier: String = "test.fast") { self.identifier = identifier }
+
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        calls += 1
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: [TranscriptSegment(
+            meetingID: request.meetingID, startTime: 0, endTime: 100,
+            text: "vamos a revisar el presupuesto con el equipo y lo cerramos",
+            sourceRecordingID: recording.id, providerIdentifier: identifier
+        )])
+    }
+}
+
+private actor GuardRegionalProvider: RegionalSpeechToTextProvider {
+    nonisolated let identifier = "test.whisper"
+    private(set) var wholeFileCalls = 0
+    private(set) var regionCalls: [[TranscriptionRegion]] = []
+
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionOutput {
+        wholeFileCalls += 1
+        return TranscriptionOutput(segments: [])
+    }
+
+    func transcribe(_ request: TranscriptionRequest, regions: [TranscriptionRegion]) async throws -> TranscriptionOutput {
+        regionCalls.append(regions)
+        let recording = try XCTUnwrap(request.recordings.first)
+        return TranscriptionOutput(segments: regions.map {
+            TranscriptSegment(
+                meetingID: request.meetingID, startTime: $0.startTime, endTime: $0.endTime,
+                text: "doncs ho tanquem dimarts amb l'equip", sourceRecordingID: recording.id,
+                providerIdentifier: identifier, localeIdentifier: $0.languageCode
+            )
+        })
+    }
+}
