@@ -116,8 +116,13 @@ struct UpcomingMeetingView: View {
                 let title = event.title
                 let names = event.attendeeNames
                 let emails = event.attendeeEmails
+                let calendarEvent = MeetingCalendarEvent(event)
                 model.pendingTemplateID = model.suggestedTemplateID(for: title)
-                Task { await model.startMeeting(title: title, contextTerms: names, attendeeEmails: emails) }
+                Task {
+                    await model.startMeeting(
+                        title: title, contextTerms: names, attendeeEmails: emails, calendarEvent: calendarEvent
+                    )
+                }
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.activeSession != nil)

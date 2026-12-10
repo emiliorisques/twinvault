@@ -946,7 +946,8 @@ final class AppModel {
         captureSystemAudio: Bool = true,
         plannedAttendeePersonIDs: [UUID] = [],
         contextTerms: [String] = [],
-        attendeeEmails: [String] = []
+        attendeeEmails: [String] = [],
+        calendarEvent: MeetingCalendarEvent? = nil
     ) async {
         stopPlayback()
         guard await audio.requestPermission() == .granted else {
@@ -960,7 +961,8 @@ final class AppModel {
                 persons.contains { $0.id == id }
             },
             contextTerms: contextTerms,
-            attendeeEmails: attendeeEmails
+            attendeeEmails: attendeeEmails,
+            calendarEvent: calendarEvent
         )
         do {
             let reference = try audio.start(
@@ -1121,6 +1123,76 @@ final class AppModel {
         if automaticProcessingEnabled {
             startAutomaticProcessing(meetingID: session.meeting.id)
         }
+        await checkCalendarEvent(meetingID: session.meeting.id)
+    }
+
+    // MARK: - Calendar event check at Stop (Phase 3)
+
+    /// Another calendar event that fits the finished recording clearly better
+    /// than the one chosen at start, per meeting. In memory: a suggestion,
+    /// never applied by itself.
+    private(set) var calendarEventSuggestions: [UUID: CalendarEventSelector.Candidate] = [:]
+    /// After «Cambiar»: what the owner should know (for example that the
+    /// transcript used the previous names).
+    private(set) var calendarRelinkNotices: [UUID: String] = [:]
+
+    /// Compares the recording's real span with the work-calendar events
+    /// around it (`CalendarEventRelinkAdvisor`).
+    func checkCalendarEvent(meetingID: UUID) async {
+        guard !workCalendarIDs.isEmpty,
+              let meeting = meetings.first(where: { $0.id == meetingID }),
+              meeting.status == .completed, !meeting.isApproved,
+              let end = meeting.endDate else { return }
+        let events = await calendarContextProvider.pastEvents(
+            from: meeting.startDate.addingTimeInterval(-2 * 60 * 60),
+            to: end.addingTimeInterval(2 * 60 * 60),
+            calendarIDs: workCalendarIDs
+        )
+        if let suggestion = CalendarEventRelinkAdvisor.suggestion(
+            recordingStart: meeting.startDate, recordingEnd: end,
+            chosen: meeting.calendarEvent, candidates: events
+        ) {
+            calendarEventSuggestions[meetingID] = suggestion
+        }
+    }
+
+    /// «No»: the suggestion goes away.
+    func dismissCalendarEventSuggestion(meetingID: UUID) {
+        calendarEventSuggestions[meetingID] = nil
+    }
+
+    func dismissCalendarRelinkNotice(meetingID: UUID) {
+        calendarRelinkNotices[meetingID] = nil
+    }
+
+    /// «Cambiar»: relinks the meeting to `event` (title, attendees, e-mails,
+    /// planned attendees) through the normal meeting update, so the
+    /// fingerprints follow. Refused on approved meetings. A transcription
+    /// already made is not re-run; the notice says re-transcribing would use
+    /// the new names. Returns whether the change was saved.
+    @discardableResult
+    func relinkMeeting(meetingID: UUID, to event: CalendarEventSelector.Candidate) async -> Bool {
+        guard activeWork(for: meetingID) == nil else {
+            errorMessage = "Espera a que termine lo que se está haciendo con esta reunión."
+            return false
+        }
+        let persons = persons
+        let transcribed = SendableFlag()
+        do {
+            try await updateMeeting(meetingID) { meeting in
+                if try meeting.relink(to: event, persons: persons) { transcribed.set() }
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+        calendarEventSuggestions[meetingID] = nil
+        let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        calendarRelinkNotices[meetingID] = transcribed.value
+            ? "Enlazada a «\(title)». La transcripción ya hecha usó el vocabulario anterior; si la vuelves a transcribir usará los nombres de este evento."
+            : "Enlazada a «\(title)»."
+        await load()
+        return true
     }
 
     /// Completes recoverability metadata for historical local evidence without
@@ -1839,7 +1911,11 @@ final class AppModel {
         }
 
         meeting.preserveLegacyTranscriptIfNeeded(for: recordingID)
-        let vocabulary = contextualVocabulary(for: meeting)
+        let automatic = automaticVocabulary(for: meeting)
+        let vocabulary = automatic.map {
+            ContextualVocabularyBuilder.Result(terms: $0.terms, candidateCount: $0.candidateCount)
+        } ?? contextualVocabulary(for: meeting)
+        let vocabularySources = automatic?.parameters ?? [:]
         let previousVersion = meeting.latestTranscriptionVersion(for: recordingID)
         let run = TranscriptionVersion(
             transcriptionID: previousVersion?.transcriptionID ?? UUID(),
@@ -1906,7 +1982,7 @@ final class AppModel {
                 $0.adding(parameters: [
                     "contextualTermCount": String(vocabulary.terms.count),
                     "contextualTermsTruncated": String(vocabulary.isTruncated)
-                ])
+                ].merging(vocabularySources) { current, _ in current })
             }
             let reviewIntervals = output.reviewIntervals
             let localeIdentifiers = profile.localeIdentifiers
@@ -2694,6 +2770,26 @@ final class AppModel {
     func speakerNameProposals(meetingID: UUID) -> [SpeakerNameProposal] {
         guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return [] }
         return SpeakerNameProposer.proposals(for: meeting, persons: persons)
+    }
+
+    /// Phase 3 automatic vocabulary (people, organizations from e-mail
+    /// domains, location, title names, script items, manual terms) for
+    /// meetings that carry calendar data: a linked calendar event or attendee
+    /// e-mails. Nil for other meetings, which keep `contextualVocabulary`.
+    func automaticVocabulary(for meeting: Meeting) -> MeetingVocabularyBuilder.Result? {
+        guard meeting.calendarEvent != nil || !meeting.attendeeEmails.isEmpty else { return nil }
+        let personNames = meeting.plannedAttendeePersonIDs.compactMap { id in
+            persons.first(where: { $0.id == id })?.displayName
+        }
+        return MeetingVocabularyBuilder.build(MeetingVocabularyBuilder.Input(
+            personNames: personNames,
+            calendarAttendeeNames: meeting.calendarEvent?.attendeeNames ?? [],
+            attendeeEmails: meeting.attendeeEmails,
+            title: meeting.title,
+            location: meeting.calendarEvent?.location,
+            templateItems: savedScriptProgress(for: meeting.id)?.items.map(\.text) ?? [],
+            manualTerms: meeting.contextTerms
+        ))
     }
 
     func contextualVocabulary(for meeting: Meeting) -> ContextualVocabularyBuilder.Result {

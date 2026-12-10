@@ -7,6 +7,8 @@ struct CalendarMeetingContext: Equatable, Sendable {
     let eventTitle: String?
     let attendeeNames: [String]
     var attendeeEmails: [String] = []
+    /// The selected event itself (times, location), kept with the meeting.
+    var event: MeetingCalendarEvent? = nil
 }
 
 protocol CalendarContextProviding: Sendable {
@@ -61,6 +63,8 @@ enum CalendarEventSelector {
         var callURL: URL? = nil
         /// Normalised attendee and organiser e-mail addresses (D4).
         var attendeeEmails: [String] = []
+        /// Event location without call links (Phase 3 vocabulary).
+        var location: String? = nil
     }
 
     static let upcomingTolerance: TimeInterval = 10 * 60

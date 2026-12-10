@@ -38,6 +38,9 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
     /// Local only; used to relate meetings and, later, by Core to resolve
     /// attendees. Never shown where it is not needed.
     var attendeeEmails: [String]
+    /// Calendar event the meeting was started from or relinked to (Phase 3).
+    /// Local only; not part of what is approved.
+    var calendarEvent: MeetingCalendarEvent?
     /// «Dar por buena» (see `MeetingApproval`). Nil until the owner approves.
     var approval: MeetingApproval?
     /// Local summary draft (see `MeetingSummaryDraft`). Nil until a local
@@ -76,6 +79,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         plannedAttendeePersonIDs: [UUID] = [],
         contextTerms: [String] = [],
         attendeeEmails: [String] = [],
+        calendarEvent: MeetingCalendarEvent? = nil,
         approval: MeetingApproval? = nil,
         summaryDraft: MeetingSummaryDraft? = nil,
         processingState: MeetingProcessingState? = nil,
@@ -109,6 +113,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         self.plannedAttendeePersonIDs = plannedAttendeePersonIDs
         self.contextTerms = contextTerms
         self.attendeeEmails = attendeeEmails
+        self.calendarEvent = calendarEvent
         self.approval = approval
         self.summaryDraft = summaryDraft
         self.processingState = processingState
@@ -140,7 +145,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         case transcriptionLocaleIdentifiers
         case requestedSystemAudioCapture, audioCaptureIssues
         case evidenceRepairRecords
-        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, approval, summaryDraft, processingState
+        case plannedAttendeePersonIDs, contextTerms, attendeeEmails, calendarEvent, approval, summaryDraft, processingState
         case status, createdAt, updatedAt
     }
 
@@ -224,6 +229,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         ) ?? []
         contextTerms = try container.decodeIfPresent([String].self, forKey: .contextTerms) ?? []
         attendeeEmails = try container.decodeIfPresent([String].self, forKey: .attendeeEmails) ?? []
+        calendarEvent = try container.decodeIfPresent(MeetingCalendarEvent.self, forKey: .calendarEvent)
         approval = try container.decodeIfPresent(MeetingApproval.self, forKey: .approval)
         summaryDraft = try container.decodeIfPresent(MeetingSummaryDraft.self, forKey: .summaryDraft)
         processingState = try container.decodeIfPresent(
@@ -265,6 +271,7 @@ struct Meeting: Identifiable, Codable, Equatable, Sendable {
         try container.encode(plannedAttendeePersonIDs, forKey: .plannedAttendeePersonIDs)
         try container.encode(contextTerms, forKey: .contextTerms)
         if !attendeeEmails.isEmpty { try container.encode(attendeeEmails, forKey: .attendeeEmails) }
+        try container.encodeIfPresent(calendarEvent, forKey: .calendarEvent)
         try container.encodeIfPresent(approval, forKey: .approval)
         try container.encodeIfPresent(summaryDraft, forKey: .summaryDraft)
         try container.encodeIfPresent(processingState, forKey: .processingState)

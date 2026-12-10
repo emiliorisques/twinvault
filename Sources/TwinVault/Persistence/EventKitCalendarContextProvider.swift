@@ -33,14 +33,16 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
                           !name.isEmpty, !name.contains("@") else { return nil }
                     return name
                 },
-                attendeeEmails: Self.emails(of: event)
+                attendeeEmails: Self.emails(of: event),
+                location: event.location
             )
         }
         guard let selected = CalendarEventSelector.select(candidates, at: date) else { return nil }
         return CalendarMeetingContext(
             eventTitle: selected.title,
             attendeeNames: selected.attendeeNames,
-            attendeeEmails: selected.attendeeEmails
+            attendeeEmails: selected.attendeeEmails,
+            event: MeetingCalendarEvent(selected)
         )
     }
 
@@ -77,9 +79,11 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
                     endDate: event.endDate,
                     isAllDay: event.isAllDay,
                     attendeeNames: Self.readableNames(event.attendees),
-                    // Only the call link is extracted; location and notes are not kept.
+                    // The call link and the readable location (vocabulary) are
+                    // kept; notes are not.
                     callURL: VideoCallLink.find(in: [event.url?.absoluteString, event.location, event.notes]),
-                    attendeeEmails: Self.emails(of: event)
+                    attendeeEmails: Self.emails(of: event),
+                    location: event.location
                 )
             )
         }
@@ -100,7 +104,8 @@ actor EventKitCalendarContextProvider: CalendarContextProviding {
                 CalendarEventSelector.Candidate(
                     title: event.title, startDate: event.startDate, endDate: event.endDate,
                     isAllDay: event.isAllDay, attendeeNames: Self.readableNames(event.attendees),
-                    attendeeEmails: Self.emails(of: event)
+                    attendeeEmails: Self.emails(of: event),
+                    location: event.location
                 )
             }
             cursor = next

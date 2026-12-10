@@ -243,3 +243,48 @@ struct MeetingSummarySection: View {
         }
     }
 }
+
+/// Phase 3: at Stop, another calendar event may fit the recording much better
+/// than the one chosen at start. Non-blocking: «Cambiar» relinks, «No» hides.
+struct CalendarEventSuggestionBanner: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+
+    var body: some View {
+        if let event = model.calendarEventSuggestions[meeting.id], !meeting.isApproved {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "calendar.badge.exclamationmark").foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("¿Era «\(event.title ?? "Reunión sin título")»?").fontWeight(.semibold)
+                    Text(detail(event)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("No") { model.dismissCalendarEventSuggestion(meetingID: meeting.id) }
+                Button("Cambiar") {
+                    Task { await model.relinkMeeting(meetingID: meeting.id, to: event) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.activeWork(for: meeting.id) != nil)
+            }
+            .padding(12)
+            .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        } else if let notice = model.calendarRelinkNotices[meeting.id] {
+            HStack {
+                Label(notice, systemImage: "calendar.badge.checkmark").font(.callout)
+                Spacer()
+                Button("OK") { model.dismissCalendarRelinkNotice(meetingID: meeting.id) }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func detail(_ event: CalendarEventSelector.Candidate) -> String {
+        let time = "\(event.startDate.formatted(date: .omitted, time: .shortened))–\(event.endDate.formatted(date: .omitted, time: .shortened))"
+        let count = max(event.attendeeNames.count, event.attendeeEmails.count)
+        var parts = [time, "encaja mejor con lo que duró la grabación"]
+        if count > 0 { parts.insert("\(count) asistente\(count == 1 ? "" : "s")", at: 1) }
+        if let location = event.location.flatMap(MeetingCalendarEvent.cleanLocation) { parts.insert(location, at: 1) }
+        return parts.joined(separator: " · ") + ". Cambiar pone su título, asistentes y correos."
+    }
+}

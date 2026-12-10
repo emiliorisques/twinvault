@@ -378,6 +378,7 @@ struct NewMeetingView: View {
     @State private var selectedAttendeeIDs: Set<UUID> = []
     @State private var calendarNames: [String] = []
     @State private var calendarEmails: [String] = []
+    @State private var calendarEvent: MeetingCalendarEvent?
     @State private var manualTerms = ""
     @State private var calendarChecked = false
     /// Once the owner picks a script by hand, the title stops changing it.
@@ -447,6 +448,7 @@ struct NewMeetingView: View {
                     let capture = captureSystemAudio
                     let meetingTitle = title
                     let emails = calendarEmails
+                    let event = calendarEvent
                     dismiss()
                     Task {
                         await model.startMeeting(
@@ -454,7 +456,8 @@ struct NewMeetingView: View {
                             captureSystemAudio: capture,
                             plannedAttendeePersonIDs: attendees,
                             contextTerms: terms,
-                            attendeeEmails: emails
+                            attendeeEmails: emails,
+                            calendarEvent: event
                         )
                     }
                 }.buttonStyle(.borderedProminent)
@@ -477,6 +480,7 @@ struct NewMeetingView: View {
             selectedAttendeeIDs.formUnion(match.personIDs)
             calendarNames = match.unmatchedNames
             calendarEmails = context.attendeeEmails
+            calendarEvent = context.event
         }
     }
 }
@@ -1046,6 +1050,7 @@ struct MeetingDetailView: View {
                 MeetingProcessingBanner(meeting: meeting)
                 MeetingActivityBanner(meeting: meeting)
                 MeetingApprovalBar(meeting: meeting)
+                CalendarEventSuggestionBanner(meeting: meeting)
                 if let progress = model.savedScriptProgress(for: meeting.id) {
                     ScriptProgressSummary(progress: progress)
                 }

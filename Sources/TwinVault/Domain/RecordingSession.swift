@@ -9,6 +9,7 @@ struct RecordingSession: Equatable, Sendable {
         plannedAttendeePersonIDs: [UUID] = [],
         contextTerms: [String] = [],
         attendeeEmails: [String] = [],
+        calendarEvent: MeetingCalendarEvent? = nil,
         now: Date = .now
     ) {
         let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -20,6 +21,7 @@ struct RecordingSession: Equatable, Sendable {
             plannedAttendeePersonIDs: plannedAttendeePersonIDs.filter { seenAttendees.insert($0).inserted },
             contextTerms: contextTerms,
             attendeeEmails: AttendeeEmail.normalized(attendeeEmails),
+            calendarEvent: calendarEvent,
             createdAt: now,
             updatedAt: now
         )

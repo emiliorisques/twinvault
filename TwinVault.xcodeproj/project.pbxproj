@@ -67,6 +67,7 @@
 		A1000000000000000000009E /* AttendeeEmail.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009E /* AttendeeEmail.swift */; };
 		A100000000000000000000A0 /* HiddenAgenda.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A0 /* HiddenAgenda.swift */; };
 		A1000000000000000000009F /* MeetingApproval.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009F /* MeetingApproval.swift */; };
+		A100000000000000000000B4 /* MeetingVocabulary.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B4 /* MeetingVocabulary.swift */; };
 		A100000000000000000000AE /* MeetingSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AE /* MeetingSummary.swift */; };
 		A1000000000000000000003C /* EventKitCalendarContextProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000045 /* EventKitCalendarContextProvider.swift */; };
 		A10000000000000000000031 /* SQLiteMeetingRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* SQLiteMeetingRepository.swift */; };
@@ -89,6 +90,7 @@
 		A100000000000000000000A8 /* HiddenAgendaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A8 /* HiddenAgendaTests.swift */; };
 		A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000A9 /* HomeOverviewTests.swift */; };
 		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
+		A100000000000000000000B5 /* MeetingVocabularyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B5 /* MeetingVocabularyTests.swift */; };
 		A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */; };
 		A100000000000000000000B1 /* MeetingSummaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B1 /* MeetingSummaryTests.swift */; };
 		A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AB /* MeetingDeletionTests.swift */; };
@@ -170,6 +172,7 @@
 		B1000000000000000000009E /* AttendeeEmail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttendeeEmail.swift; sourceTree = "<group>"; };
 		B100000000000000000000A0 /* HiddenAgenda.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenAgenda.swift; sourceTree = "<group>"; };
 		B1000000000000000000009F /* MeetingApproval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApproval.swift; sourceTree = "<group>"; };
+		B100000000000000000000B4 /* MeetingVocabulary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingVocabulary.swift; sourceTree = "<group>"; };
 		B100000000000000000000AE /* MeetingSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingSummary.swift; sourceTree = "<group>"; };
 		B10000000000000000000045 /* EventKitCalendarContextProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventKitCalendarContextProvider.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* SQLiteMeetingRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLiteMeetingRepository.swift; sourceTree = "<group>"; };
@@ -190,6 +193,7 @@
 		B100000000000000000000A8 /* HiddenAgendaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenAgendaTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000A9 /* HomeOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000B5 /* MeetingVocabularyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingVocabularyTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatchTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B1 /* MeetingSummaryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingSummaryTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AB /* MeetingDeletionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDeletionTests.swift; sourceTree = "<group>"; };
@@ -259,6 +263,7 @@
 				B1000000000000000000009E /* AttendeeEmail.swift */,
 				B100000000000000000000A0 /* HiddenAgenda.swift */,
 				B1000000000000000000009F /* MeetingApproval.swift */,
+				B100000000000000000000B4 /* MeetingVocabulary.swift */,
 				B100000000000000000000AE /* MeetingSummary.swift */,
 				B1000000000000000000009A /* MeetingTemplate.swift */,
 				B10000000000000000000038 /* TranscriptionVersion.swift */,
@@ -366,6 +371,7 @@
 				B100000000000000000000A8 /* HiddenAgendaTests.swift */,
 				B100000000000000000000A9 /* HomeOverviewTests.swift */,
 				B100000000000000000000AA /* MeetingApprovalTests.swift */,
+				B100000000000000000000B5 /* MeetingVocabularyTests.swift */,
 				B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */,
 				B100000000000000000000B1 /* MeetingSummaryTests.swift */,
 				B100000000000000000000AB /* MeetingDeletionTests.swift */,
@@ -535,6 +541,7 @@
 				A1000000000000000000009E /* AttendeeEmail.swift in Sources */,
 				A100000000000000000000A0 /* HiddenAgenda.swift in Sources */,
 				A1000000000000000000009F /* MeetingApproval.swift in Sources */,
+				A100000000000000000000B4 /* MeetingVocabulary.swift in Sources */,
 				A100000000000000000000AE /* MeetingSummary.swift in Sources */,
 				A1000000000000000000009A /* MeetingTemplate.swift in Sources */,
 				A10000000000000000000031 /* SQLiteMeetingRepository.swift in Sources */,
@@ -559,6 +566,7 @@
 				A100000000000000000000A8 /* HiddenAgendaTests.swift in Sources */,
 				A100000000000000000000A9 /* HomeOverviewTests.swift in Sources */,
 				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
+				A100000000000000000000B5 /* MeetingVocabularyTests.swift in Sources */,
 				A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */,
 				A100000000000000000000B1 /* MeetingSummaryTests.swift in Sources */,
 				A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */,

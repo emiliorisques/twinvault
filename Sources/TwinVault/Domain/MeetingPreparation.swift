@@ -11,6 +11,7 @@ struct UpcomingCalendarEvent: Identifiable, Equatable, Sendable {
     let attendeeNames: [String]
     var callURL: URL? = nil
     var attendeeEmails: [String] = []
+    var location: String? = nil
 }
 
 /// Finds the Teams, Meet, Zoom or Webex link of an invitation.
@@ -60,7 +61,8 @@ extension CalendarEventSelector {
                     endDate: item.candidate.endDate,
                     attendeeNames: item.candidate.attendeeNames,
                     callURL: item.candidate.callURL,
-                    attendeeEmails: item.candidate.attendeeEmails
+                    attendeeEmails: item.candidate.attendeeEmails,
+                    location: item.candidate.location
                 )
             }
     }
