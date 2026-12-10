@@ -282,16 +282,21 @@ struct CoreCommunicationPackageBuilder: Sendable {
     }
 
     /// Processing warnings the owner saw when giving the meeting for good: accepted.
+    /// `summaryUnavailable` is left out: it is about the local summary draft, which is not part of
+    /// the package (see the doc, «Qué cubre la aprobación»), not about the certified transcript.
     static func findings(_ warnings: [MeetingProcessingWarning]) -> [CoreCommunicationPackage.Finding] {
         var seen = Set<String>()
         var result: [CoreCommunicationPackage.Finding] = []
-        for warning in warnings {
+        for warning in warnings where !excludedWarningKinds.contains(warning.kind) {
             let code = "twinvault_" + snakeCase(warning.kind.rawValue)
             guard seen.insert(code).inserted, result.count < CoreCommunicationContract.maxFindings else { continue }
             result.append(.init(code: code, severity: "warning", acceptedForPublication: true))
         }
         return result
     }
+
+    /// Warnings about local-only machinery, never sent as findings.
+    static let excludedWarningKinds: Set<MeetingProcessingWarning.Kind> = [.summaryUnavailable]
 
     static func snakeCase(_ camel: String) -> String {
         var out = ""

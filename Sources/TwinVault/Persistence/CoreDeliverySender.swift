@@ -222,14 +222,45 @@ extension Meeting {
     }
 }
 
+/// Which meetings the sender must leave alone right now, derived from the two-phase deletion
+/// model (`AppModel.deleteMeeting`, `PendingFileCleanup`):
+/// - a deletion in flight (`deletingMeetingIDs`), a meeting deleted in this run
+///   (`deletedMeetingIDs`) or with cancelled work still winding down (`lingeringWorkMeetingIDs`);
+/// - any durable deletion plan for the meeting, whatever its state: `prepared` (the deletion
+///   started and may still be running, or the app quit halfway and recovery has not decided yet),
+///   `committed` (it left the database; a stored meeting with that id is a re-import awaiting
+///   recovery) or `held` (files the owner must review);
+/// - an unreadable cleanup record: which plans exist is unknown, so nothing is sent at all.
+/// Nothing is sent, read or written for a held meeting; it stays pending for a later drain.
+struct CoreDeliveryHold: Equatable, Sendable {
+    var meetingIDs: Set<UUID> = []
+    /// The cleanup record cannot be read: every meeting is held.
+    var all = false
+
+    func blocks(_ id: UUID) -> Bool { all || meetingIDs.contains(id) }
+
+    static func derive(inMemory: Set<UUID>, cleanup: PendingFileCleanup.RecordState) -> CoreDeliveryHold {
+        switch cleanup {
+        case .missing: CoreDeliveryHold(meetingIDs: inMemory)
+        case let .record(record): CoreDeliveryHold(meetingIDs: inMemory.union(record.plans.map(\.meetingID)))
+        case .unreadable: CoreDeliveryHold(meetingIDs: inMemory, all: true)
+        }
+    }
+}
+
 /// The app's store: the repository's atomic update, never for a meeting being deleted (a row
 /// already deleted is never recreated either).
 struct RepositoryCoreDeliveryStore: CoreDeliveryStore {
     let repository: any MeetingRepository
     let isBlocked: @Sendable (UUID) async -> Bool
+    /// The durable part of the hold (deletion plans, unreadable record), checked again INSIDE the
+    /// write transaction, next to the row's existence: a deletion writes its plan before it
+    /// touches the database, so a receipt either lands before the plan exists (and the deletion
+    /// then removes the row with it) or is refused. A row already deleted is `meetingNotFound`.
+    var durableHold: @Sendable (UUID) -> Bool = { _ in false }
 
     func current(_ id: UUID) async -> Meeting? {
-        guard !(await isBlocked(id)) else { return nil }
+        guard !(await isBlocked(id)), !durableHold(id) else { return nil }
         return try? await repository.meeting(id: id)
     }
 
@@ -237,9 +268,11 @@ struct RepositoryCoreDeliveryStore: CoreDeliveryStore {
         _ id: UUID, expected: MeetingApproval.CoreIdentity, _ change: @Sendable (inout MeetingApproval) -> Bool
     ) async throws -> Bool {
         guard !(await isBlocked(id)) else { return false }
+        let durableHold = durableHold
         do {
             // Refusing throws, so the transaction saves nothing.
             _ = try await repository.updateMeeting(id: id) { meeting in
+                guard !durableHold(id) else { throw CoreDeliveryUnchanged() }
                 guard var approval = meeting.currentApproval(expected), change(&approval) else {
                     throw CoreDeliveryUnchanged()
                 }
@@ -337,7 +370,8 @@ struct CoreDeliverySender: Sendable {
     /// - Parameters:
     ///   - meetings: where the queue comes from (order and candidates); every meeting is read again
     ///     from `store` before it is used.
-    ///   - skipping: meetings that must not be sent now (being deleted), read before each one.
+    ///   - skipping: meetings that must not be sent now (`CoreDeliveryHold`), read before each one,
+    ///     again right before the send and before every retry.
     func drain(
         _ meetings: [Meeting], store: any CoreDeliveryStore, skipping: @Sendable () async -> Set<UUID> = { [] }
     ) async -> Report {
@@ -394,8 +428,26 @@ struct CoreDeliverySender: Sendable {
                 continue
             }
 
-            // 3. Send, retrying only what may succeed later.
-            switch await send(sealed, to: active) {
+            // 3. A deletion may have started since the meeting was read: check again right before
+            //    anything leaves the Mac, and before every retry. A meeting gone or held is left
+            //    as it is; one whose approval or package changed meanwhile is left to the new one.
+            if await skipping().contains(meeting.id) { continue }
+            guard let latest = await store.current(meeting.id) else { continue }
+            guard let still = latest.currentApproval(identity), still.coreDelivery == .pending, still.corePackage == sealed else {
+                report.changedMeanwhile.append(meeting.id)
+                continue
+            }
+            let id = meeting.id
+            let stillSendable: @Sendable () async -> Bool = {
+                guard !(await skipping().contains(id)) else { return false }
+                return await store.current(id) != nil
+            }
+
+            // 4. Send, retrying only what may succeed later.
+            switch await send(sealed, to: active, stillSendable: stillSendable) {
+            case .withheld:
+                // Deleted or held while retrying: nothing more leaves the Mac for it.
+                continue
             case let .accepted(receipt):
                 guard receipt.manifestSHA256 == sealed.manifestSHA256, receipt.conversationID == meeting.id else {
                     report.stop = .unexpectedReceipt
@@ -488,9 +540,13 @@ struct CoreDeliverySender: Sendable {
         case accepted(CoreIntakeReceipt)
         case answer(status: Int, code: String)
         case stop(StopReason)
+        /// Not sent (or not sent again): the meeting started being deleted, or is held.
+        case withheld
     }
 
-    func send(_ sealed: CoreSealedPackage, to active: Active) async -> Outcome {
+    func send(
+        _ sealed: CoreSealedPackage, to active: Active, stillSendable: @Sendable () async -> Bool = { true }
+    ) async -> Outcome {
         let headers = [
             "Authorization": "Bearer " + active.token,
             "Content-Type": "application/json",
@@ -498,6 +554,7 @@ struct CoreDeliverySender: Sendable {
             "Idempotency-Key": sealed.idempotencyKey,
         ]
         for attempt in 1...max(1, retry.maxAttempts) {
+            guard await stillSendable() else { return .withheld }
             let response: CoreIntakeResponse
             do {
                 response = try await transport.post(active.url, body: sealed.body, headers: headers)

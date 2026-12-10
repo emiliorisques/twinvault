@@ -1839,19 +1839,36 @@ final class AppModel {
         settings.installationID = CoreDeliverySettings.installationID()
         let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport())
         let all = (try? await repository.meetings()) ?? meetings
-        // A meeting being deleted is neither sent nor written; only the delivery fields of a
-        // still-current approval are written, atomically, so edits made meanwhile survive.
-        let blocked: @Sendable () async -> Set<UUID> = {
-            await MainActor.run {
-                self.deletingMeetingIDs.union(self.deletedMeetingIDs).union(self.lingeringWorkMeetingIDs)
-            }
+        let allIDs = Set(all.map(\.id))
+        // A meeting being deleted, deleted, with a durable deletion plan (prepared, committed or
+        // held) or while the cleanup record is unreadable is neither sent nor written
+        // (`CoreDeliveryHold`); only the delivery fields of a still-current approval are written,
+        // atomically, so edits made meanwhile survive.
+        let cleanup = pendingFileCleanup
+        let hold: @Sendable () async -> CoreDeliveryHold = { await self.coreDeliveryHold(cleanup) }
+        let skipping: @Sendable () async -> Set<UUID> = {
+            let current = await hold()
+            return current.all ? allIDs : current.meetingIDs
         }
-        let store = RepositoryCoreDeliveryStore(repository: repository, isBlocked: { await blocked().contains($0) })
-        let report = await sender.drain(all, store: store, skipping: blocked)
+        let store = RepositoryCoreDeliveryStore(
+            repository: repository,
+            isBlocked: { await hold().blocks($0) },
+            durableHold: { CoreDeliveryHold.derive(inMemory: [], cleanup: cleanup.loadRecord()).blocks($0) }
+        )
+        let report = await sender.drain(all, store: store, skipping: skipping)
         coreDeliveryStop = report.stop
         if !report.sent.isEmpty || !report.rejected.isEmpty || !report.reconcile.isEmpty || report.stop != .finished {
             await load()
         }
+    }
+
+    /// What the Core sender must leave alone now: deletions in flight, done or with cancelled work
+    /// still running, plus the durable deletion plans read afresh from the cleanup record.
+    private func coreDeliveryHold(_ cleanup: PendingFileCleanup) -> CoreDeliveryHold {
+        CoreDeliveryHold.derive(
+            inMemory: deletingMeetingIDs.union(deletedMeetingIDs).union(lingeringWorkMeetingIDs),
+            cleanup: cleanup.loadRecord()
+        )
     }
 
     /// «Volver a enviar» (`MeetingApproval.canSendToCoreAgain`): a version Core withdrew goes
@@ -1863,7 +1880,8 @@ final class AppModel {
               case let .approved(approval) = meeting.approvalState,
               approval.canSendToCoreAgain,
               !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID),
-              !lingeringWorkMeetingIDs.contains(meetingID) else { return }
+              !lingeringWorkMeetingIDs.contains(meetingID),
+              !coreDeliveryHold(pendingFileCleanup).blocks(meetingID) else { return }
         let identity = approval.coreIdentity
         do {
             try await updateMeeting(meetingID) { stored in

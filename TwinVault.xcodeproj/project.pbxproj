@@ -118,6 +118,7 @@
 		A100000000000000000000C0 /* SummaryShareTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C0 /* SummaryShareTests.swift */; };
 		A100000000000000000000C4 /* CoreCommunicationPackageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C4 /* CoreCommunicationPackageTests.swift */; };
 		A100000000000000000000C5 /* CoreDeliverySenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C5 /* CoreDeliverySenderTests.swift */; };
+		A100000000000000000000C6 /* CoreDeliveryHoldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C6 /* CoreDeliveryHoldTests.swift */; };
 		A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AB /* MeetingDeletionTests.swift */; };
 		A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AC /* MeetingTemplateTests.swift */; };
 		A100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */; };
@@ -246,6 +247,7 @@
 		B100000000000000000000C0 /* SummaryShareTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SummaryShareTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000C4 /* CoreCommunicationPackageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreCommunicationPackageTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000C5 /* CoreDeliverySenderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreDeliverySenderTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000C6 /* CoreDeliveryHoldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreDeliveryHoldTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AB /* MeetingDeletionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDeletionTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AC /* MeetingTemplateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTemplateTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelatedMeetingsMeasurementTests.swift; sourceTree = "<group>"; };
@@ -449,6 +451,7 @@
 				B100000000000000000000C0 /* SummaryShareTests.swift */,
 				B100000000000000000000C4 /* CoreCommunicationPackageTests.swift */,
 				B100000000000000000000C5 /* CoreDeliverySenderTests.swift */,
+				B100000000000000000000C6 /* CoreDeliveryHoldTests.swift */,
 				B100000000000000000000AB /* MeetingDeletionTests.swift */,
 				B100000000000000000000AC /* MeetingTemplateTests.swift */,
 				B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */,
@@ -669,6 +672,7 @@
 				A100000000000000000000C0 /* SummaryShareTests.swift in Sources */,
 				A100000000000000000000C4 /* CoreCommunicationPackageTests.swift in Sources */,
 				A100000000000000000000C5 /* CoreDeliverySenderTests.swift in Sources */,
+				A100000000000000000000C6 /* CoreDeliveryHoldTests.swift in Sources */,
 				A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */,
 				A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */,
 				A100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift in Sources */,
