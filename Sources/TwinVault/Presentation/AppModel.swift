@@ -425,6 +425,17 @@ final class AppModel {
     private var pendingLanguageEvidence: [UUID: PrecomputedLanguageEvidence] = [:]
     private var processingWarnings: [MeetingProcessingWarning]?
     private var processingStage: MeetingProcessingStage?
+    /// Phase 5: warnings of the chain's concurrent jobs, by serial position,
+    /// merged in that order when the chain ends.
+    private var processingJobWarnings: [Int: [MeetingProcessingWarning]] = [:]
+    /// Phase 5: the chain stages running right now (for the combined
+    /// progress text); the stored `.running(stage:)` keeps one stage.
+    private(set) var runningProcessingStages: [MeetingProcessingStage] = []
+    /// Phase 5: saves through `updateMeeting` run one at a time, so
+    /// concurrent jobs never interleave a read-modify-write.
+    private var meetingWriteLocked = false
+    private var meetingWriteWaiters: [CheckedContinuation<Void, Never>] = []
+    private var loadGeneration = 0
     var canDiarizeLocally: Bool { diarizationProvider != nil }
     var transcribingRecordingID: UUID? { transcriptionActivity?.recordingID }
     var recordingCaptureStatus: RecordingCaptureStatus? {
@@ -554,8 +565,13 @@ final class AppModel {
 
     func load() async {
         storedMeetingsLoaded = false
+        loadGeneration += 1
+        let generation = loadGeneration
         do {
-            meetings = try await repository.meetings()
+            let loaded = try await repository.meetings()
+            // Concurrent jobs reload too: an older read never replaces a
+            // newer one.
+            if generation == loadGeneration { meetings = loaded }
             storedMeetingsLoaded = true
             persons = try await repository.persons()
             workspaces = try await repository.workspaces()
@@ -1455,10 +1471,28 @@ final class AppModel {
               !lingeringWorkMeetingIDs.contains(meetingID) else {
             throw MeetingDeletionError.meetingDeleted
         }
+        await lockMeetingWrites()
+        defer { unlockMeetingWrites() }
         do {
             return try await repository.updateMeeting(id: meetingID, transform)
         } catch MeetingRepositoryError.meetingNotFound {
             return nil
+        }
+    }
+
+    private func lockMeetingWrites() async {
+        guard meetingWriteLocked else {
+            meetingWriteLocked = true
+            return
+        }
+        await withCheckedContinuation { meetingWriteWaiters.append($0) }
+    }
+
+    private func unlockMeetingWrites() {
+        if meetingWriteWaiters.isEmpty {
+            meetingWriteLocked = false
+        } else {
+            meetingWriteWaiters.removeFirst().resume()
         }
     }
 
@@ -1892,22 +1926,40 @@ final class AppModel {
         }
     }
 
+    /// What a `transcribe` run ended with (Phase 5: the chain merges the
+    /// cross-channel analysis after both channels).
+    enum TranscriptionRunOutcome: Equatable, Sendable {
+        case notStarted
+        /// `reportedNotice`: the run already reported an outcome, so a later
+        /// cross-channel analysis error is not reported on top of it.
+        case completed(reportedNotice: Bool)
+        case failed
+        case cancelled
+    }
+
+    /// `crossChannelAnalysis: false` leaves the alignment to the caller
+    /// (the automatic chain runs it once, after both channels).
+    /// `engineFinished` is called as soon as the speech engine returns, so
+    /// the next job can use the engine while this result is saved.
+    @discardableResult
     func transcribe(
         meetingID: UUID,
         recordingID: UUID,
-        profileID: String? = nil
-    ) async {
-        guard transcriptionActivity == nil, !deletingMeetingIDs.contains(meetingID) else { return }
+        profileID: String? = nil,
+        crossChannelAnalysis: Bool = true,
+        engineFinished: (@MainActor () -> Void)? = nil
+    ) async -> TranscriptionRunOutcome {
+        guard transcriptionActivity == nil, !deletingMeetingIDs.contains(meetingID) else { return .notStarted }
         guard var meeting = meetings.first(where: { $0.id == meetingID }),
               let recording = meeting.audioRecordings.first(where: { $0.id == recordingID }) else {
             errorMessage = LocalTranscriptionError.noRecording.localizedDescription
-            return
+            return .notStarted
         }
 
         guard let profile = transcriptionPolicy.profile(id: profileID),
               let speechToText = speechToTextProviders[profile.providerIdentifier] else {
             errorMessage = "The selected transcription profile is unavailable."
-            return
+            return .notStarted
         }
 
         meeting.preserveLegacyTranscriptIfNeeded(for: recordingID)
@@ -1954,7 +2006,14 @@ final class AppModel {
             // meanwhile, the new segments are not swapped in silently.
             let correctionsAtStart = started.map { Self.corrections(of: recordingID, in: $0) } ?? []
             await load()
-            let output = try await speechToText.transcribe(TranscriptionRequest(
+            let releaseEngine: @MainActor () -> Void = { [weak self] in
+                guard let engineFinished else { return }
+                if self?.transcriptionActivity?.id == activityID { self?.transcriptionActivity = nil }
+                engineFinished()
+            }
+            let output: TranscriptionOutput
+            do {
+                output = try await speechToText.transcribe(TranscriptionRequest(
                 meetingID: meetingID,
                 recordings: [recording],
                 localeIdentifiers: profile.localeIdentifiers,
@@ -1966,7 +2025,12 @@ final class AppModel {
                         self?.transcriptionActivity?.progress = progress
                     }
                 }
-            ))
+                ))
+                releaseEngine()
+            } catch {
+                releaseEngine()
+                throw error
+            }
             try Task.checkCancellation()
             let assignedSegments = output.segments
                 .sorted(by: TranscriptSegment.stableOrder)
@@ -2012,10 +2076,12 @@ final class AppModel {
             }
             await load()
             var crossChannelAnalysisError: String?
-            do {
-                try await updateAlignmentAndFindings(meetingID: meetingID)
-            } catch {
-                crossChannelAnalysisError = "The transcript was saved, but cross-channel analysis could not finish. \(error.localizedDescription)"
+            if crossChannelAnalysis {
+                do {
+                    try await updateAlignmentAndFindings(meetingID: meetingID)
+                } catch {
+                    crossChannelAnalysisError = Self.crossChannelAnalysisMessage(error)
+                }
             }
             if !output.unavailableLocaleIdentifiers.isEmpty {
                 let labels = output.unavailableLocaleIdentifiers.map(Self.languageLabel).joined(separator: ", ")
@@ -2039,7 +2105,10 @@ final class AppModel {
                 )
             } else if let crossChannelAnalysisError {
                 report(crossChannelAnalysisError)
+            } else {
+                return .completed(reportedNotice: false)
             }
+            return .completed(reportedNotice: true)
         } catch is CancellationError {
             await finishTranscriptionVersion(
                 meetingID: meetingID,
@@ -2047,12 +2116,14 @@ final class AppModel {
                 status: .cancelled,
                 failureDescription: nil
             )
+            return .cancelled
         } catch TranscriptionCommitError.correctionsChangedDuringRun {
             let message = TranscriptionCommitError.correctionsChangedDuringRun.localizedDescription
             await finishTranscriptionVersion(
                 meetingID: meetingID, versionID: run.id, status: .failed, failureDescription: message
             )
             report(message, kind: .stageFailed)
+            return .failed
         } catch {
             if Task.isCancelled {
                 await finishTranscriptionVersion(
@@ -2061,7 +2132,7 @@ final class AppModel {
                     status: .cancelled,
                     failureDescription: nil
                 )
-                return
+                return .cancelled
             }
             await finishTranscriptionVersion(
                 meetingID: meetingID,
@@ -2070,7 +2141,12 @@ final class AppModel {
                 failureDescription: error.localizedDescription
             )
             report(error.localizedDescription, kind: .stageFailed)
+            return .failed
         }
+    }
+
+    private static func crossChannelAnalysisMessage(_ error: any Error) -> String {
+        "The transcript was saved, but cross-channel analysis could not finish. \(error.localizedDescription)"
     }
 
     /// The corrections attached to segments of `recordingID`, by id.
@@ -2674,6 +2750,13 @@ final class AppModel {
     }
 
     /// Returns true when the meeting reached «Lista para revisar».
+    ///
+    /// Phase 5: the channels' jobs run side by side within
+    /// `AutomaticProcessingConcurrency` (speech engine and diarizer each one
+    /// job at a time, two model jobs at most): the call is diarized while
+    /// the microphone is transcribed, and the microphone is diarized while
+    /// the call is transcribed. Results and warnings are merged in the serial
+    /// order, so the stored meeting is the one the serial chain produced.
     @discardableResult
     private func runAutomaticProcessingChain(meetingID: UUID) async -> Bool {
         guard processingMeetingID == nil, transcriptionActivity == nil,
@@ -2682,79 +2765,126 @@ final class AppModel {
               Self.isEligibleForAutomaticProcessing(meeting) else { return false }
         processingMeetingID = meetingID
         processingWarnings = []
+        processingJobWarnings = [:]
         if let diarizer = diarizationProvider as? any ModelPreparing,
            !meeting.audioRecordings.isEmpty {
-            // Loaded while the microphone is transcribed; used a minute later.
+            // Loaded while the microphone is transcribed; used right away.
             Task(priority: .utility) { _ = await diarizer.prepareLocalModels() }
         }
+        // §A3 warms the speech models at record start; after a relaunch
+        // (resume) they are warmed here instead. No-op when already loaded.
+        startModelWarmUp()
         defer {
             processingMeetingID = nil
             processingWarnings = nil
+            processingJobWarnings = [:]
             processingStage = nil
             transcribingMeetingID = nil
+            runningProcessingStages = []
         }
 
-        var silentRecordingIDs = Set<UUID>()
         let recordings = meeting.audioRecordings.sorted {
             if $0.channel == $1.channel { return $0.createdAt < $1.createdAt }
             return $0.channel == .microphone
         }
-        for recording in recordings {
-            let stage: MeetingProcessingStage = recording.channel == .microphone
-                ? .transcribingMicrophone : .transcribingSystemAudio
-            // Resume: a channel whose latest attempt completed is not redone.
-            if let current = meetings.first(where: { $0.id == meetingID }),
-               current.latestTranscriptionVersion(for: recording.id)?.status == .completed {
-                continue
-            }
-            processingStage = stage
-            await setProcessingState(.running(stage: stage), meetingID: meetingID)
-            do {
-                try Task.checkCancellation()
-                guard try await containsSpeech(recording) else {
-                    silentRecordingIDs.insert(recording.id)
+        // Resume: a channel whose latest attempt completed is not redone.
+        let toTranscribe = recordings.filter {
+            meeting.latestTranscriptionVersion(for: $0.id)?.status != .completed
+        }
+        let toDiarize = diarizationProvider == nil ? [] : recordings
+        let stages = toTranscribe.map(Self.transcriptionStage) + toDiarize.map(Self.diarizationStage)
+        let run = AutomaticChainRun(stages: stages)
+        if let first = run.tracker.currentStage {
+            processingStage = first
+            await setProcessingState(.running(stage: first), meetingID: meetingID)
+        }
+
+        // Speech checks of all channels at once (CPU only, off the main actor).
+        let speech = await speechChecks(for: toTranscribe)
+        var silent = Set<UUID>()
+        for (index, recording) in toTranscribe.enumerated() {
+            let job = ProcessingJobContext.Job(canonicalIndex: index, stage: stages[index])
+            switch speech[recording.id] {
+            case .some(.success(false)):
+                silent.insert(recording.id)
+                ProcessingJobContext.$current.withValue(job) {
                     report(
                         "No se detectó voz en el \(recording.channel.displayName.lowercased()). Ese canal se ha omitido sin perder nada.",
                         kind: .channelSkippedSilent
                     )
-                    continue
                 }
-            } catch is CancellationError {
-                await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
-                return false
-            } catch {
-                report(error.localizedDescription, kind: .stageFailed)
-                continue
+            case let .some(.failure(error)) where !(error is CancellationError):
+                ProcessingJobContext.$current.withValue(job) {
+                    report(error.localizedDescription, kind: .stageFailed)
+                }
+            default:
+                break
             }
-            transcribingMeetingID = meetingID
-            await transcribe(meetingID: meetingID, recordingID: recording.id)
-            transcribingMeetingID = nil
-            if Task.isCancelled {
-                await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
-                return false
+        }
+        let silentRecordingIDs = silent
+        if Task.isCancelled {
+            await setProcessingState(.cancelled(stage: run.tracker.currentStage), meetingID: meetingID)
+            return false
+        }
+
+        // Jobs, by serial position: transcriptions, then diarizations.
+        let limiter = AutomaticProcessingConcurrency.makeLimiter()
+        let transcriptionDone = toTranscribe.map { _ in CompletionSignal() }
+        var transcriptionIndex: [UUID: Int] = [:]
+        for (index, recording) in toTranscribe.enumerated() {
+            transcriptionIndex[recording.id] = index
+            await limiter.register(index, lane: .speechEngine)
+        }
+        // The diarizer starts with channels that need no transcript (the
+        // call); the microphone waits for its own transcript.
+        let diarizationPriority: [Int] = toDiarize.indices.sorted {
+            let lhs = toDiarize[$0].channel == .microphone ? 1 : 0
+            let rhs = toDiarize[$1].channel == .microphone ? 1 : 0
+            return lhs == rhs ? $0 < $1 : lhs < rhs
+        }
+        for (rank, index) in diarizationPriority.enumerated() {
+            await limiter.register(toTranscribe.count + rank, lane: .diarizer)
+        }
+        let context = AutomaticChainJobs(
+            meetingID: meetingID,
+            run: run,
+            limiter: limiter,
+            transcriptionDone: transcriptionDone,
+            transcriptionIndex: transcriptionIndex,
+            speech: speech,
+            silentRecordingIDs: silentRecordingIDs,
+            stages: stages
+        )
+        await withTaskGroup(of: Void.self) { group in
+            for (index, recording) in toTranscribe.enumerated() {
+                let isLast = index == toTranscribe.count - 1
+                group.addTask { [weak self] in
+                    await self?.runTranscriptionJob(index, recording: recording, isLast: isLast, context: context)
+                }
+            }
+            for (rank, index) in diarizationPriority.enumerated() {
+                let recording = toDiarize[index]
+                let canonical = toTranscribe.count + index
+                let priority = toTranscribe.count + rank
+                group.addTask { [weak self] in
+                    await self?.runDiarizationJob(canonical, priority: priority, recording: recording, context: context)
+                }
             }
         }
 
-        // Speakers are separated on every channel that still has speech: the
-        // microphone too, so people sharing one room become Hablante 1 / 2.
-        if diarizationProvider != nil,
-           let current = meetings.first(where: { $0.id == meetingID }) {
-            for recording in Self.diarizableRecordings(in: current)
-            where !silentRecordingIDs.contains(recording.id)
-                && !current.diarizationTurns.contains(where: { $0.sourceRecordingID == recording.id }) {
-                let stage: MeetingProcessingStage = recording.channel == .microphone
-                    ? .diarizingMicrophone : .diarizingSystemAudio
-                processingStage = stage
-                await setProcessingState(.running(stage: stage), meetingID: meetingID)
-                await diarizeRecording(meetingID: meetingID, recordingID: recording.id)
-                if Task.isCancelled {
-                    await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
-                    return false
-                }
-            }
-        } else if diarizationProvider == nil,
-                  let system = recordings.first(where: { $0.channel == .systemAudio }),
-                  !silentRecordingIDs.contains(system.id) {
+        if Task.isCancelled {
+            let stage = run.tracker.currentStage ?? stages.last
+            await setProcessingState(.cancelled(stage: stage), meetingID: meetingID)
+            return false
+        }
+        // Deterministic merge: warnings in serial order, whatever finished first.
+        for index in processingJobWarnings.keys.sorted() {
+            processingWarnings?.append(contentsOf: processingJobWarnings[index] ?? [])
+        }
+        processingJobWarnings = [:]
+        if diarizationProvider == nil,
+           let system = recordings.first(where: { $0.channel == .systemAudio }),
+           !silentRecordingIDs.contains(system.id) {
             processingStage = .diarizingSystemAudio
             report("Local speaker diarization is unavailable.", kind: .diarizationUnavailable)
         }
@@ -2764,6 +2894,198 @@ final class AppModel {
             meetingID: meetingID
         )
         return true
+    }
+
+    private func runTranscriptionJob(
+        _ index: Int,
+        recording: AudioRecordingReference,
+        isLast: Bool,
+        context: AutomaticChainJobs
+    ) async {
+        let job = ProcessingJobContext.Job(canonicalIndex: index, stage: context.stages[index])
+        await ProcessingJobContext.$current.withValue(job) {
+            await transcriptionJobBody(index, recording: recording, context: context)
+        }
+        await context.transcriptionDone[index].fire()
+        guard isLast else { return }
+        // The cross-channel analysis, once, after every channel's transcript
+        // is saved (the serial chain ran it after the last channel).
+        for signal in context.transcriptionDone { await signal.wait() }
+        await analyzeChannelsAfterTranscription(
+            meetingID: context.meetingID, outcomes: context.run.outcomes, stages: context.stages
+        )
+    }
+
+    private func transcriptionJobBody(
+        _ index: Int,
+        recording: AudioRecordingReference,
+        context: AutomaticChainJobs
+    ) async {
+        let limiter = context.limiter
+        guard case .some(.success(true)) = context.speech[recording.id] else {
+            await limiter.withdraw(index)
+            await jobEnded(index, finished: !Task.isCancelled, in: context.run, meetingID: context.meetingID)
+            return
+        }
+        do {
+            try await limiter.acquire(index)
+        } catch {
+            return
+        }
+        jobStarted(index, in: context.run)
+        transcribingMeetingID = context.meetingID
+        let outcome = await transcribe(
+            meetingID: context.meetingID,
+            recordingID: recording.id,
+            crossChannelAnalysis: false,
+            engineFinished: { Task { await limiter.release(index) } }
+        )
+        context.run.outcomes[index] = outcome
+        await limiter.release(index)
+        // A channel whose result was saved (or failed) is done even if the
+        // chain is cancelled while the next channel already runs.
+        let done: Bool = switch outcome {
+        case .completed, .failed: true
+        case .notStarted, .cancelled: !Task.isCancelled
+        }
+        await jobEnded(index, finished: done, in: context.run, meetingID: context.meetingID)
+    }
+
+    private func runDiarizationJob(
+        _ canonical: Int,
+        priority: Int,
+        recording: AudioRecordingReference,
+        context: AutomaticChainJobs
+    ) async {
+        let job = ProcessingJobContext.Job(canonicalIndex: canonical, stage: context.stages[canonical])
+        await ProcessingJobContext.$current.withValue(job) {
+            await diarizationJobBody(canonical, priority: priority, recording: recording, context: context)
+        }
+    }
+
+    private func diarizationJobBody(
+        _ canonical: Int,
+        priority: Int,
+        recording: AudioRecordingReference,
+        context: AutomaticChainJobs
+    ) async {
+        let limiter = context.limiter
+        let meetingID = context.meetingID
+        // The microphone is diarized only when it has a transcript.
+        if recording.channel == .microphone, let transcribed = context.transcriptionIndex[recording.id] {
+            await context.transcriptionDone[transcribed].wait()
+        }
+        let current = try? await repository.meeting(id: meetingID)
+        guard !Task.isCancelled,
+              !context.silentRecordingIDs.contains(recording.id),
+              let current,
+              Self.diarizableRecordings(in: current).contains(where: { $0.id == recording.id }),
+              !current.diarizationTurns.contains(where: { $0.sourceRecordingID == recording.id }) else {
+            await limiter.withdraw(priority)
+            await jobEnded(canonical, finished: !Task.isCancelled, in: context.run, meetingID: meetingID)
+            return
+        }
+        do {
+            try await limiter.acquire(priority)
+        } catch {
+            return
+        }
+        jobStarted(canonical, in: context.run)
+        await diarizeRecording(meetingID: meetingID, recordingID: recording.id)
+        await limiter.release(priority)
+        await jobEnded(canonical, finished: !Task.isCancelled, in: context.run, meetingID: meetingID)
+    }
+
+    private struct SpeechCheck: Sendable {
+        let id: UUID
+        let hasSpeech: Bool
+        let error: (any Error)?
+    }
+
+    private func jobStarted(_ index: Int, in run: AutomaticChainRun) {
+        run.tracker.start(index)
+        runningProcessingStages = run.tracker.runningStages
+    }
+
+    /// The stored stage follows the first stage not done yet.
+    private func jobEnded(_ index: Int, finished: Bool, in run: AutomaticChainRun, meetingID: UUID) async {
+        let before = run.tracker.currentStage
+        if finished { run.tracker.finish(index) } else { run.tracker.stop(index) }
+        runningProcessingStages = run.tracker.runningStages
+        if let stage = run.tracker.currentStage, stage != before, !Task.isCancelled {
+            processingStage = stage
+            await setProcessingState(.running(stage: stage), meetingID: meetingID)
+        }
+    }
+
+    private static func transcriptionStage(_ recording: AudioRecordingReference) -> MeetingProcessingStage {
+        recording.channel == .microphone ? .transcribingMicrophone : .transcribingSystemAudio
+    }
+
+    private static func diarizationStage(_ recording: AudioRecordingReference) -> MeetingProcessingStage {
+        recording.channel == .microphone ? .diarizingMicrophone : .diarizingSystemAudio
+    }
+
+    /// `containsSpeech` for every recording at once.
+    private func speechChecks(
+        for recordings: [AudioRecordingReference]
+    ) async -> [UUID: Result<Bool, any Error>] {
+        var results: [UUID: Result<Bool, any Error>] = [:]
+        var files: [(UUID, URL)] = []
+        for recording in recordings {
+            do {
+                files.append((recording.id, try validatedAudioURL(for: recording)))
+            } catch {
+                results[recording.id] = .failure(error)
+            }
+        }
+        let detector = speechTurnDetector
+        let checked = await withTaskGroup(of: SpeechCheck.self) { group in
+            for (id, url) in files {
+                group.addTask(priority: .utility) {
+                    do {
+                        try Task.checkCancellation()
+                        return SpeechCheck(id: id, hasSpeech: try !detector.detectTurns(in: url).isEmpty, error: nil)
+                    } catch {
+                        return SpeechCheck(id: id, hasSpeech: false, error: error)
+                    }
+                }
+            }
+            var all: [SpeechCheck] = []
+            for await check in group { all.append(check) }
+            return all
+        }
+        for check in checked {
+            results[check.id] = check.error.map { .failure($0) } ?? .success(check.hasSpeech)
+        }
+        return results
+    }
+
+    /// The alignment and cross-channel findings the serial chain computed
+    /// after its last channel. Reported, like before, with the last channel
+    /// transcribed in this run and only when that run reported nothing else.
+    private func analyzeChannelsAfterTranscription(
+        meetingID: UUID,
+        outcomes: [Int: TranscriptionRunOutcome],
+        stages: [MeetingProcessingStage]
+    ) async {
+        guard !Task.isCancelled,
+              let last = outcomes.keys.sorted().last(where: {
+                  if case .completed = outcomes[$0] { return true }
+                  return false
+              }),
+              case let .completed(reportedNotice) = outcomes[last] else { return }
+        await load()
+        do {
+            try await updateAlignmentAndFindings(meetingID: meetingID)
+        } catch {
+            guard !reportedNotice else { return }
+            ProcessingJobContext.$current.withValue(
+                ProcessingJobContext.Job(canonicalIndex: last, stage: stages[last])
+            ) {
+                report(Self.crossChannelAnalysisMessage(error))
+            }
+        }
     }
 
     /// Display-only suggestions; confirming one uses `linkSpeakerToPerson`.
@@ -2951,7 +3273,13 @@ final class AppModel {
     /// Inside the automatic chain, outcomes are collected with the meeting;
     /// outside it they keep the existing alert behaviour.
     private func report(_ message: String, kind: MeetingProcessingWarning.Kind = .other) {
-        if processingWarnings != nil {
+        if processingWarnings != nil, let job = ProcessingJobContext.current {
+            processingJobWarnings[job.canonicalIndex, default: []].append(MeetingProcessingWarning(
+                kind: kind,
+                stage: job.stage,
+                message: message
+            ))
+        } else if processingWarnings != nil {
             processingWarnings?.append(MeetingProcessingWarning(
                 kind: kind,
                 stage: processingStage,
@@ -3081,4 +3409,28 @@ final class AppModel {
         identifier.split(whereSeparator: { $0 == "-" || $0 == "_" })
             .first.map { String($0).uppercased() } ?? identifier
     }
+}
+
+/// Phase 5: the mutable state of one automatic chain run, shared by its
+/// concurrent jobs on the main actor.
+@MainActor
+final class AutomaticChainRun {
+    var tracker: ProcessingStageTracker
+    var outcomes: [Int: AppModel.TranscriptionRunOutcome] = [:]
+
+    init(stages: [MeetingProcessingStage]) {
+        tracker = ProcessingStageTracker(stages: stages)
+    }
+}
+
+/// Phase 5: what the concurrent jobs of one chain run share.
+struct AutomaticChainJobs: Sendable {
+    let meetingID: UUID
+    let run: AutomaticChainRun
+    let limiter: HeavyJobLimiter
+    let transcriptionDone: [CompletionSignal]
+    let transcriptionIndex: [UUID: Int]
+    let speech: [UUID: Result<Bool, any Error>]
+    let silentRecordingIDs: Set<UUID>
+    let stages: [MeetingProcessingStage]
 }

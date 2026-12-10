@@ -505,12 +505,40 @@ enum MeetingProcessingText {
         case .diarizingMicrophone: "Separando hablantes del micrófono"
         }
     }
+
+    /// Phase 5: the stages running at once, e.g. «Transcribiendo micrófono
+    /// y llamada» or «Transcribiendo la llamada y separando hablantes».
+    static func combinedLabel(_ stages: [MeetingProcessingStage]) -> String? {
+        guard let first = stages.first else { return nil }
+        guard stages.count > 1 else { return stageLabel(first) }
+        let transcribing = Set(stages).intersection([.transcribingMicrophone, .transcribingSystemAudio])
+        let diarizing = Set(stages).intersection([.diarizingMicrophone, .diarizingSystemAudio])
+        let transcription: String? = switch transcribing.count {
+        case 2: "Transcribiendo micrófono y llamada"
+        case 1: transcribing.contains(.transcribingMicrophone)
+            ? "Transcribiendo el micrófono" : "Transcribiendo la llamada"
+        default: nil
+        }
+        guard let transcription else {
+            return "Separando hablantes del micrófono y de la llamada"
+        }
+        return diarizing.isEmpty ? transcription : "\(transcription) y separando hablantes"
+    }
 }
 
 /// Step A status of the automatic chain, with resume/cancel and warnings.
 struct MeetingProcessingBanner: View {
     @Environment(AppModel.self) private var model
     let meeting: Meeting
+
+    /// The stages running side by side (Phase 5), else the stored stage.
+    private func runningLabel(_ stage: MeetingProcessingStage) -> String {
+        guard model.processingMeetingID == meeting.id,
+              let combined = MeetingProcessingText.combinedLabel(model.runningProcessingStages) else {
+            return MeetingProcessingText.stageLabel(stage)
+        }
+        return combined
+    }
 
     var body: some View {
         switch meeting.processingState {
@@ -521,7 +549,7 @@ struct MeetingProcessingBanner: View {
         case let .running(stage):
             HStack {
                 ProgressView().controlSize(.small)
-                Text("\(MeetingProcessingText.stageLabel(stage))…").foregroundStyle(.secondary)
+                Text("\(runningLabel(stage))…").foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancelar", role: .cancel) { model.cancelAutomaticProcessing() }
             }
