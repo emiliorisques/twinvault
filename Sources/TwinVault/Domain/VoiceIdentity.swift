@@ -546,17 +546,22 @@ enum VoiceNaming {
         })
     }
 
-    /// The voice's embedding: its raw speakers' embeddings weighted by speech.
+    /// The voice's embedding: its raw speakers' embeddings weighted by
+    /// speech. Only embeddings of the recording's current diarization
+    /// generation count (a cached embedding of an earlier run, whose speaker
+    /// ids named other voices, is ignored); `generation` is that generation,
+    /// to be carried to any write derived from the vector.
     static func embedding(
         of voice: MeetingVoice, in meeting: Meeting, embeddings: [MeetingVoiceEmbedding]
-    ) -> (vector: [Float], speechDuration: TimeInterval)? {
+    ) -> (vector: [Float], speechDuration: TimeInterval, generation: UUID?)? {
         let raw = rawSpeakers(of: voice, in: meeting)
+        let generation = meeting.diarizationGeneration(for: voice.sourceRecordingID)
         let own = embeddings.filter {
             $0.meetingID == meeting.id && $0.sourceRecordingID == voice.sourceRecordingID
-                && raw.contains($0.temporarySpeakerID)
+                && raw.contains($0.temporarySpeakerID) && $0.diarizationGeneration == generation
         }
         guard let vector = VoiceVector.mean(own.map { ($0.vector, $0.speechDuration) }) else { return nil }
-        return (vector, own.reduce(0) { $0 + $1.speechDuration })
+        return (vector, own.reduce(0) { $0 + $1.speechDuration }, generation)
     }
 
     static func assignedPersonID(of voice: MeetingVoice, in meeting: Meeting) -> UUID? {

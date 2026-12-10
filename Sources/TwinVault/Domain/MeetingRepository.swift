@@ -21,6 +21,18 @@ protocol MeetingRepository: Sendable {
     func externalIdentityLinks(workspaceID: UUID) async throws -> [ExternalIdentityLink]
     func save(_ link: ExternalIdentityLink) async throws
     func save(_ person: Person, with link: ExternalIdentityLink) async throws
+    /// The only way to change a recording's diarization generation: as one
+    /// step, checks that the stored generation is still `expectedGeneration`
+    /// (`MeetingRepositoryError.staleDiarization` otherwise, saving nothing),
+    /// applies `change` (the new turns) and sets `newGeneration`. An ordinary
+    /// save never changes a generation (see `SQLiteMeetingRepository`).
+    func acceptDiarization(
+        meetingID: UUID,
+        recordingID: UUID,
+        expectedGeneration: UUID?,
+        newGeneration: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting
 }
 
 extension MeetingRepository {
@@ -34,6 +46,22 @@ extension MeetingRepository {
         try change(&meeting)
         try await save(meeting)
         return meeting
+    }
+    /// Fallback for repositories without biometric data (JSON, tests).
+    func acceptDiarization(
+        meetingID: UUID,
+        recordingID: UUID,
+        expectedGeneration: UUID?,
+        newGeneration: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        try await updateMeeting(id: meetingID) { meeting in
+            guard meeting.diarizationGeneration(for: recordingID) == expectedGeneration else {
+                throw MeetingRepositoryError.staleDiarization
+            }
+            try change(&meeting)
+            meeting.setDiarizationGeneration(newGeneration, for: recordingID)
+        }
     }
     func persons() async throws -> [Person] { [] }
     func person(id: UUID) async throws -> Person? { nil }
@@ -61,4 +89,7 @@ enum MeetingRepositoryError: Error, Equatable {
     case peopleUnsupported
     case externalIdentityUnsupported
     case meetingNotFound
+    /// The meeting copy (or diarization) is based on a diarization
+    /// generation that is no longer the stored one: nothing was saved.
+    case staleDiarization
 }

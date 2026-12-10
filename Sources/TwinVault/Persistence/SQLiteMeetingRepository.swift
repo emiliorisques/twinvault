@@ -375,9 +375,13 @@ actor SQLiteMeetingRepository: MeetingRepository {
             """)
         // Additive, nullable: the diarization generation a row came from.
         // Rows written before it existed read as legacy (NULL), and older
-        // builds ignore the column.
-        try addColumnIfMissing(table: "voiceprints", column: "source_diarization_generation", type: "TEXT")
-        try addColumnIfMissing(table: "meeting_voice_embeddings", column: "diarization_generation", type: "TEXT")
+        // builds ignore the column. Checked and added under the write lock
+        // (`BEGIN IMMEDIATE`), so another process opening the vault at the
+        // same time either added them already (seen by the re-check) or waits.
+        try transaction {
+            try addColumnIfMissing(table: "voiceprints", column: "source_diarization_generation", type: "TEXT")
+            try addColumnIfMissing(table: "meeting_voice_embeddings", column: "diarization_generation", type: "TEXT")
+        }
     }
 
     private func addColumnIfMissing(table: String, column: String, type: String) throws {
@@ -446,8 +450,50 @@ actor SQLiteMeetingRepository: MeetingRepository {
             """)
     }
 
-    private func saveMeeting(_ meeting: Meeting) throws {
+    /// Accepts a new diarization (see `MeetingRepository.acceptDiarization`):
+    /// the generation check, the new turns, the new generation and the
+    /// removal of the recording's earlier voiceprints and embeddings are one
+    /// transaction.
+    func acceptDiarization(
+        meetingID: UUID,
+        recordingID: UUID,
+        expectedGeneration: UUID?,
+        newGeneration: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        try await prepareIfNeeded()
+        var result: Meeting?
+        try transaction {
+            guard var meeting = try meetingValue(id: meetingID) else { throw MeetingRepositoryError.meetingNotFound }
+            guard meeting.diarizationGeneration(for: recordingID) == expectedGeneration else {
+                throw MeetingRepositoryError.staleDiarization
+            }
+            try change(&meeting)
+            meeting.setDiarizationGeneration(newGeneration, for: recordingID)
+            try saveMeeting(meeting, acceptingDiarizationOf: recordingID)
+            result = meeting
+        }
+        guard let result else { throw MeetingRepositoryError.meetingNotFound }
+        return result
+    }
+
+    /// An ordinary save never changes a stored diarization generation: a
+    /// copy whose generation differs from the stored one (taken before a
+    /// re-diarization, or with the generation dropped) is rejected with
+    /// `MeetingRepositoryError.staleDiarization` and nothing is written.
+    /// Only `acceptDiarization` changes one, for its recording.
+    private func saveMeeting(_ meeting: Meeting, acceptingDiarizationOf acceptedRecordingID: UUID? = nil) throws {
         let previousGenerations = try storedDiarizationGenerations(meetingID: meeting.id)
+        if let previousGenerations {
+            let incoming = Dictionary(
+                meeting.diarizationGenerations.map { ($0.recordingID, $0.generation) },
+                uniquingKeysWith: { _, last in last }
+            )
+            for recordingID in Set(previousGenerations.keys).union(incoming.keys)
+            where recordingID != acceptedRecordingID && previousGenerations[recordingID] != incoming[recordingID] {
+                throw MeetingRepositoryError.staleDiarization
+            }
+        }
         var payloadMeeting = meeting
         payloadMeeting.participants = []
         payloadMeeting.speakerPersonAssignments = []

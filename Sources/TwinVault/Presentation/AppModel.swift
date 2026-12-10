@@ -1080,7 +1080,13 @@ final class AppModel {
     ) async {
         guard let store = voiceprintStore,
               let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
-        if meetingVoiceEmbeddings[meetingID] == nil {
+        // A cache missing or holding embeddings of another diarization
+        // generation for this recording is reloaded; if no embedding of the
+        // current generation exists, no voiceprint is recorded.
+        let generation = meeting.diarizationGeneration(for: sourceRecordingID)
+        if meetingVoiceEmbeddings[meetingID]?.contains(where: {
+            $0.sourceRecordingID == sourceRecordingID && $0.diarizationGeneration != generation
+        }) ?? true {
             meetingVoiceEmbeddings[meetingID] = (try? await store.meetingVoiceEmbeddings(meetingID: meetingID)) ?? []
         }
         let canonical = SpeakerClusterResolver().canonicalTemporarySpeakerID(
@@ -1102,8 +1108,9 @@ final class AppModel {
                 Voiceprint(
                     personID: personID, vector: embedding.vector, sourceMeetingID: meetingID,
                     sourceRecordingID: sourceRecordingID, sourceTemporarySpeakerID: canonical,
-                    // Refused if the recording is diarized again meanwhile.
-                    sourceDiarizationGeneration: meeting.diarizationGeneration(for: sourceRecordingID)
+                    // The generation of the embedding itself: refused if the
+                    // recording is diarized again meanwhile.
+                    sourceDiarizationGeneration: embedding.generation
                 ),
                 cap: VoiceIdentityPolicy.maximumVoiceprintsPerPerson
             )
@@ -1773,6 +1780,32 @@ final class AppModel {
         defer { unlockMeetingWrites() }
         do {
             return try await repository.updateMeeting(id: meetingID, transform)
+        } catch MeetingRepositoryError.meetingNotFound {
+            return nil
+        }
+    }
+
+    /// Like `updateMeeting`, for accepting a new diarization of a recording
+    /// (`MeetingRepository.acceptDiarization`).
+    @discardableResult
+    private func acceptDiarization(
+        _ meetingID: UUID,
+        recordingID: UUID,
+        expected: UUID?,
+        newGeneration: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting? {
+        guard !deletingMeetingIDs.contains(meetingID), !deletedMeetingIDs.contains(meetingID),
+              !lingeringWorkMeetingIDs.contains(meetingID) else {
+            throw MeetingDeletionError.meetingDeleted
+        }
+        await lockMeetingWrites()
+        defer { unlockMeetingWrites() }
+        do {
+            return try await repository.acceptDiarization(
+                meetingID: meetingID, recordingID: recordingID,
+                expectedGeneration: expected, newGeneration: newGeneration, change
+            )
         } catch MeetingRepositoryError.meetingNotFound {
             return nil
         }
@@ -2707,10 +2740,15 @@ final class AppModel {
             // turns also removes the recording's voiceprints and embeddings
             // of earlier runs, in the same transaction (SQLite `saveMeeting`).
             let generation = UUID()
-            try await updateMeeting(meetingID) { meeting in
+            // The run is based on the generation the turns had when it
+            // started: if another run was accepted meanwhile, this one is
+            // refused instead of overwriting it.
+            let expectedGeneration = meeting.diarizationGeneration(for: recordingID)
+            try await acceptDiarization(
+                meetingID, recordingID: recordingID, expected: expectedGeneration, newGeneration: generation
+            ) { meeting in
                 meeting.diarizationTurns.removeAll { $0.sourceRecordingID == recordingID }
                 meeting.diarizationTurns.append(contentsOf: turns)
-                meeting.setDiarizationGeneration(generation, for: recordingID)
                 // Corrections describe a specific clustering result. A fresh
                 // model run must not silently inherit mappings for clusters
                 // it recreated.

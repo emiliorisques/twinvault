@@ -750,10 +750,9 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         let generation = UUID()
         // A save that fails after changing the generation changes nothing.
         do {
-            _ = try await repository.updateMeeting(id: meetingID) { meeting in
-                meeting.setDiarizationGeneration(generation, for: micID)
-                throw Abort()
-            }
+            _ = try await repository.acceptDiarization(
+                meetingID: meetingID, recordingID: micID, expectedGeneration: nil, newGeneration: generation
+            ) { _ in throw Abort() }
             XCTFail("expected the abort")
         } catch is Abort {}
         var prints = try await repository.voiceprints()
@@ -763,9 +762,10 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
 
         // The save that accepts the new diarization removes the recording's
         // voiceprints and embeddings in the same transaction.
-        _ = try await repository.updateMeeting(id: meetingID) { meeting in
+        _ = try await repository.acceptDiarization(
+            meetingID: meetingID, recordingID: micID, expectedGeneration: nil, newGeneration: generation
+        ) { meeting in
             meeting.diarizationTurns.removeAll { $0.sourceRecordingID == micID }
-            meeting.setDiarizationGeneration(generation, for: micID)
         }
         prints = try await repository.voiceprints()
         XCTAssertEqual(prints.map(\.sourceRecordingID), [system.id], "other recordings are unaffected")
@@ -863,6 +863,140 @@ final class VoiceEchoAndDecisionTests: XCTestCase {
         await store.invalidateDiarization(meetingID: meetingID, recordingID: microphone.id, keeping: current)
         let prints = await store.voiceprints()
         XCTAssertTrue(prints.isEmpty)
+    }
+
+    // MARK: Review r5
+
+    private func namedOnMicrophone(_ meeting: Meeting, _ person: Person) -> Meeting {
+        var named = meeting
+        let participant = MeetingParticipant(meetingID: meetingID, personID: person.id)
+        named.participants = [participant]
+        named.speakerPersonAssignments = [MeetingSpeakerPersonAssignment(
+            meetingID: meetingID, meetingParticipantID: participant.id,
+            sourceRecordingID: microphone.id, canonicalTemporarySpeakerID: "speaker-2"
+        )]
+        return named
+    }
+
+    func testStaleCopyCannotRestoreAnInvalidatedGeneration() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        let repository = fixture.repository
+        try await repository.save(ana)
+        let micID = microphone.id
+        let g1 = UUID(), g2 = UUID()
+        _ = try await repository.acceptDiarization(meetingID: meetingID, recordingID: micID, expectedGeneration: nil, newGeneration: g1) { _ in }
+        let copyG1 = namedOnMicrophone(try await storedMeeting(repository), ana)
+        let model = fixture.model
+        await model.load()   // the app holds the G1 copy too
+
+        // Re-diarization to G2, the voice named Ana again and its voiceprint saved.
+        _ = try await repository.acceptDiarization(meetingID: meetingID, recordingID: micID, expectedGeneration: g1, newGeneration: g2) { _ in }
+        try await repository.save(namedOnMicrophone(try await storedMeeting(repository), ana))
+        func print(_ generation: UUID) -> Voiceprint {
+            Voiceprint(personID: ana.id, vector: vector(0), sourceMeetingID: meetingID, sourceRecordingID: micID,
+                       sourceTemporarySpeakerID: "speaker-2", sourceDiarizationGeneration: generation)
+        }
+        let saved = try await repository.replaceVoiceprintOfNamedVoice(print(g2), cap: 12)
+        XCTAssertEqual(saved, .saved)
+
+        // Saving the G1 copy is rejected and deletes nothing.
+        do {
+            try await repository.save(copyG1)
+            XCTFail("a stale copy must be rejected")
+        } catch MeetingRepositoryError.staleDiarization {}
+        let stored = try await storedMeeting(repository)
+        XCTAssertEqual(stored.diarizationGeneration(for: micID), g2)
+        var prints = try await repository.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceDiarizationGeneration), [g2])
+        // A pending G1 insert is refused, and so is a diarization based on G1.
+        let late = try await repository.replaceVoiceprintOfNamedVoice(print(g1), cap: 12)
+        XCTAssertEqual(late, .sourceDiarizationReplaced)
+        do {
+            _ = try await repository.acceptDiarization(meetingID: meetingID, recordingID: micID, expectedGeneration: g1, newGeneration: UUID()) { _ in }
+            XCTFail("a diarization based on an old generation must be rejected")
+        } catch MeetingRepositoryError.staleDiarization {}
+        // The app's own stale copy is refused too (naming shows an error).
+        await model.nameVoice(meetingID: meetingID, voice: ownerVoice, personID: ana.id)
+        XCTAssertNotNil(model.errorMessage)
+        prints = try await repository.voiceprints()
+        XCTAssertEqual(prints.map(\.sourceDiarizationGeneration), [g2])
+        let after = try await storedMeeting(repository)
+        XCTAssertNil(VoiceNaming.assignedPersonID(of: ownerVoice, in: after))
+    }
+
+    func testCachedEmbeddingOfAnOlderGenerationGivesNoVoiceprint() async throws {
+        let fixture = try await makeModel(micEchoAngle: 180)
+        let ana = Person(displayName: "Ana")
+        let repository = fixture.repository
+        try await repository.save(ana)
+        let micID = microphone.id
+        let g1 = UUID(), g2 = UUID()
+        _ = try await repository.acceptDiarization(meetingID: meetingID, recordingID: micID, expectedGeneration: nil, newGeneration: g1) { _ in }
+        let written = try await repository.replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: micID, generation: g1,
+            with: [embedding(microphone, "speaker-1", angle: 300), embedding(microphone, "speaker-2", angle: 180)]
+        )
+        XCTAssertEqual(written, .saved)
+        let model = fixture.model
+        await model.load()
+        await model.loadVoiceData(meetingID: meetingID)   // the cache holds G1
+
+        // G2 reuses the ids; no G2 embedding exists yet. The app reloads the
+        // meeting (G2) but keeps its G1 cache.
+        _ = try await repository.acceptDiarization(meetingID: meetingID, recordingID: micID, expectedGeneration: g1, newGeneration: g2) { _ in }
+        await model.load()
+        let g2Meeting = try await storedMeeting(repository)
+        let staleCache = [MeetingVoiceEmbedding(
+            meetingID: meetingID, sourceRecordingID: micID, temporarySpeakerID: "speaker-2",
+            vector: vector(180), speechDuration: 10, diarizationGeneration: g1
+        )]
+        XCTAssertNil(VoiceNaming.embedding(of: micVoice, in: g2Meeting, embeddings: staleCache))
+
+        await model.nameVoice(meetingID: meetingID, voice: micVoice, personID: ana.id)
+        XCTAssertNil(model.errorMessage)
+        let stored = try await storedMeeting(repository)
+        XCTAssertEqual(VoiceNaming.assignedPersonID(of: micVoice, in: stored), ana.id, "the name is kept")
+        let prints = try await repository.voiceprints()
+        XCTAssertTrue(prints.isEmpty, "no voiceprint from a G1 vector stamped as G2")
+    }
+
+    func testColumnMigrationWaitsForAnotherProcessThatAddsThemFirst() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "TwinVaultEchoRace-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = VaultPaths(root: root)
+        do {
+            let repository = try SQLiteMeetingRepository(paths: paths)
+            try await repository.save(makeMeeting())
+        }
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(paths.sqliteStore.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+        sqlite3_busy_timeout(other, 5_000)
+        func exec(_ sql: String) {
+            XCTAssertEqual(sqlite3_exec(other, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(other)))
+        }
+        // The previous schema; then the other process starts migrating and
+        // holds the write lock.
+        exec("ALTER TABLE voiceprints DROP COLUMN source_diarization_generation")
+        exec("ALTER TABLE meeting_voice_embeddings DROP COLUMN diarization_generation")
+        exec("BEGIN IMMEDIATE")
+        let opening = Task.detached {
+            let repository = try SQLiteMeetingRepository(paths: paths)
+            return try await repository.voiceprints().count
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        exec("ALTER TABLE voiceprints ADD COLUMN source_diarization_generation TEXT")
+        exec("ALTER TABLE meeting_voice_embeddings ADD COLUMN diarization_generation TEXT")
+        exec("COMMIT")
+        // This build re-checks under the lock instead of adding them twice.
+        let count = try await opening.value
+        XCTAssertEqual(count, 0)
+        // Two builds opening at once both succeed.
+        async let first = Task.detached { try await SQLiteMeetingRepository(paths: paths).voiceprints().count }.value
+        async let second = Task.detached { try await SQLiteMeetingRepository(paths: paths).voiceprints().count }.value
+        let both = try await [first, second]
+        XCTAssertEqual(both, [0, 0])
     }
 
     // MARK: Helpers
