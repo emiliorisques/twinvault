@@ -23,7 +23,8 @@ struct VoiceNamingView: View {
             .filter { $0.assignedPersonID == nil && !VoiceNaming.isDeferred($0.voice, in: current) }
         let splits = model.voiceSplitSuggestions(meetingID: meeting.id)
         let undoable = recentlyDiscarded.filter { VoiceNaming.isNotAVoice($0, in: current) }
-        Group {
+        VStack(alignment: .leading, spacing: 8) {
+            VoiceprintComputationPrompt(meeting: current)
             if !items.isEmpty || !splits.isEmpty || !undoable.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("¿Quién habla?").font(.headline)
@@ -166,6 +167,45 @@ struct VoiceNamingView: View {
             Button("Son distintas") {
                 Task { await model.markVoicesDistinct(meetingID: meeting.id, split: split) }
             }
+        }
+    }
+}
+
+/// «Calcular huellas»: shown only when a diarized channel of the meeting has
+/// no voice embeddings (diarized before they existed). Computes them from
+/// the existing turns on this Mac, without changing voices or names, and
+/// then keeps the voiceprints of the voices already named.
+struct VoiceprintComputationPrompt: View {
+    @Environment(AppModel.self) private var model
+    let meeting: Meeting
+
+    var body: some View {
+        let missing = model.recordingsMissingVoiceEmbeddings(meetingID: meeting.id)
+        if let activity = model.voiceprintComputation, activity.meetingID == meeting.id {
+            HStack {
+                if let fraction = activity.fractionCompleted {
+                    ProgressView(value: fraction).frame(width: 100)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text("Calculando huellas de voz en este Mac (\(activity.completedRecordings)/\(activity.totalRecordings))…")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancelar", role: .cancel) { model.cancelComputingVoiceprints() }
+            }
+            .font(.callout)
+        } else if !missing.isEmpty, model.voiceEmbeddingExtractor != nil {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: "waveform.badge.plus")
+                Text("Esta reunión se separó por voces antes de que existieran las huellas: sin ellas no se reconocen voces conocidas ni el eco de la llamada. Se calculan en este Mac a partir de las voces actuales, sin cambiarlas ni tocar los nombres.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Calcular huellas") { model.startComputingVoiceprints(meetingID: meeting.id) }
+                    .disabled(!model.canComputeVoiceprints(meetingID: meeting.id))
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 }

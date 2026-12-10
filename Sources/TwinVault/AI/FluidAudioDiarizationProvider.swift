@@ -336,7 +336,7 @@ struct DiarizationStabilityReconciler: Sendable {
     }
 }
 
-actor FluidAudioDiarizationProvider: VoiceEmbeddingDiarizationProvider, ModelPreparing {
+actor FluidAudioDiarizationProvider: VoiceEmbeddingDiarizationProvider, VoiceEmbeddingExtracting, ModelPreparing {
     func prepareLocalModels() async -> ModelPreparationResult {
         await (engine as? any ModelPreparing)?.prepareLocalModels() ?? .ready
     }
@@ -365,8 +365,13 @@ actor FluidAudioDiarizationProvider: VoiceEmbeddingDiarizationProvider, ModelPre
         try await diarizeWithVoiceEmbeddings(request).turns
     }
 
-    func diarizeWithVoiceEmbeddings(_ request: DiarizationRequest) async throws -> DiarizationOutput {
-        let recording = request.recording
+    /// The engine's turns for a recording, on the same (levelled, for the
+    /// microphone) audio and settings as a diarization run.
+    private func engineTurns(
+        recording: AudioRecordingReference,
+        expectedSpeakerCount: Int?,
+        progressHandler: (@Sendable (DiarizationProgress) -> Void)?
+    ) async throws -> [LocalDiarizationEngineTurn] {
         let component = recording.relativePath
         guard !component.isEmpty, (component as NSString).lastPathComponent == component else {
             throw LocalDiarizationError.invalidRecordingReference
@@ -415,12 +420,20 @@ actor FluidAudioDiarizationProvider: VoiceEmbeddingDiarizationProvider, ModelPre
             }
         }
         let tuning = LocalDiarizationTuning(
-            expectedSpeakerCount: request.expectedSpeakerCount,
+            expectedSpeakerCount: expectedSpeakerCount,
             keepsShortTurns: recording.channel == .microphone && keepsShortMicrophoneTurns
         )
-        let engineTurns = try await engine.diarize(
+        return try await engine.diarize(
             fileURL: analysisURL,
             tuning: tuning,
+            progressHandler: progressHandler
+        )
+    }
+
+    func diarizeWithVoiceEmbeddings(_ request: DiarizationRequest) async throws -> DiarizationOutput {
+        let recording = request.recording
+        let engineTurns = try await engineTurns(
+            recording: recording, expectedSpeakerCount: request.expectedSpeakerCount,
             progressHandler: request.progressHandler
         )
         // The stability pass may fold a brief speaker into a dominant one;
@@ -465,5 +478,25 @@ actor FluidAudioDiarizationProvider: VoiceEmbeddingDiarizationProvider, ModelPre
             }
         }
         return DiarizationOutput(turns: turns, voiceEmbeddings: embeddings)
+    }
+
+    /// «Calcular huellas»: the existing turns keep their speakers; a fresh
+    /// engine pass over the same audio only provides the embeddings
+    /// (`TurnEmbeddingMapper`). Same extractor and settings as diarization.
+    func voiceEmbeddings(
+        for turns: [DiarizationTurn],
+        recording: AudioRecordingReference,
+        progressHandler: (@Sendable (DiarizationProgress) -> Void)?
+    ) async throws -> [String: (vector: [Float], speechDuration: TimeInterval)] {
+        let own = turns.filter { $0.sourceRecordingID == recording.id }
+        guard !own.isEmpty else { return [:] }
+        let engineTurns = try await engineTurns(
+            recording: recording, expectedSpeakerCount: nil, progressHandler: progressHandler
+        )
+        try Task.checkCancellation()
+        return TurnEmbeddingMapper.embeddings(
+            existingTurns: own,
+            engineSegments: engineTurns.map { ($0.startTime, $0.endTime, $0.embedding) }
+        )
     }
 }

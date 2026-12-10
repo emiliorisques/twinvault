@@ -27,6 +27,32 @@ enum MeetingActiveWork: Equatable {
     case evidenceMaintenance
     /// A local model is writing the summary draft.
     case summarizing
+    /// «Calcular huellas»: voice embeddings from the existing turns.
+    case computingVoiceprints(VoiceprintComputationActivity)
+}
+
+/// Progress of «Calcular huellas» on one meeting.
+struct VoiceprintComputationActivity: Equatable, Sendable {
+    let meetingID: UUID
+    let totalRecordings: Int
+    var completedRecordings: Int
+    var progress: DiarizationProgress?
+
+    var fractionCompleted: Double? {
+        guard totalRecordings > 0 else { return nil }
+        let current = progress?.fractionCompleted ?? 0
+        return min(1, (Double(completedRecordings) + current) / Double(totalRecordings))
+    }
+}
+
+/// What one «Calcular huellas» run did.
+struct VoiceprintComputationOutcome: Equatable, Sendable {
+    var recordingsWithNewEmbeddings = 0
+    var voiceprintsCreated = 0
+    /// Recordings left alone: re-diarized during the run, no embedding
+    /// produced, or the meeting was deleted.
+    var skippedRecordings = 0
+    var cancelled = false
 }
 
 enum TranscriptionCommitError: Error, LocalizedError {
@@ -450,6 +476,15 @@ final class AppModel {
     var voiceprintStore: (any VoiceprintStore)?
     private(set) var voiceprints: [Voiceprint] = []
     private(set) var meetingVoiceEmbeddings: [UUID: [MeetingVoiceEmbedding]] = [:]
+    /// «Calcular huellas» in progress, if any.
+    private(set) var voiceprintComputation: VoiceprintComputationActivity?
+    private var voiceprintComputationTask: Task<Void, Never>?
+    /// The extractor «Calcular huellas» uses; by default the diarization
+    /// provider (the same FluidAudio models). Tests set a fake.
+    var voiceEmbeddingExtractorOverride: (any VoiceEmbeddingExtracting)?
+    var voiceEmbeddingExtractor: (any VoiceEmbeddingExtracting)? {
+        voiceEmbeddingExtractorOverride ?? diarizationProvider as? any VoiceEmbeddingExtracting
+    }
     private var processingStage: MeetingProcessingStage?
     /// Phase 5: warnings of the chain's concurrent jobs, by serial position,
     /// merged in that order when the chain ends.
@@ -1096,11 +1131,12 @@ final class AppModel {
     /// Keeps the named voice's embedding as a voiceprint of that person
     /// (capped per person). Not for a microphone echo of the call (a
     /// loudspeaker copy of the voice) nor for voices with too little speech.
+    @discardableResult
     private func recordVoiceprint(
         meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String, personID: UUID
-    ) async {
+    ) async -> Bool {
         guard let store = voiceprintStore,
-              let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+              let meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
         // A cache missing or holding embeddings of another diarization
         // generation for this recording is reloaded; if no embedding of the
         // current generation exists, no voiceprint is recorded.
@@ -1120,7 +1156,7 @@ final class AppModel {
               let embedding = VoiceNaming.embedding(
                 of: voice, in: meeting, embeddings: meetingVoiceEmbeddings[meetingID] ?? []
               ),
-              embedding.speechDuration >= VoiceIdentityPolicy.minimumSpeechForVoiceprint else { return }
+              embedding.speechDuration >= VoiceIdentityPolicy.minimumSpeechForVoiceprint else { return false }
         do {
             // Replaces the voice's earlier voiceprints in the same step as
             // the name check: refused, touching nothing, if the name was
@@ -1137,11 +1173,139 @@ final class AppModel {
             )
             // The meeting was deleted meanwhile: nothing was stored and
             // nothing is shown as saved.
-            guard result == .saved else { return }
+            guard result == .saved else { return false }
             voiceprints = try await store.voiceprints()
+            return true
         } catch {
             errorMessage = "El nombre se ha guardado, pero no la huella de voz. \(error.localizedDescription)"
+            return false
         }
+    }
+
+    // MARK: «Calcular huellas» (11 Dec)
+
+    /// Recordings of the meeting with diarization turns but no stored voice
+    /// embeddings (diarized before embeddings existed). Uses the embeddings
+    /// loaded by `loadVoiceData`; empty until they are loaded.
+    func recordingsMissingVoiceEmbeddings(meetingID: UUID) -> [AudioRecordingReference] {
+        // Not loaded yet: nothing is known to be missing.
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
+              let loaded = meetingVoiceEmbeddings[meetingID] else { return [] }
+        let embedded = Set(loaded.map(\.sourceRecordingID))
+        return meeting.audioRecordings.filter { recording in
+            !embedded.contains(recording.id)
+                && meeting.diarizationTurns.contains { $0.sourceRecordingID == recording.id }
+        }
+    }
+
+    /// Whether «Calcular huellas» can be offered (and run) now.
+    func canComputeVoiceprints(meetingID: UUID) -> Bool {
+        voiceprintStore != nil && voiceEmbeddingExtractor != nil
+            && !recordingsMissingVoiceEmbeddings(meetingID: meetingID).isEmpty
+            && activeWork(for: meetingID) == nil && voiceprintComputation == nil
+            && diarizationActivity == nil
+    }
+
+    func startComputingVoiceprints(meetingID: UUID) {
+        guard voiceprintComputationTask == nil, canComputeVoiceprints(meetingID: meetingID) else { return }
+        voiceprintComputationTask = Task { @MainActor [weak self] in
+            defer { self?.voiceprintComputationTask = nil }
+            await self?.computeVoiceprints(meetingID: meetingID)
+        }
+    }
+
+    func cancelComputingVoiceprints() {
+        voiceprintComputationTask?.cancel()
+    }
+
+    /// «Calcular huellas»: for each recording with turns but no embeddings,
+    /// computes the per-voice embeddings from the EXISTING turns with the
+    /// diarization's own extractor and stores them. Turns, names,
+    /// assignments and decisions are not touched (the meeting is not saved).
+    /// Then each voice the owner named gets its voiceprint through the
+    /// normal guarded path (`recordVoiceprint`: ≥ 4 s of speech, not «No es
+    /// una voz», not a microphone echo, per-person cap, refused if the name
+    /// was removed meanwhile). Runs locally; cancellable between and within
+    /// recordings. A recording re-diarized during the run is skipped
+    /// (`DiarizationGenerationToken`; with per-recording generations in the
+    /// store, the token becomes the generation and the replace is guarded).
+    @discardableResult
+    func computeVoiceprints(meetingID: UUID) async -> VoiceprintComputationOutcome {
+        var outcome = VoiceprintComputationOutcome()
+        guard let store = voiceprintStore, let extractor = voiceEmbeddingExtractor,
+              voiceprintComputation == nil else { return outcome }
+        if meetingVoiceEmbeddings[meetingID] == nil { await loadVoiceData(meetingID: meetingID) }
+        let recordings = recordingsMissingVoiceEmbeddings(meetingID: meetingID)
+        guard !recordings.isEmpty else { return outcome }
+        voiceprintComputation = VoiceprintComputationActivity(
+            meetingID: meetingID, totalRecordings: recordings.count, completedRecordings: 0
+        )
+        defer { voiceprintComputation = nil }
+        for recording in recordings {
+            if Task.isCancelled { outcome.cancelled = true; return outcome }
+            guard let meeting = meetings.first(where: { $0.id == meetingID }) else {
+                outcome.skippedRecordings += 1
+                continue
+            }
+            let generation = DiarizationGenerationToken.current(of: meeting, recordingID: recording.id)
+            let turns = meeting.diarizationTurns.filter { $0.sourceRecordingID == recording.id }
+            do {
+                let raw = try await extractor.voiceEmbeddings(
+                    for: turns, recording: recording,
+                    progressHandler: { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            guard self?.voiceprintComputation?.meetingID == meetingID else { return }
+                            self?.voiceprintComputation?.progress = progress
+                        }
+                    }
+                )
+                try Task.checkCancellation()
+                let stored = try await repository.meeting(id: meetingID)
+                guard let stored,
+                      DiarizationGenerationToken.current(of: stored, recordingID: recording.id) == generation,
+                      !raw.isEmpty else {
+                    outcome.skippedRecordings += 1
+                    voiceprintComputation?.completedRecordings += 1
+                    continue
+                }
+                let embeddings = raw.map { speaker, value in
+                    MeetingVoiceEmbedding(
+                        meetingID: meetingID, sourceRecordingID: recording.id, temporarySpeakerID: speaker,
+                        vector: value.vector, speechDuration: value.speechDuration
+                    )
+                }.sorted { $0.temporarySpeakerID < $1.temporarySpeakerID }
+                let result = try await store.replaceMeetingVoiceEmbeddings(
+                    meetingID: meetingID, sourceRecordingID: recording.id, with: embeddings
+                )
+                if result == .saved { outcome.recordingsWithNewEmbeddings += 1 } else { outcome.skippedRecordings += 1 }
+            } catch is CancellationError {
+                outcome.cancelled = true
+                return outcome
+            } catch {
+                if Task.isCancelled { outcome.cancelled = true; return outcome }
+                errorMessage = "No se pudieron calcular las huellas. \(error.localizedDescription)"
+                outcome.skippedRecordings += 1
+            }
+            voiceprintComputation?.completedRecordings += 1
+        }
+        meetingVoiceEmbeddings[meetingID] = (try? await store.meetingVoiceEmbeddings(meetingID: meetingID)) ?? []
+        // Voiceprints for the voices the owner already named.
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return outcome }
+        let embeddedRecordings = Set((meetingVoiceEmbeddings[meetingID] ?? []).map(\.sourceRecordingID))
+        for assignment in meeting.speakerPersonAssignments where assignment.basis == .userConfirmed
+            && recordings.contains(where: { $0.id == assignment.sourceRecordingID })
+            && embeddedRecordings.contains(assignment.sourceRecordingID) {
+            if Task.isCancelled { outcome.cancelled = true; break }
+            guard let personID = meeting.participants.first(where: { $0.id == assignment.meetingParticipantID })?.personID
+            else { continue }
+            if await recordVoiceprint(
+                meetingID: meetingID, sourceRecordingID: assignment.sourceRecordingID,
+                temporarySpeakerID: assignment.canonicalTemporarySpeakerID, personID: personID
+            ) {
+                outcome.voiceprintsCreated += 1
+            }
+        }
+        return outcome
     }
 
     /// The owner deletes a person's voiceprints; names already given stay.
@@ -1682,6 +1846,9 @@ final class AppModel {
     /// meeting, ignoring recording and deletion.
     private func workInProgress(on meetingID: UUID) -> MeetingActiveWork? {
         if processingMeetingID == meetingID { return .automaticProcessing }
+        if let activity = voiceprintComputation, activity.meetingID == meetingID {
+            return .computingVoiceprints(activity)
+        }
         if summarizingMeetingID == meetingID || summaryTaskMeetingID == meetingID { return .summarizing }
         if let activity = transcriptionActivity, activity.meetingID == meetingID {
             return .transcribing(activity)
@@ -1705,7 +1872,7 @@ final class AppModel {
     func canDeleteMeeting(_ meetingID: UUID) -> Bool {
         switch activeWork(for: meetingID) {
         case .recording, .deleting, .evidenceMaintenance: false
-        case .none, .automaticProcessing, .transcribing, .diarizing, .summarizing: true
+        case .none, .automaticProcessing, .transcribing, .diarizing, .summarizing, .computingVoiceprints: true
         }
     }
 
@@ -1724,6 +1891,10 @@ final class AppModel {
             pending.append(task)
         }
         if diarizationTaskMeetingID == meetingID, let task = diarizationTask {
+            task.cancel()
+            pending.append(task)
+        }
+        if voiceprintComputation?.meetingID == meetingID, let task = voiceprintComputationTask {
             task.cancel()
             pending.append(task)
         }

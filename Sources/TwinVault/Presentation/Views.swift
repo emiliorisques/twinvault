@@ -625,6 +625,11 @@ struct MeetingActivityBanner: View {
                 fraction: nil,
                 text: "Generando el resumen en este Mac…",
                 cancel: model.summaryTaskMeetingID == meeting.id ? { model.cancelSummaryGeneration() } : nil
+            )        case let .computingVoiceprints(activity):
+            row(
+                fraction: activity.fractionCompleted,
+                text: "Calculando huellas de voz en este Mac (\(activity.completedRecordings)/\(activity.totalRecordings))…",
+                cancel: { model.cancelComputingVoiceprints() }
             )
         }
     }

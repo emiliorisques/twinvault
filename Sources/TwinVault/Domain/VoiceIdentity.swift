@@ -915,3 +915,71 @@ enum EchoTimeline {
         return total
     }
 }
+
+// MARK: - «Calcular huellas» (11 Dec)
+
+/// Computes per-speaker voice embeddings for a recording's EXISTING
+/// diarization turns, without changing them. Meetings diarized before
+/// embeddings existed have turns (and often names) but no embeddings, so
+/// neither voiceprints nor the acoustic echo test work for them.
+protocol VoiceEmbeddingExtracting: Sendable {
+    /// Raw `temporarySpeakerID` → embedding (and the speaker's speech time).
+    /// Speakers without a usable embedding are left out.
+    func voiceEmbeddings(
+        for turns: [DiarizationTurn],
+        recording: AudioRecordingReference,
+        progressHandler: (@Sendable (DiarizationProgress) -> Void)?
+    ) async throws -> [String: (vector: [Float], speechDuration: TimeInterval)]
+}
+
+/// Gives the existing turns the embeddings of a fresh engine pass over the
+/// same audio. The fresh pass's clustering is ignored: each engine segment's
+/// embedding goes to the existing speaker whose turns cover most of it, and
+/// only when that covers more than `minimumCoverage` of the segment (so a
+/// segment straddling two existing speakers contaminates neither). A
+/// speaker's vector is the coverage-weighted mean, as in diarization; its
+/// speech time is the duration of its own turns, as in diarization.
+enum TurnEmbeddingMapper {
+    static let minimumCoverage = 0.5
+
+    static func embeddings(
+        existingTurns: [DiarizationTurn],
+        engineSegments: [(startTime: TimeInterval, endTime: TimeInterval, embedding: [Float]?)]
+    ) -> [String: (vector: [Float], speechDuration: TimeInterval)] {
+        var items: [String: [(vector: [Float], weight: Double)]] = [:]
+        for segment in engineSegments {
+            guard let embedding = segment.embedding, segment.endTime > segment.startTime else { continue }
+            var coverage: [String: TimeInterval] = [:]
+            for turn in existingTurns {
+                let overlap = min(turn.endTime, segment.endTime) - max(turn.startTime, segment.startTime)
+                if overlap > 0 { coverage[turn.temporarySpeakerID, default: 0] += overlap }
+            }
+            guard let best = coverage.max(by: { $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value }),
+                  best.value > minimumCoverage * (segment.endTime - segment.startTime) else { continue }
+            items[best.key, default: []].append((embedding, best.value))
+        }
+        var result: [String: (vector: [Float], speechDuration: TimeInterval)] = [:]
+        for (speaker, list) in items {
+            guard let vector = VoiceVector.mean(list) else { continue }
+            let speech = existingTurns.filter { $0.temporarySpeakerID == speaker }
+                .reduce(0) { $0 + max(0, $1.endTime - $1.startTime) }
+            result[speaker] = (vector, speech)
+        }
+        return result
+    }
+}
+
+/// Which diarization run of a recording embeddings are computed for.
+/// Today: the ids of its turns (a re-diarization replaces them all). When
+/// the store records a per-recording diarization generation, this becomes
+/// that generation (`currentDiarizationGeneration(meetingID:recordingID:)`)
+/// and is passed to the guarded replace, which rejects a stale one.
+struct DiarizationGenerationToken: Equatable, Sendable {
+    let value: String
+
+    static func current(of meeting: Meeting, recordingID: UUID) -> DiarizationGenerationToken {
+        DiarizationGenerationToken(value: meeting.diarizationTurns
+            .filter { $0.sourceRecordingID == recordingID }
+            .map(\.id.uuidString).sorted().joined(separator: ","))
+    }
+}
