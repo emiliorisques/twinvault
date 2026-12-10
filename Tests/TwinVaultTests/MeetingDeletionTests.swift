@@ -1645,6 +1645,66 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertTrue(model.pendingFileCleanupPaths.contains(stray.standardizedFileURL.path))
     }
 
+    // MARK: Retryable vs held, in the message and the UI (Codex r13 P2)
+
+    /// Only held files remain: the message does not promise a retry, asks
+    /// for manual review, and «Reintentar» has nothing to act upon.
+    func testOnlyHeldFilesAreNotPresentedAsRetried() async throws {
+        let fixture = try await deletionFixture()
+        let audioEntry = "audio/\(fixture.audio.lastPathComponent)"
+        fixture.model.pendingCleanupFingerprintFailure = { $0 == audioEntry }
+        fixture.model.fileOperations = MeetingFileOperations(trashItem: fileOperations().trashItem)
+
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        let message = try XCTUnwrap(fixture.model.errorMessage)
+        XCTAssertTrue(message.contains("no está completo"), message)
+        XCTAssertFalse(message.localizedCaseInsensitiveContains("se volverá"), message)
+        XCTAssertTrue(message.contains("a mano"), message)
+        XCTAssertTrue(message.contains(fixture.audio.standardizedFileURL.path), message)
+        XCTAssertTrue(fixture.model.hasIncompleteDeletion)
+        XCTAssertEqual(fixture.model.heldFileCleanupPaths, [fixture.audio.standardizedFileURL.path])
+        XCTAssertEqual(fixture.model.retryableFileCleanupPaths, [])
+        XCTAssertFalse(fixture.model.canRetryPendingFileCleanup)
+    }
+
+    /// Only retryable files remain: the message says they will be retried
+    /// and «Reintentar» is offered.
+    func testRetryableFilesArePresentedAsRetried() async throws {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, _) = try await addMeeting(to: repository, title: "Reintento")
+        let model = makeModel(repository)
+        model.fileOperations = MeetingFileOperations(
+            trashItem: fileOperations().trashItem,
+            removeItem: { url in
+                if url.pathExtension == "m4a" { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+        )
+        await model.load()
+
+        await model.deleteMeeting(meetingID: meeting.id)
+
+        let message = try XCTUnwrap(model.errorMessage)
+        XCTAssertTrue(message.contains("se volverá(n) a intentar"), message)
+        XCTAssertFalse(message.contains("a mano"), message)
+        XCTAssertEqual(model.retryableFileCleanupPaths, [audio.standardizedFileURL.path])
+        XCTAssertEqual(model.heldFileCleanupPaths, [])
+        XCTAssertTrue(model.canRetryPendingFileCleanup)
+    }
+
+    /// `record(_:)` keeps each file's fingerprint with its entry.
+    func testRecordStoresTheFingerprint() throws {
+        let file = paths.audioDirectory.appending(path: "anotado.m4a")
+        try Data("x".utf8).write(to: file)
+        try record.record([file])
+        guard case .record(let stored) = record.loadRecord() else { return XCTFail("unreadable") }
+        XCTAssertEqual(stored.entryFingerprints.map(\.path), ["audio/anotado.m4a"])
+        XCTAssertNotNil(stored.entryFingerprints.first?.sha256)
+        // The list itself stays a bare list.
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: record.storeURL)), ["audio/anotado.m4a"])
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default

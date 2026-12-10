@@ -230,6 +230,18 @@ struct HomeView: View {
         return today.prefix(1).uppercased() + today.dropFirst() + " · " + meetings + " en los próximos 7 días"
     }
 
+    /// Retryable and held leftovers, told apart.
+    private var incompleteDeletionText: String {
+        var parts: [String] = []
+        if !model.retryableFileCleanupPaths.isEmpty {
+            parts.append("quedan \(model.retryableFileCleanupPaths.count) archivo(s) de reuniones borradas en el Mac que se volverán a intentar borrar")
+        }
+        if !model.heldFileCleanupPaths.isEmpty {
+            parts.append("\(model.heldFileCleanupPaths.count) archivo(s) se conservan para que los revises y borres a mano")
+        }
+        return "Borrado incompleto: " + parts.joined(separator: "; ") + "."
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -240,12 +252,16 @@ struct HomeView: View {
                         Label(
                             model.pendingFileCleanupUnreadable
                                 ? "Borrado incompleto: el registro de limpieza no se puede leer y puede haber archivos de reuniones borradas en el Mac."
-                                : "Borrado incompleto: quedan \(model.pendingFileCleanupPaths.count) archivo(s) de reuniones borradas en el Mac.",
+                                : incompleteDeletionText,
                             systemImage: "exclamationmark.triangle"
                         )
                         .foregroundStyle(.orange)
                         Spacer()
-                        Button("Reintentar") { Task { await model.retryPendingFileCleanupFromStore() } }
+                        // Held files are never retried: only offer the
+                        // button when there is something to retry.
+                        if model.canRetryPendingFileCleanup {
+                            Button("Reintentar") { Task { await model.retryPendingFileCleanupFromStore() } }
+                        }
                     }
                 }
                 agenda

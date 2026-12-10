@@ -540,13 +540,19 @@ struct PendingFileCleanup: Sendable {
     }
 
     /// Adds `urls` (those directly inside an allowed folder, by path, with
-    /// an expected name) to the list as relative entries.
+    /// an expected name) to the list as relative entries, each with the
+    /// fingerprint (metadata and SHA-256) of the file there now, so a retry
+    /// removes it only while it is still that file.
     /// Throws `RecordError.unreadableRecord`, writing nothing, if the
     /// existing list cannot be read: merging with an unknown list would
     /// overwrite the paths it holds.
     func record(_ urls: [URL]) throws {
         let accepted = urls.compactMap(relativeEntry(for:))
-        try modify { record in record.entries = Array(Set(record.entries + accepted)).sorted() }
+        let fingerprints = accepted.compactMap(fingerprint(of:))
+        try modify { record in
+            record.entries = Array(Set(record.entries + accepted)).sorted()
+            Self.addFingerprints(fingerprints, to: &record)
+        }
     }
 
     /// What is still pending after a retry, by reason. Every entry here

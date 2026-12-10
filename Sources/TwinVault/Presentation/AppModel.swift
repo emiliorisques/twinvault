@@ -152,6 +152,15 @@ final class AppModel {
     /// The cleanup list exists but cannot be read: which files remain is
     /// unknown, so the deletion counts as incomplete.
     private(set) var pendingFileCleanupUnreadable = false
+    /// Listed files that «Reintentar» (and every launch and deletion) acts
+    /// upon. Part of `pendingFileCleanupPaths`.
+    private(set) var retryableFileCleanupPaths: [String] = []
+    /// Files kept without removal (no identity could prove them, replaced,
+    /// or left under a temporary name): never retried; the owner reviews
+    /// and removes them by hand. Part of `pendingFileCleanupPaths`.
+    private(set) var heldFileCleanupPaths: [String] = []
+    /// Whether «Reintentar» has anything to act upon.
+    var canRetryPendingFileCleanup: Bool { !retryableFileCleanupPaths.isEmpty }
     var hasIncompleteDeletion: Bool { pendingFileCleanupUnreadable || !pendingFileCleanupPaths.isEmpty }
 
     /// Points of `deleteMeeting` after which the app could quit.
@@ -274,8 +283,7 @@ final class AppModel {
         let cleanup = pendingFileCleanup
         switch cleanup.loadState() {
         case .missing, .entries([]):
-            pendingFileCleanupUnreadable = false
-            pendingFileCleanupPaths = cleanup.heldDisplayPaths()
+            refreshPendingFileCleanup(cleanup)
             return
         case .unreadable:
             // Left untouched (see `PendingFileCleanup.LoadState`).
@@ -291,7 +299,9 @@ final class AppModel {
 
     private func refreshPendingFileCleanup(_ cleanup: PendingFileCleanup) {
         pendingFileCleanupUnreadable = cleanup.loadState() == .unreadable
-        pendingFileCleanupPaths = cleanup.displayPaths() + cleanup.heldDisplayPaths()
+        retryableFileCleanupPaths = cleanup.displayPaths()
+        heldFileCleanupPaths = cleanup.heldDisplayPaths()
+        pendingFileCleanupPaths = retryableFileCleanupPaths + heldFileCleanupPaths
     }
     private var playbackActivityID: UUID?
     private(set) var meetings: [Meeting] = []
@@ -1534,10 +1544,19 @@ final class AppModel {
         }
         refreshPendingFileCleanup(cleanup)
         if !failed.isEmpty || !held.isEmpty || !failures.isEmpty {
-            errorMessage = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
+            // Retryable files are retried; held ones never are: the owner
+            // has to review and remove them, so the message says which.
+            var message = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
                 + "quedan \(failed.count + held.count) archivo(s) con audio o notas en el Mac. "
-                + "Se volverá a intentar al abrir TwinVault y en el próximo borrado. " + recordNote
-                + failures.joined(separator: " ")
+            if !failed.isEmpty {
+                message += "\(failed.count) se volverá(n) a intentar borrar al abrir TwinVault y en el próximo borrado. "
+            }
+            if !held.isEmpty {
+                message += "\(held.count) se conserva(n) sin borrar porque no se ha podido comprobar que sean de esta reunión; "
+                    + "no se reintentará(n): revísalo(s) y bórralo(s) a mano: "
+                    + held.map { $0.standardizedFileURL.path }.joined(separator: ", ") + ". "
+            }
+            errorMessage = message + recordNote + failures.joined(separator: " ")
         }
         await load()
     }
