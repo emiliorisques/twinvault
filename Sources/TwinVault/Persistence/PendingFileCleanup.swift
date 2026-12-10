@@ -55,6 +55,9 @@ struct PendingFileCleanup: Sendable {
     /// removed; throwing simulates a failed write (disk full, I/O). Always
     /// nil in the app.
     var beforeWrite: (@Sendable (URL) throws -> Void)?
+    /// Test seam: makes `fingerprint(of:)` fail for an entry, as a transient
+    /// read error would. Always nil in the app.
+    var fingerprintFailure: (@Sendable (String) -> Bool)?
 
     var plansURL: URL {
         plansStoreURL ?? storeURL.deletingLastPathComponent().appending(
@@ -149,7 +152,18 @@ struct PendingFileCleanup: Sendable {
     struct Record: Equatable, Sendable {
         var entries: [String] = []
         var plans: [DeletionPlan] = []
+        /// Identity of listed entries (kept in the plans file, since the
+        /// list itself must stay a bare `[String]`). An entry with one is
+        /// removed only if the file still matches it.
+        var entryFingerprints: [FileFingerprint] = []
     }
+
+    /// Owner of the `held` plan that reports stray temporary files (see
+    /// `removeRegularFile`) not tied to a known deletion.
+    static let strayPlanID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    /// Prefix of the exclusive name a file is moved to while it is verified
+    /// and removed.
+    static let temporaryPrefix = ".twinvault-del-"
 
     enum RecordState: Equatable, Sendable {
         case missing
@@ -161,6 +175,7 @@ struct PendingFileCleanup: Sendable {
     private struct StoredPlans: Codable {
         let version: Int
         let plans: [DeletionPlan]
+        var entryFingerprints: [FileFingerprint]?
     }
 
     /// Format 2 of the list, written only by one earlier build: the list and
@@ -221,6 +236,7 @@ struct PendingFileCleanup: Sendable {
             }
             let ids = Set(stored.plans.map(\.meetingID))
             record.plans = stored.plans + record.plans.filter { !ids.contains($0.meetingID) }
+            record.entryFingerprints = stored.entryFingerprints ?? []
         }
         return found ? .record(record) : .missing
     }
@@ -274,6 +290,7 @@ struct PendingFileCleanup: Sendable {
     /// The current fingerprint of a relative entry, reached without
     /// following links; nil if absent or not a regular file.
     func fingerprint(of entry: String) -> FileFingerprint? {
+        if fingerprintFailure?(entry) == true { return nil }
         guard let (folder, name) = parse(entry),
               case .success(let descriptor) = Self.openFolder(folder, trustedAncestor: trustedAncestor) else { return nil }
         defer { close(descriptor) }
@@ -368,11 +385,64 @@ struct PendingFileCleanup: Sendable {
 
     /// Last phase: drops the plan and lists `failed` (files that could not
     /// be removed) as pending entries, in one write.
-    func finishDeletion(meetingID: UUID, failed: [URL]) throws {
+    ///
+    /// Failed files keep the plan's fingerprint as entry identity. `held`
+    /// files (no fingerprint could prove them, or left under a temporary
+    /// name) go to a `held` plan: never removed, shown to the owner.
+    func finishDeletion(meetingID: UUID, failed: [URL], held: [URL] = []) throws {
         try modify { record in
+            let plan = record.plans.first { $0.meetingID == meetingID }
             record.plans.removeAll { $0.meetingID == meetingID }
-            record.entries = Array(Set(record.entries + failed.compactMap(relativeEntry(for:)))).sorted()
+            let entries = failed.compactMap(relativeEntry(for:))
+            record.entries = Array(Set(record.entries + entries)).sorted()
+            Self.addFingerprints(entries.compactMap { plan?.fingerprint(for: $0) }, to: &record)
+            let heldEntries = held.compactMap(relativeEntry(for:))
+            if !heldEntries.isEmpty {
+                record.plans.append(DeletionPlan(
+                    meetingID: meetingID, paths: heldEntries, state: .held, recordingIDs: plan?.recordingIDs,
+                    files: plan?.files?.filter { heldEntries.contains($0.path) }
+                ))
+            }
         }
+    }
+
+    private static func addFingerprints(_ fingerprints: [FileFingerprint], to record: inout Record) {
+        let paths = Set(fingerprints.map(\.path))
+        record.entryFingerprints = record.entryFingerprints.filter { !paths.contains($0.path) } + fingerprints
+    }
+
+    /// Adds `entries` (temporary names left by a removal) to the `held`
+    /// plan of `meetingID` (or the stray plan).
+    private static func hold(_ entries: [String], for meetingID: UUID, in record: inout Record) {
+        guard !entries.isEmpty else { return }
+        if let index = record.plans.firstIndex(where: { $0.meetingID == meetingID && $0.state == .held }) {
+            record.plans[index].paths = Array(Set(record.plans[index].paths + entries)).sorted()
+        } else {
+            record.plans.append(DeletionPlan(meetingID: meetingID, paths: entries.sorted(), state: .held))
+        }
+    }
+
+    /// The identity known for a listed entry: its own, or a plan's.
+    private static func knownFingerprint(for entry: String, in record: Record) -> FileFingerprint? {
+        record.entryFingerprints.first { $0.path == entry }
+            ?? record.plans.lazy.compactMap { $0.fingerprint(for: entry) }.first
+    }
+
+    /// Temporary files (`.twinvault-del-*`) in the allowed folders that no
+    /// plan lists: left by a removal interrupted by a crash. They are never
+    /// removed unverified: this adds them to the stray `held` plan so the
+    /// owner sees them. Listing only; nothing is opened or followed.
+    func reportStrayTemporaryFiles() throws {
+        var found: [String] = []
+        for folder in allowedDirectories {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            found += names.filter { $0.hasPrefix(Self.temporaryPrefix) }.map { folder.lastPathComponent + "/" + $0 }
+        }
+        guard !found.isEmpty else { return }
+        let known = Set(plans().flatMap(\.paths))
+        let strays = found.filter { !known.contains($0) }
+        guard !strays.isEmpty else { return }
+        try modify { record in Self.hold(strays, for: Self.strayPlanID, in: &record) }
     }
 
     /// Drops the plan without touching any file (the meeting still exists).
@@ -397,6 +467,7 @@ struct PendingFileCleanup: Sendable {
         guard let plan = current.plans.first(where: { $0.meetingID == meetingID }) else { return }
         var pending: [String] = []
         var held: [String] = []
+        var stranded: [String] = []
         if plan.files == nil {
             pending = plan.paths.filter { !referenced.contains($0) }
         } else {
@@ -411,6 +482,9 @@ struct PendingFileCleanup: Sendable {
                 ) {
                 case .removed, .absent: break
                 case .changed: held.append(path)
+                case .stranded(let temporary):
+                    held.append(path)
+                    stranded.append(folder.lastPathComponent + "/" + temporary)
                 case .refused, .failed: pending.append(path)
                 }
             }
@@ -423,7 +497,9 @@ struct PendingFileCleanup: Sendable {
                     recordingIDs: plan.recordingIDs, files: plan.files?.filter { held.contains($0.path) }
                 ))
             }
+            Self.hold(stranded, for: meetingID, in: &record)
             record.entries = Array(Set(record.entries + pending)).sorted()
+            Self.addFingerprints(pending.compactMap { plan.fingerprint(for: $0) }, to: &record)
         }
     }
 
@@ -442,6 +518,8 @@ struct PendingFileCleanup: Sendable {
         case .unreadable: throw RecordError.unreadableRecord
         }
         change(&record)
+        let listed = Set(record.entries)
+        record.entryFingerprints = record.entryFingerprints.filter { listed.contains($0.path) }
         try write(record)
     }
 
@@ -486,11 +564,15 @@ struct PendingFileCleanup: Sendable {
         /// The list file cannot be read: nothing was tried and the file was
         /// left as it is.
         var unreadable = false
+        /// Entries whose path a stored meeting uses: skipped, kept listed.
+        var inUse: [String] = []
 
         /// Every entry still pending (none known when `unreadable`).
-        var pending: [String] { Array(Set(failed + refused + unverified)).sorted() }
+        var pending: [String] { Array(Set(failed + refused + unverified + inUse)).sorted() }
         /// Nothing left: every listed file was removed or is already gone.
-        var isEmpty: Bool { !unreadable && failed.isEmpty && refused.isEmpty && unverified.isEmpty }
+        var isEmpty: Bool {
+            !unreadable && failed.isEmpty && refused.isEmpty && unverified.isEmpty && inUse.isEmpty
+        }
     }
 
     /// Tries to remove every listed file safely (see `retryReport()`) and
@@ -499,8 +581,8 @@ struct PendingFileCleanup: Sendable {
     /// list but are not in this value: use `retryReport()` or `load()` for
     /// everything still pending.
     @discardableResult
-    func retry() -> [String] {
-        retryReport().failed
+    func retry(referenced: Set<String> = []) -> [String] {
+        retryReport(referenced: referenced).failed
     }
 
     /// Tries to remove every listed file safely. Only removed or already
@@ -508,36 +590,55 @@ struct PendingFileCleanup: Sendable {
     /// stay and are returned by reason. Legacy absolute entries inside an
     /// allowed folder are migrated first.
     @discardableResult
-    func retryReport() -> RetryResult {
+    ///
+    /// Entries in `referenced` (used by a stored meeting) are skipped and
+    /// kept. An entry with a known fingerprint is removed only if the file
+    /// still matches it; an entry without one (listed by an older build) is
+    /// removed as before: a regular file reached without links.
+    func retryReport(referenced: Set<String> = []) -> RetryResult {
         var result = RetryResult()
         let stored: [String]
-        let plans: [DeletionPlan]
+        var current: Record
         switch loadRecord() {
         case .missing: return result
         case .record(let record):
             stored = record.entries
-            plans = record.plans
+            current = record
         case .unreadable:
             // Unknown content: neither acted upon nor rewritten.
             result.unreadable = true
             return result
         }
+        var stranded: [String] = []
         for stored in stored {
             let entry = migrated(stored) ?? stored
             guard let (folder, name) = parse(entry) else {
                 result.unverified.append(stored)
                 continue
             }
+            if referenced.contains(entry) {
+                result.inUse.append(entry)
+                continue
+            }
             switch Self.removeRegularFile(
-                named: name, in: folder, allowedExtensions: allowedExtensions, trustedAncestor: trustedAncestor
+                named: name, in: folder, allowedExtensions: allowedExtensions, trustedAncestor: trustedAncestor,
+                expected: Self.knownFingerprint(for: entry, in: current)
             ) {
             case .removed, .absent: break
             case .refused, .changed: result.refused.append(entry)
+            case .stranded(let temporary):
+                result.refused.append(entry)
+                stranded.append(folder.lastPathComponent + "/" + temporary)
             case .failed: result.failed.append(entry)
             }
         }
-        // Plans are left as they are: they belong to deletions in progress.
-        try? write(Record(entries: result.pending, plans: plans))
+        // Plans are left as they are (they belong to deletions in progress),
+        // except for temporary names left by this retry, which are held.
+        current.entries = result.pending
+        Self.hold(stranded, for: Self.strayPlanID, in: &current)
+        let listed = Set(current.entries)
+        current.entryFingerprints = current.entryFingerprints.filter { listed.contains($0.path) }
+        try? write(current)
         return result
     }
 
@@ -587,8 +688,12 @@ struct PendingFileCleanup: Sendable {
         /// name, or a folder on the way is a link: left alone, and the entry
         /// stays pending.
         case refused
-        /// Not the expected file any more (another inode, size or date).
+        /// Not the expected file any more (another inode, size, date or
+        /// content); left in place under its name.
         case changed
+        /// Not the expected file, and its name was taken meanwhile, so it is
+        /// left under this temporary name (never removed; to be reported).
+        case stranded(String)
         case failed(Int32)
     }
 
@@ -601,7 +706,8 @@ struct PendingFileCleanup: Sendable {
         in directory: URL,
         allowedExtensions: Set<String> = defaultExtensions,
         trustedAncestor: URL? = nil,
-        expected: FileFingerprint? = nil
+        expected: FileFingerprint? = nil,
+        stage: ((RemovalStage, String) -> Void)? = nil
     ) -> RemovalOutcome {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
               allowedExtensions.contains((name as NSString).pathExtension.lowercased()) else { return .refused }
@@ -617,21 +723,12 @@ struct PendingFileCleanup: Sendable {
         }
         guard (info.st_mode & S_IFMT) == S_IFREG else { return .refused }
         if let expected {
-            // The content must be proven: no hash (older plans) or another
-            // hash or metadata means it is not the original file.
+            // The content must be proven: no hash (older plans) or other
+            // metadata means it is not the original file.
             guard expected.sha256 != nil, FileFingerprint(path: expected.path, info).sameMetadata(as: expected) else {
                 return .changed
             }
-            switch hashedFingerprint(path: expected.path, named: name, in: descriptor) {
-            case .success(let current): guard current == expected else { return .changed }
-            case .failure(let outcome): return outcome.value
-            }
-            // Still the very file that was hashed when it is unlinked.
-            var again = stat()
-            guard fstatat(descriptor, name, &again, AT_SYMLINK_NOFOLLOW) == 0 else {
-                return errno == ENOENT ? .absent : .failed(errno)
-            }
-            guard FileFingerprint(path: expected.path, again).sameMetadata(as: expected) else { return .changed }
+            return removeVerified(name: name, in: descriptor, expected: expected, stage: stage)
         }
         guard unlinkat(descriptor, name, 0) == 0 else {
             return errno == ENOENT ? .absent : .failed(errno)
@@ -640,6 +737,59 @@ struct PendingFileCleanup: Sendable {
     }
 
     struct OutcomeError: Error { let value: RemovalOutcome }
+
+    /// Points of a verified removal, for tests (`stage` parameter).
+    enum RemovalStage: Sendable {
+        /// The file was moved to its temporary name (given).
+        case movedAside
+        /// The file under the temporary name was verified.
+        case verified
+    }
+
+    /// Verified removal, closing the gap between checking a name and
+    /// unlinking it:
+    /// 1. the entry is renamed (`renameatx_np`, `RENAME_EXCL`) to an
+    ///    exclusive temporary name in the same folder;
+    /// 2. it is opened there with `O_NOFOLLOW` and its metadata and SHA-256
+    ///    are checked on the descriptor, then the temporary name is checked
+    ///    to still be that inode;
+    /// 3. only then is the temporary name unlinked.
+    /// On any mismatch the file is renamed back if its name is still free
+    /// (`.changed`); otherwise it stays under the temporary name
+    /// (`.stranded`), which the caller records as held. A temporary file
+    /// left by a crash is reported by `reportStrayTemporaryFiles()`, never
+    /// removed unverified.
+    private static func removeVerified(
+        name: String, in descriptor: Int32, expected: FileFingerprint,
+        stage: ((RemovalStage, String) -> Void)?
+    ) -> RemovalOutcome {
+        let pathExtension = (name as NSString).pathExtension
+        let temporary = temporaryPrefix + UUID().uuidString + (pathExtension.isEmpty ? "" : "." + pathExtension)
+        guard renameatx_np(descriptor, name, descriptor, temporary, UInt32(RENAME_EXCL)) == 0 else {
+            return errno == ENOENT ? .absent : .failed(errno)
+        }
+        stage?(.movedAside, temporary)
+        var verified = false
+        if case .success(let current) = hashedFingerprint(path: expected.path, named: temporary, in: descriptor) {
+            verified = current == expected
+        }
+        stage?(.verified, temporary)
+        if verified {
+            var again = stat()
+            if fstatat(descriptor, temporary, &again, AT_SYMLINK_NOFOLLOW) == 0,
+               (again.st_mode & S_IFMT) == S_IFREG,
+               FileFingerprint(path: expected.path, again).sameMetadata(as: expected) {
+                guard unlinkat(descriptor, temporary, 0) == 0 else {
+                    let code = errno
+                    return renameatx_np(descriptor, temporary, descriptor, name, UInt32(RENAME_EXCL)) == 0
+                        ? .failed(code) : .stranded(temporary)
+                }
+                return .removed
+            }
+        }
+        return renameatx_np(descriptor, temporary, descriptor, name, UInt32(RENAME_EXCL)) == 0
+            ? .changed : .stranded(temporary)
+    }
 
     /// Opens `directory` from the trusted ancestor (default: the folder's
     /// grandparent, i.e. the vault's parent), every folder on the way with
@@ -694,11 +844,11 @@ struct PendingFileCleanup: Sendable {
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
         if needsMigration() {
-            try writePlans(record.plans)
+            try writePlans(record.plans, entryFingerprints: record.entryFingerprints)
             try writeList(record.entries)
         } else {
             try writeList(record.entries)
-            try writePlans(record.plans)
+            try writePlans(record.plans, entryFingerprints: record.entryFingerprints)
         }
     }
 
@@ -713,14 +863,16 @@ struct PendingFileCleanup: Sendable {
         }
     }
 
-    private func writePlans(_ plans: [DeletionPlan]) throws {
+    private func writePlans(_ plans: [DeletionPlan], entryFingerprints: [FileFingerprint]) throws {
         try beforeWrite?(plansURL)
-        if plans.isEmpty {
+        if plans.isEmpty && entryFingerprints.isEmpty {
             if FileManager.default.fileExists(atPath: plansURL.path) {
                 try FileManager.default.removeItem(at: plansURL)
             }
         } else {
-            try JSONEncoder().encode(StoredPlans(version: 1, plans: plans)).write(to: plansURL, options: .atomic)
+            try JSONEncoder().encode(StoredPlans(
+                version: 1, plans: plans, entryFingerprints: entryFingerprints.isEmpty ? nil : entryFingerprints
+            )).write(to: plansURL, options: .atomic)
         }
     }
 }

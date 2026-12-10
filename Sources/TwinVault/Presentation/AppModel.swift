@@ -86,6 +86,7 @@ struct SafeRemovalError: Error, LocalizedError {
         switch outcome {
         case .refused: "no se ha borrado porque hay un enlace en su ruta o no es un archivo normal."
         case .changed: "no se ha borrado porque ya no es el archivo de la reunión borrada."
+        case .stranded(let name): "no era el archivo de la reunión borrada y se ha dejado como «\(name)» en la misma carpeta."
         case .failed(let code): "no se ha podido borrar (\(String(cString: strerror(code))))."
         case .removed, .absent: "borrado."
         }
@@ -162,6 +163,11 @@ final class AppModel {
     /// stops the deletion right there, as if the app had quit. Always nil in
     /// the app.
     var deletionInterruption: (@MainActor (DeletionPhase) -> Bool)?
+    /// Test seam: makes fingerprinting fail for an entry. Always nil in the app.
+    var pendingCleanupFingerprintFailure: (@Sendable (String) -> Bool)?
+    /// Whether the last `load()` read the stored meetings. Pending files
+    /// are only removed when the meetings that may use them are known.
+    private(set) var storedMeetingsLoaded = false
 
     private func interrupted(_ phase: DeletionPhase) -> Bool {
         deletionInterruption?(phase) ?? false
@@ -187,6 +193,9 @@ final class AppModel {
         // Plans written inside the list by an earlier build move to their
         // own file first (no-op if the record cannot be read).
         try? cleanup.migrateIfNeeded()
+        // Temporary names left by an interrupted removal are reported (held),
+        // never removed unverified.
+        try? cleanup.reportStrayTemporaryFiles()
         let plans = cleanup.plans().filter { $0.state != .held && !deletingMeetingIDs.contains($0.meetingID) }
         guard !plans.isEmpty else { return }
         let stored: [Meeting]
@@ -229,14 +238,39 @@ final class AppModel {
             ?? audioDirectory.appending(path: ".pending-cleanup.json")
         var allowed = [audioDirectory]
         if let vaultPaths { allowed.append(vaultPaths.root.appending(path: "scripts", directoryHint: .isDirectory)) }
-        return PendingFileCleanup(
+        var cleanup = PendingFileCleanup(
             storeURL: storeURL, allowedDirectories: allowed, trustedAncestor: vaultPaths?.trustedAncestor
         )
+        cleanup.fingerprintFailure = pendingCleanupFingerprintFailure
+        return cleanup
     }
 
     /// Retries removing leftovers of earlier deletions. Silent: what still
     /// fails stays listed and visible through `hasIncompleteDeletion`.
+    /// Paths that a stored meeting uses (as loaded by the last `load()`)
+    /// are skipped; if that load could not read the meetings, nothing is
+    /// removed. `retryPendingFileCleanupFromStore()` reads them afresh.
     func retryPendingFileCleanup() {
+        guard storedMeetingsLoaded else {
+            refreshPendingFileCleanup(pendingFileCleanup)
+            return
+        }
+        retryPendingFileCleanup(referenced: referencedEntries(of: meetings, in: pendingFileCleanup))
+    }
+
+    /// The same, reading the stored meetings from the repository first (the
+    /// owner's «Reintentar» and every deletion). If they cannot be read,
+    /// nothing is removed.
+    func retryPendingFileCleanupFromStore() async {
+        let stored: [Meeting]
+        do { stored = try await repository.meetings() } catch {
+            refreshPendingFileCleanup(pendingFileCleanup)
+            return
+        }
+        retryPendingFileCleanup(referenced: referencedEntries(of: stored, in: pendingFileCleanup))
+    }
+
+    private func retryPendingFileCleanup(referenced: Set<String>) {
         let cleanup = pendingFileCleanup
         switch cleanup.loadState() {
         case .missing, .entries([]):
@@ -251,7 +285,7 @@ final class AppModel {
         case .entries:
             pendingFileCleanupUnreadable = false
         }
-        cleanup.retry()
+        cleanup.retry(referenced: referenced)
         refreshPendingFileCleanup(cleanup)
     }
 
@@ -488,8 +522,10 @@ final class AppModel {
     }
 
     func load() async {
+        storedMeetingsLoaded = false
         do {
             meetings = try await repository.meetings()
+            storedMeetingsLoaded = true
             persons = try await repository.persons()
             workspaces = try await repository.workspaces()
             externalIdentityLinks = try await repository.externalIdentityLinks(
@@ -1360,7 +1396,7 @@ final class AppModel {
         guard let meeting = stored ?? meetings.first(where: { $0.id == meetingID }) else { return }
         let files = FileManager.default
         await recoverPendingDeletions()
-        retryPendingFileCleanup()
+        await retryPendingFileCleanupFromStore()
 
         // Order of a deletion (each step is durable before the next one):
         // 0. the cleanup record must be readable, or nothing is deleted;
@@ -1450,18 +1486,34 @@ final class AppModel {
         var failures: [String] = []
         let plan = cleanup.plans().first { $0.meetingID == meetingID }
         let trustedAncestor = vaultPaths?.trustedAncestor
+        // Files kept without removal: no fingerprint could prove them, or
+        // left under a temporary name. Never removed; shown to the owner.
+        var held: [URL] = []
+        var strandedOriginals: Set<URL> = []
         for url in leftovers {
             do {
                 if let removeItem = fileOperations.removeItem {
                     try removeItem(url)
                 } else {
-                    let expected = cleanup.relativeEntry(for: url).flatMap { plan?.fingerprint(for: $0) }
+                    let entry = cleanup.relativeEntry(for: url)
+                    let known = entry.flatMap { plan?.fingerprint(for: $0) }
+                    // Never removed without an identity: a placeholder with
+                    // no hash only lets the removal report links (refused)
+                    // or a regular file (changed, then held).
+                    let expected = known ?? PendingFileCleanup.FileFingerprint(path: entry ?? url.lastPathComponent, stat())
                     let outcome = PendingFileCleanup.removeRegularFile(
                         named: url.lastPathComponent, in: url.deletingLastPathComponent(),
                         trustedAncestor: trustedAncestor, expected: expected
                     )
                     switch outcome {
                     case .removed, .absent: break
+                    case .changed where known == nil:
+                        held.append(url)
+                        failures.append("\(url.lastPathComponent): no se ha podido comprobar que sea el archivo de la reunión; se conserva.")
+                    case .stranded(let temporary):
+                        held.append(url.deletingLastPathComponent().appending(path: temporary))
+                        strandedOriginals.insert(url)
+                        throw SafeRemovalError(outcome: outcome)
                     default: throw SafeRemovalError(outcome: outcome)
                     }
                 }
@@ -1472,15 +1524,18 @@ final class AppModel {
             if interrupted(.removedFile) { return }
         }
         var recordNote = ""
-        do { try cleanup.finishDeletion(meetingID: meetingID, failed: failed) } catch {
+        // A stranded file is held under its temporary name; its original
+        // name now belongs to another file and is not listed.
+        failed.removeAll { strandedOriginals.contains($0) }
+        do { try cleanup.finishDeletion(meetingID: meetingID, failed: failed, held: held) } catch {
             // The plan is still in the record: the next launch or deletion
             // finishes it, failed files included.
             recordNote = "El plan de borrado sigue anotado y se completará al abrir TwinVault o en el próximo borrado. "
         }
         refreshPendingFileCleanup(cleanup)
-        if !failed.isEmpty {
+        if !failed.isEmpty || !held.isEmpty || !failures.isEmpty {
             errorMessage = "La reunión se ha borrado de TwinVault y hay una copia en la Papelera, pero el borrado no está completo: "
-                + "quedan \(failed.count) archivo(s) con audio o notas en el Mac. "
+                + "quedan \(failed.count + held.count) archivo(s) con audio o notas en el Mac. "
                 + "Se volverá a intentar al abrir TwinVault y en el próximo borrado. " + recordNote
                 + failures.joined(separator: " ")
         }

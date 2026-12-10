@@ -1428,6 +1428,223 @@ final class MeetingDeletionCleanupTests: XCTestCase {
         XCTAssertEqual(record.plans().map(\.state), [.held])
     }
 
+    // MARK: Retry skips referenced paths; entries keep identity (Codex r12 P1)
+
+    /// A pending entry (`audio/x.m4a`) for a file a stored meeting now uses
+    /// (re-imported or created later): the launch retry does not remove it.
+    func testLaunchRetrySkipsAPendingPathAStoredMeetingUses() async throws {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, _) = try await addMeeting(to: repository, title: "Reimportada")
+        let entry = "audio/\(audio.lastPathComponent)"
+        try JSONEncoder().encode([entry]).write(to: record.storeURL)
+
+        let model = makeModel(repository)
+        await model.load()
+
+        XCTAssertTrue(model.meetings.contains { $0.id == meeting.id })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path), "in use: not removed")
+        XCTAssertEqual(record.load(), [entry], "kept listed")
+    }
+
+    /// The owner's «Reintentar» reads the stored meetings afresh: a meeting
+    /// added since the last load protects its file too.
+    func testManualRetrySkipsAPathAMeetingAddedSinceTheLastLoad() async throws {
+        let repository = DeletionTestRepository()
+        let model = makeModel(repository)
+        await model.load()
+        let (_, audio, _) = try await addMeeting(to: repository, title: "Nueva")
+        let entry = "audio/\(audio.lastPathComponent)"
+        try JSONEncoder().encode([entry]).write(to: record.storeURL)
+
+        await model.retryPendingFileCleanupFromStore()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertEqual(record.load(), [entry])
+        XCTAssertTrue(model.hasIncompleteDeletion)
+    }
+
+    /// The stored meetings cannot be read: nothing is removed, at launch or
+    /// on a manual retry.
+    func testNoRemovalWhenTheStoredMeetingsCannotBeRead() async throws {
+        let file = paths.audioDirectory.appending(path: "resto.m4a")
+        try Data("x".utf8).write(to: file)
+        try JSONEncoder().encode(["audio/resto.m4a"]).write(to: record.storeURL)
+        let model = AppModel(
+            repository: UnreadableMeetingsRepository(), audio: DeletionMicrophone(), systemAudio: DeletionSystemAudio(),
+            playback: DeletionPlayback(), speechToText: DeletionInstantSpeechToText(),
+            audioDirectory: paths.audioDirectory
+        )
+        model.vaultPaths = paths
+        model.fileOperations = fileOperations()
+
+        await model.load()
+        XCTAssertFalse(model.storedMeetingsLoaded)
+        model.retryPendingFileCleanup()
+        await model.retryPendingFileCleanupFromStore()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(record.load(), ["audio/resto.m4a"])
+        XCTAssertTrue(model.hasIncompleteDeletion)
+    }
+
+    /// A file that could not be removed is listed with its fingerprint. If a
+    /// different file is put at that path later, the retry does not remove it.
+    func testReplacedFileAtAPendingPathWithAFingerprintSurvives() async throws {
+        let repository = DeletionTestRepository()
+        let (meeting, audio, _) = try await addMeeting(to: repository, title: "Falla")
+        let model = makeModel(repository)
+        model.fileOperations = MeetingFileOperations(
+            trashItem: fileOperations().trashItem,
+            removeItem: { url in
+                if url.pathExtension == "m4a" { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+        )
+        await model.load()
+        await model.deleteMeeting(meetingID: meeting.id)
+        let entry = "audio/\(audio.lastPathComponent)"
+        XCTAssertEqual(record.load(), [entry])
+        XCTAssertEqual(record.loadRecord().entryFingerprintPaths, [entry], "listed with its identity")
+
+        try FileManager.default.removeItem(at: audio)
+        try Data("otro archivo".utf8).write(to: audio)
+        let relaunched = makeModel(repository)
+        await relaunched.load()
+
+        XCTAssertEqual(try Data(contentsOf: audio), Data("otro archivo".utf8), "the replacement survives")
+        XCTAssertEqual(record.load(), [entry])
+        XCTAssertTrue(relaunched.hasIncompleteDeletion)
+    }
+
+    // MARK: No removal without identity in a normal deletion (Codex r12 P2)
+
+    /// Hashing the audio fails while the plan is written, so it has no
+    /// fingerprint; meanwhile a regular file is put at its path. The normal
+    /// deletion does not remove it: it is held and shown.
+    func testNormalDeletionNeverRemovesAFileWithoutFingerprint() async throws {
+        let fixture = try await deletionFixture()
+        let audioEntry = "audio/\(fixture.audio.lastPathComponent)"
+        fixture.model.pendingCleanupFingerprintFailure = { $0 == audioEntry }
+        // The app's default (safe) removal: only the Trash is injected.
+        fixture.model.fileOperations = MeetingFileOperations(trashItem: fileOperations().trashItem)
+        let audio = fixture.audio
+        fixture.model.deletionInterruption = { phase in
+            if phase == .committed {
+                try? FileManager.default.removeItem(at: audio)
+                try? Data("aparece otro".utf8).write(to: audio)
+            }
+            return false
+        }
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        XCTAssertFalse(fixture.model.meetings.contains { $0.id == fixture.meeting.id })
+        XCTAssertEqual(try Data(contentsOf: fixture.audio), Data("aparece otro".utf8), "not removed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.script.path), "the fingerprinted script is")
+        XCTAssertEqual(record.plans().map(\.state), [.held])
+        XCTAssertEqual(record.plans().first?.paths, [audioEntry])
+        XCTAssertTrue(fixture.model.hasIncompleteDeletion)
+        XCTAssertTrue(fixture.model.errorMessage?.contains("no está completo") == true)
+    }
+
+    // MARK: Rename, verify, unlink (Codex r12 P2)
+
+    private func temporaryNames() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: paths.audioDirectory.path)
+            .filter { $0.hasPrefix(PendingFileCleanup.temporaryPrefix) }
+    }
+
+    /// The file under its temporary name is swapped after it was verified
+    /// and before the unlink: the swapped file is not removed.
+    func testSwapAfterVerificationIsNotRemoved() throws {
+        let file = paths.audioDirectory.appending(path: "carrera.m4a")
+        try Data("original".utf8).write(to: file)
+        let expected = try XCTUnwrap(record.fingerprint(of: "audio/carrera.m4a"))
+        let folder = paths.audioDirectory
+
+        let outcome = PendingFileCleanup.removeRegularFile(
+            named: "carrera.m4a", in: folder, expected: expected,
+            stage: { stage, temporary in
+                guard stage == .verified else { return }
+                let url = folder.appending(path: temporary)
+                try? FileManager.default.removeItem(at: url)
+                try? Data("cambiado".utf8).write(to: url)
+            }
+        )
+
+        XCTAssertEqual(outcome, .changed)
+        XCTAssertEqual(try Data(contentsOf: file), Data("cambiado".utf8), "renamed back, not removed")
+        XCTAssertEqual(try temporaryNames(), [])
+    }
+
+    /// The content differs once moved aside (same inode, size and time):
+    /// the file is restored under its name.
+    func testMismatchAfterMovingAsideRestoresTheFile() throws {
+        let file = paths.audioDirectory.appending(path: "restaurar.m4a")
+        try Data("AAAA".utf8).write(to: file)
+        let expected = try XCTUnwrap(record.fingerprint(of: "audio/restaurar.m4a"))
+        let folder = paths.audioDirectory
+
+        let outcome = PendingFileCleanup.removeRegularFile(
+            named: "restaurar.m4a", in: folder, expected: expected,
+            stage: { stage, temporary in
+                guard stage == .movedAside else { return }
+                let url = folder.appending(path: temporary)
+                guard let handle = try? FileHandle(forWritingTo: url) else { return }
+                try? handle.write(contentsOf: Data("BBBB".utf8))
+                try? handle.close()
+                var times = [
+                    timespec(tv_sec: expected.modifiedSeconds, tv_nsec: expected.modifiedNanoseconds),
+                    timespec(tv_sec: expected.modifiedSeconds, tv_nsec: expected.modifiedNanoseconds)
+                ]
+                _ = utimensat(AT_FDCWD, url.path, &times, 0)
+            }
+        )
+
+        XCTAssertEqual(outcome, .changed)
+        XCTAssertEqual(try Data(contentsOf: file), Data("BBBB".utf8), "back under its own name")
+        XCTAssertEqual(try temporaryNames(), [])
+    }
+
+    /// On a mismatch whose original name was taken meanwhile, the file stays
+    /// under its temporary name (stranded) and is not removed.
+    func testMismatchWithTheNameTakenLeavesTheFileUnderItsTemporaryName() throws {
+        let file = paths.audioDirectory.appending(path: "ocupado.m4a")
+        try Data("original".utf8).write(to: file)
+        let expected = try XCTUnwrap(record.fingerprint(of: "audio/ocupado.m4a"))
+        let folder = paths.audioDirectory
+
+        let outcome = PendingFileCleanup.removeRegularFile(
+            named: "ocupado.m4a", in: folder, expected: expected,
+            stage: { stage, temporary in
+                guard stage == .movedAside else { return }
+                try? Data("nuevo".utf8).write(to: folder.appending(path: "ocupado.m4a"))
+                let url = folder.appending(path: temporary)
+                try? FileManager.default.removeItem(at: url)
+                try? Data("cambiado".utf8).write(to: url)
+            }
+        )
+
+        guard case .stranded(let temporary) = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(try Data(contentsOf: folder.appending(path: temporary)), Data("cambiado".utf8))
+        XCTAssertEqual(try Data(contentsOf: file), Data("nuevo".utf8))
+    }
+
+    /// A temporary file left by a crash mid-removal is reported (held and
+    /// shown), never removed.
+    func testStrayTemporaryFileIsReportedNotRemoved() async throws {
+        let stray = paths.audioDirectory.appending(path: PendingFileCleanup.temporaryPrefix + "abc.m4a")
+        try Data("a medias".utf8).write(to: stray)
+        let model = makeModel(DeletionTestRepository())
+        await model.load()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stray.path))
+        let held = record.plans().first { $0.meetingID == PendingFileCleanup.strayPlanID }
+        XCTAssertEqual(held?.state, .held)
+        XCTAssertEqual(held?.paths, ["audio/\(stray.lastPathComponent)"])
+        XCTAssertTrue(model.hasIncompleteDeletion)
+        XCTAssertTrue(model.pendingFileCleanupPaths.contains(stray.standardizedFileURL.path))
+    }
+
     /// Control: the same depth with real folders is removed through the chain.
     func testCleanupDescendsFromTheTrustedAncestorThroughRealFolders() throws {
         let fm = FileManager.default
@@ -1969,6 +2186,22 @@ actor DeletionTestRepository: MeetingRepository {
         stored.append(meeting)
     }
     func delete(id: UUID) { stored.removeAll { $0.id == id } }
+}
+
+/// A repository whose meeting list cannot be read.
+actor UnreadableMeetingsRepository: MeetingRepository {
+    struct Failure: Error {}
+    func meetings() throws -> [Meeting] { throw Failure() }
+    func meeting(id: UUID) throws -> Meeting? { throw Failure() }
+    func save(_ meeting: Meeting) {}
+    func delete(id: UUID) {}
+}
+
+private extension PendingFileCleanup.RecordState {
+    var entryFingerprintPaths: [String] {
+        if case .record(let record) = self { return record.entryFingerprints.map(\.path) }
+        return []
+    }
 }
 
 /// Lets a fake model call wait until the test opens it.

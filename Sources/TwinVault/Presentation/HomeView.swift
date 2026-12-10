@@ -245,7 +245,7 @@ struct HomeView: View {
                         )
                         .foregroundStyle(.orange)
                         Spacer()
-                        Button("Reintentar") { model.retryPendingFileCleanup() }
+                        Button("Reintentar") { Task { await model.retryPendingFileCleanupFromStore() } }
                     }
                 }
                 agenda
