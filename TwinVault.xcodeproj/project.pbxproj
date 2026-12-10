@@ -96,6 +96,7 @@
 		A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AA /* MeetingApprovalTests.swift */; };
 		A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B7 /* TranscriptGapRetryTests.swift */; };
 		A100000000000000000000BC /* VoiceIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BC /* VoiceIdentityTests.swift */; };
+		A100000000000000000000BD /* UncertainLanguageRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000BD /* UncertainLanguageRoutingTests.swift */; };
 		A100000000000000000000B9 /* ParallelProcessingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B9 /* ParallelProcessingTests.swift */; };
 		A100000000000000000000B5 /* MeetingVocabularyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B5 /* MeetingVocabularyTests.swift */; };
 		A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */; };
@@ -206,6 +207,7 @@
 		B100000000000000000000AA /* MeetingApprovalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingApprovalTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B7 /* TranscriptGapRetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptGapRetryTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000BC /* VoiceIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceIdentityTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000BD /* UncertainLanguageRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UncertainLanguageRoutingTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B9 /* ParallelProcessingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParallelProcessingTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B5 /* MeetingVocabularyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingVocabularyTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatchTests.swift; sourceTree = "<group>"; };
@@ -391,6 +393,7 @@
 				B100000000000000000000AA /* MeetingApprovalTests.swift */,
 				B100000000000000000000B7 /* TranscriptGapRetryTests.swift */,
 				B100000000000000000000BC /* VoiceIdentityTests.swift */,
+				B100000000000000000000BD /* UncertainLanguageRoutingTests.swift */,
 				B100000000000000000000B9 /* ParallelProcessingTests.swift */,
 				B100000000000000000000B5 /* MeetingVocabularyTests.swift */,
 				B100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift */,
@@ -593,6 +596,7 @@
 				A100000000000000000000AA /* MeetingApprovalTests.swift in Sources */,
 				A100000000000000000000B7 /* TranscriptGapRetryTests.swift in Sources */,
 				A100000000000000000000BC /* VoiceIdentityTests.swift in Sources */,
+				A100000000000000000000BD /* UncertainLanguageRoutingTests.swift in Sources */,
 				A100000000000000000000B9 /* ParallelProcessingTests.swift in Sources */,
 				A100000000000000000000B5 /* MeetingVocabularyTests.swift in Sources */,
 				A100000000000000000000B3 /* TranscriptLanguageMismatchTests.swift in Sources */,

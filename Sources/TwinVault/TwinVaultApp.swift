@@ -29,7 +29,8 @@ struct TwinVaultApplication: App {
             let automatic = RoutingSpeechToTextProvider(
                 languageIdentifier: languageIdentifier,
                 fastProvider: parakeet,
-                multilingualProvider: whisperKit
+                multilingualProvider: whisperKit,
+                router: .production
             )
             let diarization = FluidAudioDiarizationProvider(
                 audioDirectory: paths.audioDirectory,

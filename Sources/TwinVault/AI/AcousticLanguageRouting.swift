@@ -85,6 +85,33 @@ enum LanguageAnalysisWindowPlanner {
 
         return joined
     }
+
+    /// Detected speech-turn time a window must contain to count as language
+    /// evidence. One minimal detector turn is 0.5 s (0.2 s of activity plus
+    /// 0.15 s padding on each side), so 1.2 s keeps windows with roughly
+    /// 0.9 s or more of sound and drops those made of one or two isolated
+    /// blips that `windows(for:)` stretched to the 2 s minimum. Under ~1 s
+    /// of speech, Whisper's language ID is not dependable anyway.
+    static let minimumSpeechPerWindow: TimeInterval = 1.2
+
+    /// Phase 7: the analysis windows that actually contain speech. Windows
+    /// stretched over near-silence (clicks, breathing, room noise after a
+    /// call) would otherwise reach the language ID as low-confidence
+    /// evidence and dilute the share of trusted speech.
+    static func speechWindows(
+        for speechTurns: [SpeechTurn],
+        minimumSpeech: TimeInterval = minimumSpeechPerWindow
+    ) -> [SpeechTurn] {
+        windows(for: speechTurns).filter {
+            speechDuration(in: $0, turns: speechTurns) >= minimumSpeech
+        }
+    }
+
+    static func speechDuration(in window: SpeechTurn, turns: [SpeechTurn]) -> TimeInterval {
+        turns.reduce(0) {
+            $0 + max(0, min(window.endTime, $1.endTime) - max(window.startTime, $1.startTime))
+        }
+    }
 }
 
 enum AutomaticTranscriptionTarget: Equatable, Sendable {
@@ -93,12 +120,26 @@ enum AutomaticTranscriptionTarget: Equatable, Sendable {
     case multilingual
 }
 
-enum AutomaticRoutingReason: Equatable, Sendable {
+enum AutomaticRoutingReason: String, Equatable, Sendable {
     case confidentSpanishEnglish
     case catalanDetected
     case minorityCatalanDetected
     case unsupportedLanguageDetected
     case insufficientEvidence
+    /// Phase 7: evidence was unclear but nothing pointed away from ES/EN,
+    /// so the fast engine ran and the Phase 2 check and Phase 4 gap retry
+    /// repair what it got wrong.
+    case uncertainFastWithRepair
+}
+
+/// What the router does when the evidence is insufficient to trust.
+enum UncertainEvidencePolicy: Equatable, Sendable {
+    /// Original behaviour: the whole recording goes to the multilingual engine.
+    case multilingual
+    /// Phase 7: use the fast ES/EN engine (with its repairs) unless there is
+    /// no speech evidence, any Catalan, or an unsupported language with
+    /// some confidence.
+    case fastWithRepair
 }
 
 struct AutomaticRoutingDecision: Equatable, Sendable {
@@ -113,17 +154,39 @@ struct ConservativeLanguageRouter: Sendable {
     let multilingualTriggerConfidence: Double
     let catalanDominanceThreshold: Double
     let minimumTrustedDurationShare: Double
+    let uncertainEvidencePolicy: UncertainEvidencePolicy
+    let unsupportedLanguageCautionConfidence: Double
+
+    /// Under `.fastWithRepair`, an unsupported language at or above this
+    /// confidence still keeps unclear evidence on the multilingual engine.
+    /// Whisper's language ID is a softmax over ~100 languages: on ES/EN
+    /// speech a wrong top label rarely reaches 0.3, and on noise the
+    /// distribution is flat with the top label well under it. A foreign
+    /// label at 0.3 is about 30 times chance, a real signal, yet below the
+    /// 0.5 trigger that by itself forces multilingual.
+    static let defaultUnsupportedLanguageCautionConfidence = 0.3
+
+    /// The router the app uses: unclear evidence with nothing pointing
+    /// elsewhere goes to the fast engine with repair.
+    static let production = ConservativeLanguageRouter(uncertainEvidencePolicy: .fastWithRepair)
 
     init(
         minimumFastConfidence: Double = 0.8,
         multilingualTriggerConfidence: Double = 0.5,
         catalanDominanceThreshold: Double = 0.5,
-        minimumTrustedDurationShare: Double = 0.6
+        minimumTrustedDurationShare: Double = 0.6,
+        uncertainEvidencePolicy: UncertainEvidencePolicy = .multilingual,
+        unsupportedLanguageCautionConfidence: Double = defaultUnsupportedLanguageCautionConfidence
     ) {
         self.minimumFastConfidence = min(1, max(0, minimumFastConfidence))
         self.multilingualTriggerConfidence = min(1, max(0, multilingualTriggerConfidence))
         self.catalanDominanceThreshold = min(1, max(0, catalanDominanceThreshold))
         self.minimumTrustedDurationShare = min(1, max(0, minimumTrustedDurationShare))
+        self.uncertainEvidencePolicy = uncertainEvidencePolicy
+        self.unsupportedLanguageCautionConfidence = min(
+            self.multilingualTriggerConfidence,
+            max(0, unsupportedLanguageCautionConfidence)
+        )
     }
 
     func decision(for observations: [AcousticLanguageObservation]) -> AutomaticRoutingDecision {
@@ -138,7 +201,7 @@ struct ConservativeLanguageRouter: Sendable {
         }
         let trusted = observations.filter { $0.confidence >= minimumFastConfidence }
         guard !trusted.isEmpty else {
-            return AutomaticRoutingDecision(target: .multilingual, reason: .insufficientEvidence)
+            return uncertain(observations)
         }
         let catalanDuration = trusted
             .filter { Self.code($0.languageCode) == "ca" }
@@ -151,7 +214,7 @@ struct ConservativeLanguageRouter: Sendable {
         }
         guard observedDuration > 0,
               supportedDuration / observedDuration >= minimumTrustedDurationShare else {
-            return AutomaticRoutingDecision(target: .multilingual, reason: .insufficientEvidence)
+            return uncertain(observations)
         }
         if catalanDuration > 0 {
             let share = supportedDuration > 0 ? catalanDuration / supportedDuration : 1
@@ -164,9 +227,28 @@ struct ConservativeLanguageRouter: Sendable {
             )
         }
         guard trusted.contains(where: { ["es", "en"].contains(Self.code($0.languageCode)) }) else {
-            return AutomaticRoutingDecision(target: .multilingual, reason: .insufficientEvidence)
+            return uncertain(observations)
         }
         return AutomaticRoutingDecision(target: .fastSpanishEnglish, reason: .confidentSpanishEnglish)
+    }
+
+    /// Insufficient evidence (but some observations). With `.fastWithRepair`,
+    /// the fast engine is chosen only when there is ES/EN evidence, no
+    /// Catalan at any confidence and no unsupported language at
+    /// `unsupportedLanguageCautionConfidence` or more.
+    private func uncertain(_ observations: [AcousticLanguageObservation]) -> AutomaticRoutingDecision {
+        let insufficient = AutomaticRoutingDecision(target: .multilingual, reason: .insufficientEvidence)
+        guard uncertainEvidencePolicy == .fastWithRepair else { return insufficient }
+        let codes = observations.map { (code: Self.code($0.languageCode), confidence: $0.confidence) }
+        guard codes.contains(where: { ["es", "en"].contains($0.code) }),
+              !codes.contains(where: { $0.code == "ca" }),
+              !codes.contains(where: {
+                  !["es", "en", "ca"].contains($0.code)
+                      && $0.confidence >= unsupportedLanguageCautionConfidence
+              }) else {
+            return insufficient
+        }
+        return AutomaticRoutingDecision(target: .fastSpanishEnglish, reason: .uncertainFastWithRepair)
     }
 
     private static func code(_ identifier: String) -> String {
@@ -274,7 +356,7 @@ actor WhisperKitAcousticLanguageIdentifier: AcousticLanguageIdentifying {
     ) async throws -> [AcousticLanguageObservation] {
         let fileURL = try validatedURL(for: recording)
         let turns = try turnDetector.detectTurns(in: fileURL)
-        let windows = LanguageAnalysisWindowPlanner.windows(for: turns)
+        let windows = LanguageAnalysisWindowPlanner.speechWindows(for: turns)
         guard !windows.isEmpty else { return [] }
         return try await engine.identifyLanguages(
             audioPath: fileURL.path,
@@ -290,7 +372,7 @@ actor WhisperKitAcousticLanguageIdentifier: AcousticLanguageIdentifying {
     ) async throws -> LanguageIdentificationResult {
         let fileURL = try validatedURL(for: recording)
         let turns = try turnDetector.detectTurns(in: fileURL)
-        let windows = LanguageAnalysisWindowPlanner.windows(for: turns)
+        let windows = LanguageAnalysisWindowPlanner.speechWindows(for: turns)
         let plan = LanguageEvidenceReusePlanner.plan(windows: windows, evidence: evidence)
         var observations = plan.reusedObservations
         if !plan.remainingWindows.isEmpty {
@@ -418,7 +500,20 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
         recording: AudioRecordingReference,
         observations: [AcousticLanguageObservation]
     ) async throws -> TranscriptionOutput {
-        switch router.decision(for: observations).target {
+        let decision = router.decision(for: observations)
+        return Self.annotated(
+            try await route(request, recording: recording, observations: observations, target: decision.target),
+            parameters: ["languageRouteReason": decision.reason.rawValue]
+        )
+    }
+
+    private func route(
+        _ request: TranscriptionRequest,
+        recording: AudioRecordingReference,
+        observations: [AcousticLanguageObservation],
+        target: AutomaticTranscriptionTarget
+    ) async throws -> TranscriptionOutput {
+        switch target {
         case .multilingual:
             return try await multilingualProvider.transcribe(request)
         case .fastSpanishEnglish:
