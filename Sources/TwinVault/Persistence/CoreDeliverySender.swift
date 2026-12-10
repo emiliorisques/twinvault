@@ -14,11 +14,8 @@ struct CoreDeliverySettings: Equatable, Sendable {
     var ownerEmail: String?
     /// Opaque, created once per installation (Core pins it to the connection on the first package).
     var installationID: String?
-    /// The owner always tells attendees the meeting is recorded: only the DEFAULT stored in each
-    /// new approval (`MeetingApproval.recordingNotified`). Changing it never changes what an
-    /// existing approval says. Only `notified` lets the minutes go (Core refuses a summary with
-    /// `recording_notice = unknown`). Off until Emilio decides.
-    var recordingNoticeAlwaysGiven = false
+    // No global «recording notice always given» setting (decided 11 Dec 2026): the owner confirms
+    // the notice per approval, with the checkbox that starts unticked (`MeetingApproval.recordingNotified`).
 
     enum Key {
         static let enabled = "CoreDelivery.enabled"
@@ -26,7 +23,6 @@ struct CoreDeliverySettings: Equatable, Sendable {
         static let connectionID = "CoreDelivery.connectionID"
         static let ownerEmail = "CoreDelivery.ownerEmail"
         static let installationID = "CoreDelivery.installationID"
-        static let recordingNotice = "CoreDelivery.recordingNoticeAlwaysGiven"
     }
 
     static func load(from defaults: UserDefaults = .standard) -> CoreDeliverySettings {
@@ -35,8 +31,7 @@ struct CoreDeliverySettings: Equatable, Sendable {
             intakeURL: defaults.string(forKey: Key.intakeURL).flatMap(URL.init(string:)),
             connectionID: defaults.string(forKey: Key.connectionID).flatMap(UUID.init(uuidString:)),
             ownerEmail: defaults.string(forKey: Key.ownerEmail),
-            installationID: defaults.string(forKey: Key.installationID),
-            recordingNoticeAlwaysGiven: defaults.bool(forKey: Key.recordingNotice)
+            installationID: defaults.string(forKey: Key.installationID)
         )
     }
 
