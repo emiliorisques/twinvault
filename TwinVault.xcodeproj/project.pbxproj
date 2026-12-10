@@ -46,6 +46,7 @@
 		A100000000000000000000B6 /* TranscriptGapRetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B6 /* TranscriptGapRetry.swift */; };
 		A100000000000000000000B2 /* TranscriptLanguageMismatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */; };
 		A100000000000000000000AF /* LocalSummaryProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AF /* LocalSummaryProvider.swift */; };
+		A1000000000000000000F0A1 /* LocalOllamaModelGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F0A1 /* LocalOllamaModelGuard.swift */; };
 		A10000000000000000000020 /* WhisperKitSpeechToTextProviderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000023 /* WhisperKitSpeechToTextProviderTests.swift */; };
 		A10000000000000000000021 /* LocalTranscriptionBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000024 /* LocalTranscriptionBenchmarkTests.swift */; };
 		A10000000000000000000022 /* LocalSpeechTurnDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000025 /* LocalSpeechTurnDetector.swift */; };
@@ -159,6 +160,7 @@
 		B100000000000000000000B6 /* TranscriptGapRetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptGapRetry.swift; sourceTree = "<group>"; };
 		B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLanguageMismatch.swift; sourceTree = "<group>"; };
 		B100000000000000000000AF /* LocalSummaryProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSummaryProvider.swift; sourceTree = "<group>"; };
+		B1000000000000000000F0A1 /* LocalOllamaModelGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalOllamaModelGuard.swift; sourceTree = "<group>"; };
 		B10000000000000000000023 /* WhisperKitSpeechToTextProviderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhisperKitSpeechToTextProviderTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000024 /* LocalTranscriptionBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalTranscriptionBenchmarkTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000025 /* LocalSpeechTurnDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSpeechTurnDetector.swift; sourceTree = "<group>"; };
@@ -344,6 +346,7 @@
 				B100000000000000000000B6 /* TranscriptGapRetry.swift */,
 				B100000000000000000000B2 /* TranscriptLanguageMismatch.swift */,
 				B100000000000000000000AF /* LocalSummaryProvider.swift */,
+				B1000000000000000000F0A1 /* LocalOllamaModelGuard.swift */,
 				B10000000000000000000025 /* LocalSpeechTurnDetector.swift */,
 				B10000000000000000000026 /* ParakeetSpeechToTextProvider.swift */,
 				B10000000000000000000027 /* AcousticLanguageRouting.swift */,
@@ -553,6 +556,7 @@
 				A100000000000000000000B6 /* TranscriptGapRetry.swift in Sources */,
 				A100000000000000000000B2 /* TranscriptLanguageMismatch.swift in Sources */,
 				A100000000000000000000AF /* LocalSummaryProvider.swift in Sources */,
+				A1000000000000000000F0A1 /* LocalOllamaModelGuard.swift in Sources */,
 				A10000000000000000000022 /* LocalSpeechTurnDetector.swift in Sources */,
 				A10000000000000000000023 /* ParakeetSpeechToTextProvider.swift in Sources */,
 				A10000000000000000000024 /* AcousticLanguageRouting.swift in Sources */,

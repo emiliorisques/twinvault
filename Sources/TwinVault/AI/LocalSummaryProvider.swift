@@ -34,6 +34,14 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
     case redirectRefused(Int)
     case malformedResponse
     case emptyTranscript
+    /// The model is a cloud model, an alias of one, or has no weights on
+    /// this Mac (see `LocalOllamaModelGuard`). Nothing was sent to chat.
+    case modelNotLocal(String)
+    /// The chat answer named another model or carried remote fields; its
+    /// text was discarded.
+    case responseNotFromLocalModel(String)
+    /// An Ollama endpoint outside `LocalOllamaModelGuard.allowedEndpoints`.
+    case endpointNotAllowed(String)
 
     var errorDescription: String? {
         switch self {
@@ -51,6 +59,12 @@ enum LocalSummaryError: Error, Equatable, LocalizedError {
             "El modelo local devolvió una respuesta que no se pudo leer."
         case .emptyTranscript:
             "La reunión no tiene transcripción que resumir."
+        case let .modelNotLocal(model):
+            "El modelo «\(model)» no se ejecuta en este Mac (modelo en la nube o sin archivos locales); el resumen no se ha generado y nada ha salido del Mac."
+        case let .responseNotFromLocalModel(model):
+            "La respuesta no procede del modelo local «\(model)» (otro modelo o ejecución remota); se ha descartado y el resumen no se ha generado."
+        case let .endpointNotAllowed(path):
+            "TwinVault no usa la función «\(path)» de Ollama; no se ha enviado nada."
         }
     }
 
@@ -98,11 +112,19 @@ enum LoopbackURLSession {
     }
 }
 
+/// What `/api/chat` answered, after `LocalOllamaModelGuard` checked it.
+struct OllamaChatReply: Sendable, Equatable {
+    let content: String
+    /// The model that answered; always the requested one.
+    let model: String
+}
+
 /// Ollama on this Mac (`POST /api/chat`). Only loopback hosts are accepted,
 /// and the request always goes to a numeric loopback address (`127.0.0.1`
 /// or `::1`; `localhost` is rewritten to `127.0.0.1`), through a session
-/// that never follows redirects or uses a proxy: the transcript never
-/// leaves the Mac.
+/// that never follows redirects or uses a proxy. Every chat request goes
+/// through `guardedChat(body:)`, which runs `LocalOllamaModelGuard` before
+/// and after it, so a cloud model never receives the transcript either.
 struct OllamaSummaryProvider: LocalSummaryProvider {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
@@ -116,6 +138,8 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
     let baseURL: URL
     let model: String
     let timeout: TimeInterval
+    /// `.strict` whenever the real loopback session is used.
+    let modelGuard: LocalOllamaModelGuard
     private let transport: Transport
 
     var displayName: String { "\(model) (Ollama)" }
@@ -125,12 +149,21 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         model: String = OllamaSummaryProvider.defaultModel,
         timeout: TimeInterval = 600,
         transport: Transport? = nil,
-        sessionConfiguration: URLSessionConfiguration? = nil
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        modelGuard: LocalOllamaModelGuard? = nil
     ) throws {
         self.baseURL = try Self.numericLoopback(baseURL)
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = trimmed.isEmpty ? Self.defaultModel : trimmed
         self.timeout = max(1, timeout)
+        // The checks can only be skipped for an injected test transport or
+        // session configuration, and only when not asked for explicitly;
+        // the app's real session is always strict.
+        if transport == nil, sessionConfiguration == nil {
+            self.modelGuard = .strict
+        } else {
+            self.modelGuard = modelGuard ?? LocalOllamaModelGuard(mode: .skippedForInjectedTestTransport)
+        }
         if let transport {
             self.transport = transport
         } else {
@@ -186,7 +219,12 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
     }
 
     func chatRequest(for request: MeetingSummaryRequest) throws -> URLRequest {
-        let endpoint = try Self.numericLoopback(baseURL.appending(path: "api/chat"))
+        try chatURLRequest(body: chatBody(for: request))
+    }
+
+    /// The summary's chat body, without `model` and `stream` (set by
+    /// `chatURLRequest(body:)`).
+    func chatBody(for request: MeetingSummaryRequest) -> [String: Any] {
         let user = MeetingSummaryPrompt.user(
             title: request.title, date: request.date,
             attendeeNames: request.attendeeNames, transcript: request.transcript
@@ -199,9 +237,7 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
             ],
             "required": ["owner", "what", "quote", "quoteStart"]
         ]
-        let body: [String: Any] = [
-            "model": model,
-            "stream": false,
+        return [
             "think": false,
             "messages": [
                 ["role": "system", "content": MeetingSummaryPrompt.system],
@@ -221,6 +257,15 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
                 "num_ctx": Self.contextLength(forPromptCharacters: user.count + MeetingSummaryPrompt.system.count)
             ]
         ]
+    }
+
+    /// `POST /api/chat` with `body`, always for this provider's `model` and
+    /// never streaming (any `model` or `stream` in `body` is replaced).
+    func chatURLRequest(body: [String: Any]) throws -> URLRequest {
+        let endpoint = try LocalOllamaModelGuard.endpoint("api/chat", baseURL: baseURL)
+        var body = body
+        body["model"] = model
+        body["stream"] = false
         var urlRequest = URLRequest(url: endpoint, timeoutInterval: timeout)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -232,7 +277,26 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         guard !request.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LocalSummaryError.emptyTranscript
         }
-        let urlRequest = try chatRequest(for: request)
+        let reply = try await guardedChat(body: chatBody(for: request))
+        return MeetingSummaryProviderResult(
+            rawResponse: reply.content,
+            generatedBy: MeetingSummaryGenerator(
+                provider: "ollama",
+                model: reply.model,
+                version: MeetingSummaryDraft.extractorVersion
+            )
+        )
+    }
+
+    /// The only way to call `/api/chat`: verifies with Ollama's metadata,
+    /// on every call, that `model` runs on this Mac; sends `body` (see
+    /// `chatURLRequest(body:)`) through the loopback-only transport; and
+    /// discards the answer unless it came from that same local model. Any
+    /// other feature that needs the local model (for example translating an
+    /// approved summary) must call this method.
+    func guardedChat(body: [String: Any]) async throws -> OllamaChatReply {
+        let urlRequest = try chatURLRequest(body: body)
+        try await modelGuard.verifyBeforeChat(model: model, baseURL: baseURL, transport: transport)
         // Checked again right before sending.
         guard let url = urlRequest.url, try Self.numericLoopback(url) == url else {
             throw LocalSummaryError.nonLoopbackHost(urlRequest.url?.absoluteString ?? "")
@@ -255,17 +319,11 @@ struct OllamaSummaryProvider: LocalSummaryProvider {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw LocalSummaryError.httpStatus(http.statusCode, object?["error"] as? String)
         }
-        guard let message = object?["message"] as? [String: Any],
+        guard let object, let message = object["message"] as? [String: Any],
               let content = message["content"] as? String else {
             throw LocalSummaryError.malformedResponse
         }
-        return MeetingSummaryProviderResult(
-            rawResponse: content,
-            generatedBy: MeetingSummaryGenerator(
-                provider: "ollama",
-                model: (object?["model"] as? String) ?? model,
-                version: MeetingSummaryDraft.extractorVersion
-            )
-        )
+        try modelGuard.verifyChatResponse(object, requestedModel: model)
+        return OllamaChatReply(content: content, model: (object["model"] as? String) ?? model)
     }
 }
