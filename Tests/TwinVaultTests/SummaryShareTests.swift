@@ -300,13 +300,14 @@ final class SummaryShareTests: XCTestCase {
     func testTranslationWithALocalModelGoesThroughTheGuard() async throws {
         let fake = ShareFakeOllama(model: "qwen3.6:35b-a3b")
         let provider = try OllamaSummaryProvider(
-            baseURL: URL(string: "http://localhost:11434")!, transport: fake.transport, modelGuard: .strict
+            baseURL: URL(string: "http://localhost:11434")!, transport: fake.transport, modelGuard: ShareFakeInspector.strictGuard()
         )
         let translator: any LocalSummaryTranslator = provider
         let source = SharedSummaryContent(draft: shareMeeting().summaryDraft!)
         let result = try await translator.translateSummary(SummaryTranslationRequest(content: source, target: .english))
 
         XCTAssertEqual(fake.paths(), ["POST /api/show", "GET /api/tags", "POST /api/chat"])
+        XCTAssertEqual(fake.allPaths(), ["POST /api/me", "POST /api/show", "GET /api/tags", "POST /api/chat"])
         XCTAssertEqual(Set(fake.hosts()), ["127.0.0.1"])
         let chat = try XCTUnwrap(fake.bodies().last ?? nil)
         XCTAssertEqual(chat["model"] as? String, "qwen3.6:35b-a3b")
@@ -327,18 +328,21 @@ final class SummaryShareTests: XCTestCase {
 
         let cloud = ShareFakeOllama(model: "gpt-oss:120b-cloud")
         do {
-            _ = try await OllamaSummaryProvider(model: "gpt-oss:120b-cloud", transport: cloud.transport, modelGuard: .strict)
+            _ = try await OllamaSummaryProvider(model: "gpt-oss:120b-cloud", transport: cloud.transport, modelGuard: ShareFakeInspector.strictGuard())
                 .translateSummary(request)
             XCTFail("A cloud model must be refused")
         } catch {
             XCTAssertEqual(error as? LocalSummaryError, .modelNotLocal("gpt-oss:120b-cloud"))
         }
-        XCTAssertEqual(cloud.paths(), [], "nothing sent, not even metadata")
+        XCTAssertEqual(cloud.allPaths(), [], "nothing sent, not even metadata")
 
         let alias = ShareFakeOllama(model: "qwen3.6:35b-a3b")
-        alias.show = ["remote_host": "https://ollama.com:443", "remote_model": "gpt-oss:120b"]
+        alias.show = [
+            "details": ["family": "qwen3moe"], "capabilities": ["completion"],
+            "remote_host": "https://ollama.com:443", "remote_model": "gpt-oss:120b"
+        ]
         do {
-            _ = try await OllamaSummaryProvider(transport: alias.transport, modelGuard: .strict).translateSummary(request)
+            _ = try await OllamaSummaryProvider(transport: alias.transport, modelGuard: ShareFakeInspector.strictGuard()).translateSummary(request)
             XCTFail("A remote alias must be refused")
         } catch {
             XCTAssertEqual(error as? LocalSummaryError, .modelNotLocal("qwen3.6:35b-a3b"))
@@ -348,7 +352,7 @@ final class SummaryShareTests: XCTestCase {
         let taggedAlias = ShareFakeOllama(model: "qwen3.6:35b-a3b")
         taggedAlias.tagsRemote = true
         do {
-            _ = try await OllamaSummaryProvider(transport: taggedAlias.transport, modelGuard: .strict).translateSummary(request)
+            _ = try await OllamaSummaryProvider(transport: taggedAlias.transport, modelGuard: ShareFakeInspector.strictGuard()).translateSummary(request)
             XCTFail("A remote alias in tags must be refused")
         } catch {
             XCTAssertEqual(error as? LocalSummaryError, .modelNotLocal("qwen3.6:35b-a3b"))
@@ -781,7 +785,9 @@ private final class ShareFakeOllama: @unchecked Sendable {
 
     private let lock = NSLock()
     private let model: String
-    private var _show: [String: Any] = ["details": ["family": "qwen3moe", "parameter_size": "35B"]]
+    private var _show: [String: Any] = [
+        "details": ["family": "qwen3moe", "parameter_size": "35B"], "capabilities": ["completion"]
+    ]
     private var _tagsRemote = false
     private var log: [(path: String, host: String, body: [String: Any]?)] = []
 
@@ -795,9 +801,15 @@ private final class ShareFakeOllama: @unchecked Sendable {
         get { lock.withLock { _tagsRemote } }
         set { lock.withLock { _tagsRemote = newValue } }
     }
-    func paths() -> [String] { lock.withLock { log.map(\.path) } }
-    func hosts() -> [String] { lock.withLock { log.map(\.host) } }
-    func bodies() -> [[String: Any]?] { lock.withLock { log.map(\.body) } }
+    /// Model metadata and chat requests (`/api/me` is in `allPaths()`).
+    func paths() -> [String] { lock.withLock { modelLog.map(\.path) } }
+    func hosts() -> [String] { lock.withLock { modelLog.map(\.host) } }
+    func bodies() -> [[String: Any]?] { lock.withLock { modelLog.map(\.body) } }
+    /// Every request, `/api/me` included.
+    func allPaths() -> [String] { lock.withLock { log.map(\.path) } }
+    private var modelLog: [(path: String, host: String, body: [String: Any]?)] {
+        log.filter { $0.path != "POST /api/me" }
+    }
 
     var transport: OllamaSummaryProvider.Transport {
         { [self] request in try self.answer(request) }
@@ -806,9 +818,11 @@ private final class ShareFakeOllama: @unchecked Sendable {
     private func answer(_ request: URLRequest) throws -> (Data, URLResponse) {
         let url = request.url!
         let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let object: [String: Any] = lock.withLock {
+        let object: [String: Any]? = lock.withLock {
             log.append(("\(request.httpMethod ?? "GET") \(url.path)", url.host(percentEncoded: false) ?? "", body))
             switch url.path {
+            case "/api/me":
+                return nil
             case "/api/show":
                 return _show
             case "/api/tags":
@@ -819,9 +833,35 @@ private final class ShareFakeOllama: @unchecked Sendable {
                 return ["model": model, "done": true, "message": ["role": "assistant", "content": Self.translation]]
             }
         }
+        guard let object else {
+            // No Ollama account signed in.
+            return (Data(#"{"error":"unauthorized"}"#.utf8),
+                    HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!)
+        }
         let data = try JSONSerialization.data(withJSONObject: object)
         return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
     }
+}
+
+/// One synthetic Ollama process for the strict guard (the expected binary,
+/// signed, with `OLLAMA_NO_CLOUD=1`, alone on 127.0.0.1:11434), so the
+/// tests never inspect this Mac's real processes.
+private struct ShareFakeInspector: OllamaServerInspector {
+    static let path = "/Users/test/Library/CompanyOS-llm/ollama-0.40.16/bin/ollama"
+
+    static func strictGuard() -> LocalOllamaModelGuard {
+        LocalOllamaModelGuard(mode: .strict, inspector: ShareFakeInspector(), executablePath: path)
+    }
+
+    func listeningSockets(port: UInt16) throws -> [OllamaListeningSocket] {
+        port == 11434 ? [.ipv4(4242, [127, 0, 0, 1])] : []
+    }
+    func startTime(pid: pid_t) throws -> OllamaProcessStart {
+        OllamaProcessStart(seconds: 1_796_944_678, microseconds: 844_446)
+    }
+    func executablePath(pid: pid_t) throws -> String { Self.path }
+    func environment(pid: pid_t) throws -> [String: String] { ["HOME": "/Users/test", "OLLAMA_NO_CLOUD": "1"] }
+    func isSigned(pid: pid_t, teamIdentifier: String) throws -> Bool { teamIdentifier == "3MU9H2V9Y9" }
 }
 
 @MainActor
