@@ -15,14 +15,100 @@ struct OllamaServerIdentity: Sendable, Equatable {
     let start: OllamaProcessStart
 }
 
+/// One TCP socket in LISTEN state on the Ollama port.
+struct OllamaListeningSocket: Sendable, Equatable {
+    enum Family: Sendable, Equatable { case ipv4, ipv6 }
+
+    let pid: pid_t
+    let family: Family
+    /// The local address: 4 bytes (IPv4) or 16 (IPv6); all zero is the
+    /// wildcard (`0.0.0.0` / `::`).
+    let address: [UInt8]
+    /// For an IPv6 socket: the kernel also delivers IPv4 to it (dual
+    /// stack, `INI_IPV4` set, which only a non-V6ONLY `::` socket has).
+    let acceptsIPv4: Bool
+
+    static func ipv4(_ pid: pid_t, _ address: [UInt8]) -> Self {
+        Self(pid: pid, family: .ipv4, address: address, acceptsIPv4: true)
+    }
+
+    static func ipv6(_ pid: pid_t, _ address: [UInt8], acceptsIPv4: Bool = false) -> Self {
+        Self(pid: pid, family: .ipv6, address: address, acceptsIPv4: acceptsIPv4)
+    }
+}
+
+/// Which process the app's connection to `address:port` reaches.
+enum OllamaListenerMatch {
+    /// The numeric address the app connects to (the provider's base URL is
+    /// always `127.0.0.1` or `::1`, never a name, so nothing is resolved
+    /// between this check and the connection).
+    struct Target: Sendable, Equatable {
+        let family: OllamaListeningSocket.Family
+        let address: [UInt8]
+    }
+
+    enum Outcome: Sendable, Equatable {
+        case listener(pid_t)
+        /// No socket of a visible process accepts connections to the target.
+        case none
+        /// Sockets of more than one process could take the connection.
+        case several([pid_t])
+    }
+
+    static func target(of url: URL) -> Target? {
+        let host = (url.host(percentEncoded: false) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            return Target(family: .ipv4, address: withUnsafeBytes(of: &v4) { Array($0) })
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            return Target(family: .ipv6, address: withUnsafeBytes(of: &v6) { Array($0) })
+        }
+        return nil
+    }
+
+    /// True when `socket` can take a connection to `target`.
+    /// - IPv4 target: an IPv4 socket on it or on `0.0.0.0`; an IPv6 socket
+    ///   on its v4-mapped form `::ffff:a.b.c.d`; an IPv6 `::` socket that
+    ///   accepts IPv4. With `conservative`, any IPv6 `::` socket counts (in
+    ///   case the dual-stack flag is not reported as expected).
+    /// - IPv6 target: an IPv6 socket on it or on `::`. A v4-mapped target
+    ///   cannot happen (the provider only uses `127.0.0.1` or `::1`).
+    static func covers(_ socket: OllamaListeningSocket, _ target: Target, conservative: Bool) -> Bool {
+        let wildcard = socket.address.allSatisfy { $0 == 0 }
+        switch (target.family, socket.family) {
+        case (.ipv4, .ipv4):
+            return socket.address == target.address || wildcard
+        case (.ipv4, .ipv6):
+            let mapped = [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF] + target.address
+            return socket.address == mapped || (wildcard && (conservative || socket.acceptsIPv4))
+        case (.ipv6, .ipv6):
+            return socket.address == target.address || wildcard
+        case (.ipv6, .ipv4):
+            return false
+        }
+    }
+
+    /// The one process that takes the connection: every socket that could
+    /// cover the target (conservatively) belongs to it, and at least one
+    /// of its sockets certainly does.
+    static func listener(for target: Target, among sockets: [OllamaListeningSocket]) -> Outcome {
+        let candidates = Set(sockets.filter { covers($0, target, conservative: true) }.map(\.pid))
+        if candidates.count > 1 { return .several(candidates.sorted()) }
+        guard let pid = sockets.first(where: { covers($0, target, conservative: false) })?.pid else { return .none }
+        return .listener(pid)
+    }
+}
+
 /// Reads, on this Mac, which process serves Ollama and how it was started.
 /// `DarwinOllamaServerInspector` is the real one; tests use a fake.
 protocol OllamaServerInspector: Sendable {
-    /// The distinct PIDs with a TCP socket in LISTEN state on `port`, on
-    /// any local address. Processes of other users cannot be inspected and
-    /// are not listed (they could not share a port with Ollama anyway
-    /// unless bound to another address).
-    func listeningPIDs(port: UInt16) throws -> [pid_t]
+    /// Every TCP socket in LISTEN state on `port`, on any local address,
+    /// of every process this user can inspect. Sockets of other users'
+    /// processes are not visible (known limit: single-user Mac). Throws
+    /// when the list may be incomplete for a visible process.
+    func listeningSockets(port: UInt16) throws -> [OllamaListeningSocket]
     func startTime(pid: pid_t) throws -> OllamaProcessStart
     /// The executable's path as the kernel reports it.
     func executablePath(pid: pid_t) throws -> String
@@ -36,47 +122,106 @@ protocol OllamaServerInspector: Sendable {
 enum OllamaServerInspectionError: Error, Equatable {
     case call(String, Int32)
     case malformedArguments
+    /// The list kept filling its buffer: it may have been truncated.
+    case unstableEnumeration(String)
+}
+
+/// Kernel lists (`proc_listpids`, `PROC_PIDLISTFDS`) silently stop at the
+/// buffer's end. A read is only complete when it leaves room to spare: then
+/// the kernel had fewer entries than the buffer holds at that instant.
+enum CompleteKernelList {
+    static let maxAttempts = 4
+
+    /// `size()` estimates the bytes needed; `fill` writes into the buffer
+    /// and returns the bytes written. Each attempt sizes the buffer from a
+    /// fresh estimate plus a margin that doubles every time; a read that
+    /// fills the buffer is retried, and after `maxAttempts` the list is
+    /// refused. Returns whole elements only.
+    static func read<Element>(
+        _ name: String, repeating initial: Element,
+        size: () -> Int32, fill: (UnsafeMutableRawBufferPointer) -> Int32
+    ) throws -> [Element] {
+        let stride = MemoryLayout<Element>.stride
+        for attempt in 0..<maxAttempts {
+            errno = 0
+            let estimate = Int(size())
+            guard estimate > 0 else { throw OllamaServerInspectionError.call(name, errno) }
+            let margin = max(estimate / 4, 32 * stride) << attempt
+            let capacity = (estimate + margin) / stride
+            var elements = [Element](repeating: initial, count: capacity)
+            errno = 0
+            let written = Int(elements.withUnsafeMutableBytes { fill($0) })
+            guard written > 0 else { throw OllamaServerInspectionError.call(name, errno) }
+            if written < capacity * stride {
+                return Array(elements.prefix(written / stride))
+            }
+        }
+        throw OllamaServerInspectionError.unstableEnumeration(name)
+    }
 }
 
 /// The real inspector, with libproc, sysctl and Security in-process (no
 /// child processes). Works for processes of the same user; TwinVault is not
 /// sandboxed.
 struct DarwinOllamaServerInspector: OllamaServerInspector {
-    func listeningPIDs(port: UInt16) throws -> [pid_t] {
-        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard count > 0 else { throw OllamaServerInspectionError.call("proc_listpids", errno) }
-        // Room for processes started meanwhile.
-        var pids = [pid_t](repeating: 0, count: Int(count) / MemoryLayout<pid_t>.stride + 64)
-        let bytes = pids.withUnsafeMutableBytes {
-            proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32($0.count))
-        }
-        guard bytes > 0 else { throw OllamaServerInspectionError.call("proc_listpids", errno) }
-        let listed = pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride).filter { $0 > 0 }
-        return listed.filter { hasListeningSocket(pid: $0, port: port) }.sorted()
+    func listeningSockets(port: UInt16) throws -> [OllamaListeningSocket] {
+        let pids: [pid_t] = try CompleteKernelList.read(
+            "proc_listpids", repeating: 0,
+            size: { proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0) },
+            fill: { proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32($0.count)) }
+        )
+        return try pids.filter { $0 > 0 }.flatMap { try listeningSockets(pid: $0, port: port) }
     }
 
-    private func hasListeningSocket(pid: pid_t, port: UInt16) -> Bool {
-        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        // Other users' processes and processes that just exited are skipped.
-        guard size > 0 else { return false }
-        let stride = MemoryLayout<proc_fdinfo>.stride
-        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 16)
-        let filled = fds.withUnsafeMutableBytes {
-            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+    /// Errors that mean "this process cannot be seen" rather than "the
+    /// list is wrong": another user's process (EPERM) or one that exited
+    /// (ESRCH). Anything else fails closed.
+    private static func invisible(_ error: Error) -> Bool {
+        guard case let .call(_, code) = error as? OllamaServerInspectionError else { return false }
+        return code == EPERM || code == ESRCH
+    }
+
+    private func listeningSockets(pid: pid_t, port: UInt16) throws -> [OllamaListeningSocket] {
+        let fds: [proc_fdinfo]
+        do {
+            fds = try CompleteKernelList.read(
+                "PROC_PIDLISTFDS", repeating: proc_fdinfo(),
+                size: { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0) },
+                fill: { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+            )
+        } catch where Self.invisible(error) {
+            return []
         }
-        guard filled > 0 else { return false }
-        for fd in fds.prefix(Int(filled) / stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+        var sockets: [OllamaListeningSocket] = []
+        for fd in fds where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
             var info = socket_fdinfo()
             let infoSize = Int32(MemoryLayout<socket_fdinfo>.stride)
-            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, infoSize) == infoSize else { continue }
+            errno = 0
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, infoSize) == infoSize else {
+                // Closed since the list (EBADF) or the process exited: no
+                // longer a socket. Anything else cannot be attributed.
+                if errno == EBADF || errno == ESRCH { continue }
+                throw OllamaServerInspectionError.call("PROC_PIDFDSOCKETINFO", errno)
+            }
             let socket = info.psi
             guard socket.soi_kind == Int32(SOCKINFO_TCP) else { continue }
             let tcp = socket.soi_proto.pri_tcp
             guard tcp.tcpsi_state == Int32(TSI_S_LISTEN) else { continue }
             // insi_lport holds the port in network byte order.
-            if UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)) == port { return true }
+            guard UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)) == port else { continue }
+            var local = tcp.tcpsi_ini.insi_laddr
+            let vflag = Int32(tcp.tcpsi_ini.insi_vflag)
+            if vflag & INI_IPV6 != 0 {
+                let address = withUnsafeBytes(of: &local.ina_6) { Array($0) }
+                sockets.append(.ipv6(pid, address, acceptsIPv4: vflag & INI_IPV4 != 0))
+            } else if vflag & INI_IPV4 != 0 {
+                let address = withUnsafeBytes(of: &local.ina_46.i46a_addr4) { Array($0) }
+                sockets.append(.ipv4(pid, address))
+            } else {
+                throw OllamaServerInspectionError.call("insi_vflag", vflag)
+            }
         }
-        return false
+        return sockets
     }
 
     func startTime(pid: pid_t) throws -> OllamaProcessStart {

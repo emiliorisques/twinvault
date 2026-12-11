@@ -511,6 +511,7 @@ private final class FakeInspector: OllamaServerInspector, @unchecked Sendable {
 
     private let lock = NSLock()
     private var _listeners: [pid_t] = [4242]
+    private var _sockets: [OllamaListeningSocket]?
     private var _start = OllamaProcessStart(seconds: 1_796_944_678, microseconds: 844_446)
     private var _path: String? = FakeInspector.path
     private var _environment: [String: String]? = ["HOME": "/Users/test", "OLLAMA_NO_CLOUD": "1"]
@@ -521,6 +522,11 @@ private final class FakeInspector: OllamaServerInspector, @unchecked Sendable {
     var listeners: [pid_t] {
         get { lock.withLock { _listeners } }
         set { lock.withLock { _listeners = newValue } }
+    }
+    /// When set, replaces `listeners` (each of which listens on 127.0.0.1).
+    var sockets: [OllamaListeningSocket]? {
+        get { lock.withLock { _sockets } }
+        set { lock.withLock { _sockets = newValue } }
     }
     var start: OllamaProcessStart {
         get { lock.withLock { _start } }
@@ -547,10 +553,11 @@ private final class FakeInspector: OllamaServerInspector, @unchecked Sendable {
 
     private func count() { lock.withLock { _calls += 1 } }
 
-    func listeningPIDs(port: UInt16) throws -> [pid_t] {
+    func listeningSockets(port: UInt16) throws -> [OllamaListeningSocket] {
         count()
         if listingFails { throw OllamaServerInspectionError.call("proc_listpids", 1) }
-        return port == 11434 ? listeners : []
+        guard port == 11434 else { return [] }
+        return sockets ?? listeners.map { .ipv4($0, [127, 0, 0, 1]) }
     }
     func startTime(pid: pid_t) throws -> OllamaProcessStart {
         count()
@@ -857,5 +864,152 @@ final class OllamaServerGuardTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try DarwinOllamaServerInspector.parseProcArgs2(bad), "\(bad.prefix(8))")
         }
+    }
+}
+
+// MARK: - The exact address and complete kernel lists (Codex ollama-r2 P1, P2)
+
+final class OllamaListenerIdentityTests: XCTestCase {
+    private let model = "qwen3.6:35b-a3b"
+    private let request = MeetingSummaryRequest(
+        title: "T", date: Date(timeIntervalSince1970: 0), attendeeNames: [], transcript: "[00:01] micro: secreto"
+    )
+    private let v4Loopback = OllamaListenerMatch.Target(family: .ipv4, address: [127, 0, 0, 1])
+    private let v6Loopback = OllamaListenerMatch.Target(family: .ipv6, address: [UInt8](repeating: 0, count: 15) + [1])
+    private let anyV4: [UInt8] = [0, 0, 0, 0]
+    private let anyV6 = [UInt8](repeating: 0, count: 16)
+    private let mappedLoopback = [UInt8](repeating: 0, count: 10) + [0xFF, 0xFF, 127, 0, 0, 1]
+
+    func testTheTargetIsTheNumericAddressTheAppConnectsTo() throws {
+        XCTAssertEqual(OllamaListenerMatch.target(of: URL(string: "http://127.0.0.1:11434")!), v4Loopback)
+        XCTAssertEqual(OllamaListenerMatch.target(of: URL(string: "http://[::1]:11434")!), v6Loopback)
+        XCTAssertNil(OllamaListenerMatch.target(of: URL(string: "http://localhost:11434")!))
+        // The provider rewrites localhost to the numeric address it then checks and connects to.
+        let provider = try OllamaSummaryProvider(baseURL: URL(string: "http://localhost:11434")!)
+        XCTAssertEqual(OllamaListenerMatch.target(of: provider.baseURL), v4Loopback)
+    }
+
+    func testTheRightPortOnAnotherAddressIsNotTheServer() {
+        for other: OllamaListeningSocket in [.ipv4(7, [127, 0, 0, 2]), .ipv4(7, [192, 168, 1, 20]),
+                                             .ipv6(7, v6Loopback.address), .ipv6(7, [0xFE, 0x80] + [UInt8](repeating: 0, count: 13) + [1])] {
+            XCTAssertEqual(OllamaListenerMatch.listener(for: v4Loopback, among: [other]), .none, "\(other)")
+        }
+        XCTAssertEqual(OllamaListenerMatch.listener(for: v6Loopback, among: [.ipv4(7, [127, 0, 0, 1]), .ipv4(7, anyV4)]), .none)
+        // Sockets on other addresses do not compete with the real one.
+        XCTAssertEqual(
+            OllamaListenerMatch.listener(for: v4Loopback, among: [.ipv4(7, [192, 168, 1, 20]), .ipv4(4242, [127, 0, 0, 1])]),
+            .listener(4242)
+        )
+    }
+
+    func testAWildcardOrMappedSocketCoveringTheAddressIsAccepted() {
+        XCTAssertEqual(OllamaListenerMatch.listener(for: v4Loopback, among: [.ipv4(4242, anyV4)]), .listener(4242))
+        XCTAssertEqual(OllamaListenerMatch.listener(for: v4Loopback, among: [.ipv6(4242, mappedLoopback)]), .listener(4242))
+        XCTAssertEqual(
+            OllamaListenerMatch.listener(for: v4Loopback, among: [.ipv6(4242, anyV6, acceptsIPv4: true)]), .listener(4242)
+        )
+        XCTAssertEqual(OllamaListenerMatch.listener(for: v6Loopback, among: [.ipv6(4242, anyV6)]), .listener(4242))
+        // The same process on both families (as `*:port` servers do) is one listener.
+        XCTAssertEqual(
+            OllamaListenerMatch.listener(for: v4Loopback, among: [.ipv4(4242, anyV4), .ipv6(4242, anyV6)]), .listener(4242)
+        )
+        // An IPv6-only `::` socket does not take IPv4 connections by itself...
+        XCTAssertEqual(OllamaListenerMatch.listener(for: v4Loopback, among: [.ipv6(4242, anyV6)]), .none)
+    }
+
+    func testASecondListenerThatCouldTakeTheConnectionIsRefused() {
+        let cases: [[OllamaListeningSocket]] = [
+            [.ipv4(4242, [127, 0, 0, 1]), .ipv4(5151, [127, 0, 0, 1])],
+            [.ipv4(4242, [127, 0, 0, 1]), .ipv4(5151, anyV4)],
+            [.ipv4(4242, [127, 0, 0, 1]), .ipv6(5151, mappedLoopback)],
+            [.ipv4(4242, [127, 0, 0, 1]), .ipv6(5151, anyV6, acceptsIPv4: true)],
+            // ...but counts as a competitor, conservatively.
+            [.ipv4(4242, [127, 0, 0, 1]), .ipv6(5151, anyV6)]
+        ]
+        for sockets in cases {
+            XCTAssertEqual(OllamaListenerMatch.listener(for: v4Loopback, among: sockets), .several([4242, 5151]), "\(sockets)")
+        }
+        XCTAssertEqual(
+            OllamaListenerMatch.listener(for: v6Loopback, among: [.ipv6(4242, v6Loopback.address), .ipv6(5151, anyV6)]),
+            .several([4242, 5151])
+        )
+    }
+
+    func testTheGuardChecksTheExactAddressBeforeAnyRequest() async throws {
+        func run(_ sockets: [OllamaListeningSocket]) async throws -> (Error?, [String]) {
+            let fake = FakeOllama(model: model)
+            let inspector = FakeInspector()
+            inspector.sockets = sockets
+            let provider = try OllamaSummaryProvider(
+                model: model, transport: fake.transport, modelGuard: FakeInspector.strictGuard(inspector)
+            )
+            do {
+                _ = try await provider.generateSummary(request)
+                return (nil, fake.allPaths())
+            } catch {
+                return (error, fake.allPaths())
+            }
+        }
+        // Right port, another address: refused, nothing sent.
+        var (error, paths) = try await run([.ipv4(4242, [127, 0, 0, 2])])
+        XCTAssertEqual(error as? LocalSummaryError, .ollamaServerUnverifiable("ningún proceso escucha en 127.0.0.1, puerto 11434"))
+        XCTAssertEqual(paths, [])
+        // Wildcard covering it: accepted.
+        (error, paths) = try await run([.ipv4(4242, anyV4)])
+        XCTAssertNil(error)
+        XCTAssertEqual(paths.last, "POST /api/chat")
+        // A second process on the same pair: refused, nothing sent.
+        (error, paths) = try await run([.ipv4(4242, [127, 0, 0, 1]), .ipv4(5151, anyV4)])
+        XCTAssertEqual(error as? LocalSummaryError, .ollamaServerUnverifiable("2 procesos escuchan en 127.0.0.1, puerto 11434"))
+        XCTAssertEqual(paths, [])
+        // Another process on another address of the same port is irrelevant.
+        (error, paths) = try await run([.ipv4(4242, [127, 0, 0, 1]), .ipv4(5151, [192, 168, 1, 20])])
+        XCTAssertNil(error)
+    }
+
+    // MARK: Complete kernel lists
+
+    func testAFullBufferIsRetriedWithMoreRoom() throws {
+        var capacities: [Int] = []
+        let values: [Int32] = try CompleteKernelList.read(
+            "test", repeating: 0, size: { 40 },
+            fill: { buffer in
+                capacities.append(buffer.count)
+                let ints = buffer.bindMemory(to: Int32.self)
+                if capacities.count == 1 {
+                    for index in ints.indices { ints[index] = 9 }
+                    return Int32(buffer.count)          // full: may be truncated
+                }
+                for index in 0..<3 { ints[index] = Int32(index + 1) }
+                return 12
+            }
+        )
+        XCTAssertEqual(values, [1, 2, 3])
+        XCTAssertEqual(capacities.count, 2)
+        XCTAssertGreaterThan(capacities[1], capacities[0])
+    }
+
+    func testAGrowingOrAlwaysFullListIsRefused() {
+        var estimate: Int32 = 40
+        var attempts = 0
+        XCTAssertThrowsError(try CompleteKernelList.read(
+            "proc_listpids", repeating: Int32(0),
+            size: { estimate *= 4; return estimate },
+            fill: { buffer in attempts += 1; return Int32(buffer.count) }
+        )) {
+            XCTAssertEqual($0 as? OllamaServerInspectionError, .unstableEnumeration("proc_listpids"))
+        }
+        XCTAssertEqual(attempts, CompleteKernelList.maxAttempts)
+    }
+
+    func testKernelListErrorsFailClosed() {
+        XCTAssertThrowsError(try CompleteKernelList.read("a", repeating: Int32(0), size: { 0 }, fill: { _ in 4 }))
+        XCTAssertThrowsError(try CompleteKernelList.read("b", repeating: Int32(0), size: { -1 }, fill: { _ in 4 }))
+        XCTAssertThrowsError(try CompleteKernelList.read("c", repeating: Int32(0), size: { 40 }, fill: { _ in 0 }))
+        XCTAssertThrowsError(try CompleteKernelList.read("d", repeating: Int32(0), size: { 40 }, fill: { _ in -1 }))
+        // Only whole elements are returned.
+        XCTAssertEqual(
+            try CompleteKernelList.read("e", repeating: Int32(7), size: { 40 }, fill: { _ in 6 }), [7]
+        )
     }
 }

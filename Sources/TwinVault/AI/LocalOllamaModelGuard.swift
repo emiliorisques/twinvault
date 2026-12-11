@@ -110,7 +110,7 @@ struct LocalOllamaModelGuard: Sendable {
 
         // The server: process, binary, environment (no request yet), then
         // the account.
-        let server = try verifyServer(port: Self.port(of: baseURL))
+        let server = try verifyServer(baseURL: baseURL)
         try await verifySignedOut(baseURL: baseURL, transport: transport)
 
         var show = URLRequest(
@@ -151,20 +151,28 @@ struct LocalOllamaModelGuard: Sendable {
         UInt16(clamping: baseURL.port ?? 80)
     }
 
-    /// The single listener on `port` and its start time.
-    func currentServer(port: UInt16) throws -> OllamaServerIdentity {
-        let pids: [pid_t]
-        do {
-            pids = try inspector.listeningPIDs(port: port)
-        } catch {
-            throw LocalSummaryError.ollamaServerUnverifiable("no se pudo leer qué proceso escucha en el puerto \(port)")
+    /// The single process that takes connections to the exact numeric
+    /// address and port the app connects to, and its start time.
+    func currentServer(baseURL: URL) throws -> OllamaServerIdentity {
+        let port = Self.port(of: baseURL)
+        let endpoint = "\(baseURL.host(percentEncoded: false) ?? ""), puerto \(port)"
+        guard let target = OllamaListenerMatch.target(of: baseURL) else {
+            throw LocalSummaryError.ollamaServerUnverifiable("«\(endpoint)» no es una dirección numérica")
         }
-        guard pids.count == 1, let pid = pids.first else {
-            throw LocalSummaryError.ollamaServerUnverifiable(
-                pids.isEmpty
-                    ? "ningún proceso escucha en el puerto \(port)"
-                    : "\(pids.count) procesos escuchan en el puerto \(port)"
-            )
+        let sockets: [OllamaListeningSocket]
+        do {
+            sockets = try inspector.listeningSockets(port: port)
+        } catch {
+            throw LocalSummaryError.ollamaServerUnverifiable("no se pudo leer qué proceso escucha en \(endpoint)")
+        }
+        let pid: pid_t
+        switch OllamaListenerMatch.listener(for: target, among: sockets) {
+        case let .listener(found):
+            pid = found
+        case .none:
+            throw LocalSummaryError.ollamaServerUnverifiable("ningún proceso escucha en \(endpoint)")
+        case let .several(pids):
+            throw LocalSummaryError.ollamaServerUnverifiable("\(pids.count) procesos escuchan en \(endpoint)")
         }
         do {
             return OllamaServerIdentity(pid: pid, start: try inspector.startTime(pid: pid))
@@ -176,8 +184,8 @@ struct LocalOllamaModelGuard: Sendable {
     /// Exactly one listener, the expected signed binary, started with
     /// `OLLAMA_NO_CLOUD=1`; its start time is read again at the end so the
     /// path and environment belong to that same process.
-    func verifyServer(port: UInt16) throws -> OllamaServerIdentity {
-        let server = try currentServer(port: port)
+    func verifyServer(baseURL: URL) throws -> OllamaServerIdentity {
+        let server = try currentServer(baseURL: baseURL)
         let unverifiable = LocalSummaryError.ollamaServerUnverifiable("no se pudo leer el proceso \(server.pid)")
         guard let path = try? inspector.executablePath(pid: server.pid) else { throw unverifiable }
         guard Self.resolved(path) == Self.resolved(executablePath) else {
@@ -203,7 +211,7 @@ struct LocalOllamaModelGuard: Sendable {
     func verifyServerUnchanged(_ expected: OllamaServerIdentity?, baseURL: URL, afterResponse: Bool) throws {
         guard mode == .strict else { return }
         let changed = LocalSummaryError.ollamaServerChanged(afterResponse: afterResponse)
-        guard let expected, (try? currentServer(port: Self.port(of: baseURL))) == expected else { throw changed }
+        guard let expected, (try? currentServer(baseURL: baseURL)) == expected else { throw changed }
     }
 
     /// `POST /api/me` must answer 401: no account signed in, so Ollama has
