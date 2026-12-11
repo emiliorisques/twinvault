@@ -23,6 +23,9 @@ actor QualityFixRepository: MeetingRepository, VoiceprintStore {
                 guard let meetingID = voiceprint.sourceMeetingID,
                       let meeting = await self?.meeting(id: meetingID) else { return false }
                 return VoiceNaming.voiceprintSourceIsStillNamed(voiceprint, in: meeting)
+            },
+            currentGeneration: { [weak self] meetingID, recordingID in
+                await self?.meeting(id: meetingID)?.diarizationGeneration(for: recordingID)
             }
         )
         voiceStore = created
@@ -31,9 +34,32 @@ actor QualityFixRepository: MeetingRepository, VoiceprintStore {
 
     func meetings() -> [Meeting] { stored }
     func meeting(id: UUID) -> Meeting? { stored.first { $0.id == id } }
-    func save(_ meeting: Meeting) {
+    /// Like the SQLite save: a copy whose diarization generations differ
+    /// from the stored ones is stale and rejected, writing nothing.
+    func save(_ meeting: Meeting) throws {
+        if let previous = stored.first(where: { $0.id == meeting.id }),
+           previous.diarizationGenerations != meeting.diarizationGenerations {
+            throw MeetingRepositoryError.staleDiarization
+        }
         stored.removeAll { $0.id == meeting.id }
         stored.append(meeting)
+    }
+    /// Like the SQLite `acceptDiarization`: generation check, new turns, new
+    /// generation and removal of the recording's older voice data in one step.
+    func acceptDiarization(
+        meetingID: UUID, recordingID: UUID, expectedGeneration: UUID?, newGeneration: UUID,
+        _ change: @Sendable (inout Meeting) throws -> Void
+    ) async throws -> Meeting {
+        guard var meeting = meeting(id: meetingID) else { throw MeetingRepositoryError.meetingNotFound }
+        guard meeting.diarizationGeneration(for: recordingID) == expectedGeneration else {
+            throw MeetingRepositoryError.staleDiarization
+        }
+        try change(&meeting)
+        meeting.setDiarizationGeneration(newGeneration, for: recordingID)
+        stored.removeAll { $0.id == meetingID }
+        stored.append(meeting)
+        await store().invalidateDiarization(meetingID: meetingID, recordingID: recordingID, keeping: newGeneration)
+        return meeting
     }
     func delete(id: UUID) { stored.removeAll { $0.id == id } }
     func persons() async -> [Person] { storedPersons }
@@ -42,17 +68,24 @@ actor QualityFixRepository: MeetingRepository, VoiceprintStore {
         storedPersons.removeAll { $0.id == person.id }
         storedPersons.append(person)
     }
-    func save(_ person: Person, and meeting: Meeting) async {
+    func save(_ person: Person, and meeting: Meeting) async throws {
+        try save(meeting)
         await save(person)
-        save(meeting)
     }
 
     func voiceprints() async throws -> [Voiceprint] { await store().voiceprints() }
     func addVoiceprint(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
         await store().addVoiceprint(voiceprint, cap: cap)
     }
-    func addVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
-        await store().addVoiceprintOfNamedVoice(voiceprint, cap: cap)
+    func replaceVoiceprintOfNamedVoice(_ voiceprint: Voiceprint, cap: Int) async throws -> VoiceDataWriteResult {
+        await store().replaceVoiceprintOfNamedVoice(voiceprint, cap: cap)
+    }
+    func pruneVoiceprintsOfUnnamedVoice(
+        meetingID: UUID, voice: MeetingVoice, generation: UUID?, personIDs: Set<UUID>
+    ) async throws {
+        await store().pruneVoiceprintsOfUnnamedVoice(
+            meetingID: meetingID, voice: voice, generation: generation, personIDs: personIDs
+        )
     }
     func deleteVoiceprints(personID: UUID) async throws { await store().deleteVoiceprints(personID: personID) }
     func deleteVoiceprints(meetingID: UUID, sourceRecordingID: UUID, temporarySpeakerID: String) async throws {
@@ -65,6 +98,13 @@ actor QualityFixRepository: MeetingRepository, VoiceprintStore {
         meetingID: UUID, sourceRecordingID: UUID, with embeddings: [MeetingVoiceEmbedding]
     ) async throws -> VoiceDataWriteResult {
         await store().replaceMeetingVoiceEmbeddings(meetingID: meetingID, sourceRecordingID: sourceRecordingID, with: embeddings)
+    }
+    func replaceMeetingVoiceEmbeddings(
+        meetingID: UUID, sourceRecordingID: UUID, generation: UUID?, with embeddings: [MeetingVoiceEmbedding]
+    ) async throws -> VoiceDataWriteResult {
+        await store().replaceMeetingVoiceEmbeddings(
+            meetingID: meetingID, sourceRecordingID: sourceRecordingID, generation: generation, with: embeddings
+        )
     }
 }
 

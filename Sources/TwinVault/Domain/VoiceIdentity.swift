@@ -968,18 +968,3 @@ enum TurnEmbeddingMapper {
         return result
     }
 }
-
-/// Which diarization run of a recording embeddings are computed for.
-/// Today: the ids of its turns (a re-diarization replaces them all). When
-/// the store records a per-recording diarization generation, this becomes
-/// that generation (`currentDiarizationGeneration(meetingID:recordingID:)`)
-/// and is passed to the guarded replace, which rejects a stale one.
-struct DiarizationGenerationToken: Equatable, Sendable {
-    let value: String
-
-    static func current(of meeting: Meeting, recordingID: UUID) -> DiarizationGenerationToken {
-        DiarizationGenerationToken(value: meeting.diarizationTurns
-            .filter { $0.sourceRecordingID == recordingID }
-            .map(\.id.uuidString).sorted().joined(separator: ","))
-    }
-}

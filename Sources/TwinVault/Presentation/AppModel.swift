@@ -1226,9 +1226,12 @@ final class AppModel {
     /// normal guarded path (`recordVoiceprint`: ≥ 4 s of speech, not «No es
     /// una voz», not a microphone echo, per-person cap, refused if the name
     /// was removed meanwhile). Runs locally; cancellable between and within
-    /// recordings. A recording re-diarized during the run is skipped
-    /// (`DiarizationGenerationToken`; with per-recording generations in the
-    /// store, the token becomes the generation and the replace is guarded).
+    /// recordings. The embeddings are stamped with the recording's current
+    /// diarization generation, read before extracting, and the replace is
+    /// accepted only while it is still current (checked by the store in the
+    /// same step as the write): a recording re-diarized during the run is
+    /// skipped and nothing is written for it. A legacy recording (no
+    /// generation) is written in the legacy form only while it still has none.
     @discardableResult
     func computeVoiceprints(meetingID: UUID) async -> VoiceprintComputationOutcome {
         var outcome = VoiceprintComputationOutcome()
@@ -1247,7 +1250,9 @@ final class AppModel {
                 outcome.skippedRecordings += 1
                 continue
             }
-            let generation = DiarizationGenerationToken.current(of: meeting, recordingID: recording.id)
+            // The generation the turns below belong to; nil for a legacy
+            // recording diarized before generations existed.
+            let generation = currentDiarizationGeneration(meetingID: meetingID, recordingID: recording.id)
             let turns = meeting.diarizationTurns.filter { $0.sourceRecordingID == recording.id }
             do {
                 let raw = try await extractor.voiceEmbeddings(
@@ -1260,10 +1265,7 @@ final class AppModel {
                     }
                 )
                 try Task.checkCancellation()
-                let stored = try await repository.meeting(id: meetingID)
-                guard let stored,
-                      DiarizationGenerationToken.current(of: stored, recordingID: recording.id) == generation,
-                      !raw.isEmpty else {
+                guard !raw.isEmpty else {
                     outcome.skippedRecordings += 1
                     voiceprintComputation?.completedRecordings += 1
                     continue
@@ -1271,13 +1273,20 @@ final class AppModel {
                 let embeddings = raw.map { speaker, value in
                     MeetingVoiceEmbedding(
                         meetingID: meetingID, sourceRecordingID: recording.id, temporarySpeakerID: speaker,
-                        vector: value.vector, speechDuration: value.speechDuration
+                        vector: value.vector, speechDuration: value.speechDuration, diarizationGeneration: generation
                     )
                 }.sorted { $0.temporarySpeakerID < $1.temporarySpeakerID }
+                // Written only while `generation` is still the recording's
+                // current one (`.sourceDiarizationReplaced`: re-diarized
+                // during the run, skipped; `.sourceMeetingGone`: deleted).
                 let result = try await store.replaceMeetingVoiceEmbeddings(
-                    meetingID: meetingID, sourceRecordingID: recording.id, with: embeddings
+                    meetingID: meetingID, sourceRecordingID: recording.id, generation: generation, with: embeddings
                 )
-                if result == .saved { outcome.recordingsWithNewEmbeddings += 1 } else { outcome.skippedRecordings += 1 }
+                switch result {
+                case .saved: outcome.recordingsWithNewEmbeddings += 1
+                case .sourceDiarizationReplaced, .sourceMeetingGone, .sourceVoiceNoLongerNamed:
+                    outcome.skippedRecordings += 1
+                }
             } catch is CancellationError {
                 outcome.cancelled = true
                 return outcome
@@ -2562,10 +2571,14 @@ final class AppModel {
             // Fix 2: likely Whisper hallucinations (repeated short phrases
             // without voice activity, text after the call ended) are removed
             // before saving, counted and kept as silent review intervals.
+            // The diarization turns are re-read now: a diarization accepted
+            // while this ran (they run side by side) adds voice evidence.
+            let currentTurns = ((try? await repository.meeting(id: meetingID)) ?? started ?? meeting)
+                .diarizationTurns
             let filter = SilenceHallucinationFilter.apply(
                 segments: rawOutput.segments,
                 speechWindows: rawOutput.speechActivity,
-                diarizationTurns: (started ?? meeting).diarizationTurns,
+                diarizationTurns: currentTurns,
                 channel: recording.channel,
                 recordingDuration: recording.assetMetadata?.duration,
                 meetingID: meetingID,

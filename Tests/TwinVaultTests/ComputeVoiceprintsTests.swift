@@ -117,22 +117,89 @@ final class ComputeVoiceprintsTests: XCTestCase {
                        MeetingVoice(sourceRecordingID: call.id, speakerID: "speaker-1"))
     }
 
+    /// The recordings are diarized again (eco's `acceptDiarization`) while
+    /// the extractor runs: the embeddings computed from the old turns are
+    /// refused by the store and nothing is written, for a legacy meeting
+    /// and for one with per-recording generations.
     func testARecordingRediarizedDuringTheRunIsSkipped() async throws {
-        let meeting = legacyMeeting()
-        let (model, repository, extractor) = await makeModel(meeting)
-        await extractor.setOnCall {
-            var changed = meeting
-            changed.diarizationTurns = changed.diarizationTurns.map {
-                DiarizationTurn(meetingID: $0.meetingID, startTime: $0.startTime, endTime: $0.endTime,
-                                sourceRecordingID: $0.sourceRecordingID, temporarySpeakerID: $0.temporarySpeakerID)
+        for withGenerations in [false, true] {
+            var meeting = legacyMeeting()
+            if withGenerations {
+                meeting.setDiarizationGeneration(UUID(), for: mic.id)
+                meeting.setDiarizationGeneration(UUID(), for: call.id)
             }
-            await repository.save(changed)
+            let original = meeting
+            let (model, repository, extractor) = await makeModel(meeting)
+            let recordings = [mic.id, call.id]
+            await extractor.setOnCall {
+                for recordingID in recordings {
+                    _ = try? await repository.acceptDiarization(
+                        meetingID: original.id, recordingID: recordingID,
+                        expectedGeneration: original.diarizationGeneration(for: recordingID), newGeneration: UUID()
+                    ) { changed in
+                        changed.diarizationTurns = changed.diarizationTurns.map {
+                            DiarizationTurn(meetingID: $0.meetingID, startTime: $0.startTime, endTime: $0.endTime,
+                                            sourceRecordingID: $0.sourceRecordingID, temporarySpeakerID: $0.temporarySpeakerID)
+                        }
+                    }
+                }
+            }
+            let outcome = await model.computeVoiceprints(meetingID: meetingID)
+            XCTAssertEqual(outcome.recordingsWithNewEmbeddings, 0, "generations: \(withGenerations)")
+            XCTAssertEqual(outcome.skippedRecordings, 2, "generations: \(withGenerations)")
+            XCTAssertEqual(outcome.voiceprintsCreated, 0, "generations: \(withGenerations)")
+            let embeddings = try await repository.meetingVoiceEmbeddings(meetingID: meetingID)
+            XCTAssertTrue(embeddings.isEmpty, "generations: \(withGenerations)")
+            let prints = try await repository.voiceprints()
+            XCTAssertTrue(prints.isEmpty, "generations: \(withGenerations)")
+            let reread = await repository.meeting(id: meetingID)
+            let stored = try XCTUnwrap(reread)
+            XCTAssertNotEqual(stored.diarizationTurns.map(\.id), original.diarizationTurns.map(\.id),
+                              "the new diarization stays; «Calcular huellas» saves no meeting")
+            for recordingID in recordings {
+                XCTAssertNotEqual(stored.diarizationGeneration(for: recordingID), original.diarizationGeneration(for: recordingID))
+            }
         }
+    }
+
+    /// Happy path with per-recording generations: the embeddings and the
+    /// voiceprints carry each recording's current generation.
+    func testEmbeddingsAndVoiceprintsAreStampedWithTheCurrentGeneration() async throws {
+        var meeting = legacyMeeting()
+        let micGeneration = UUID()
+        let callGeneration = UUID()
+        meeting.setDiarizationGeneration(micGeneration, for: mic.id)
+        meeting.setDiarizationGeneration(callGeneration, for: call.id)
+        let (model, repository, _) = await makeModel(meeting)
+        XCTAssertEqual(model.currentDiarizationGeneration(meetingID: meetingID, recordingID: call.id), callGeneration)
+
         let outcome = await model.computeVoiceprints(meetingID: meetingID)
-        XCTAssertEqual(outcome.recordingsWithNewEmbeddings, 0)
-        XCTAssertEqual(outcome.skippedRecordings, 2)
+
+        XCTAssertEqual(outcome.recordingsWithNewEmbeddings, 2)
+        let storedMeeting = await repository.meeting(id: meetingID)
+        XCTAssertEqual(storedMeeting, meeting, "turns, names, assignments, decisions and generations untouched")
         let embeddings = try await repository.meetingVoiceEmbeddings(meetingID: meetingID)
-        XCTAssertTrue(embeddings.isEmpty)
+        XCTAssertEqual(embeddings.count, 5)
+        for embedding in embeddings {
+            XCTAssertEqual(embedding.diarizationGeneration,
+                           embedding.sourceRecordingID == mic.id ? micGeneration : callGeneration)
+        }
+        let prints = try await repository.voiceprints()
+        XCTAssertEqual(Set(prints.map(\.personID)), [ana.id, emilio.id])
+        XCTAssertEqual(prints.first { $0.personID == ana.id }?.sourceDiarizationGeneration, callGeneration)
+        XCTAssertEqual(prints.first { $0.personID == emilio.id }?.sourceDiarizationGeneration, micGeneration)
+    }
+
+    /// A legacy recording (no generation) gets legacy rows, accepted only
+    /// because it still has no generation.
+    func testLegacyRecordingsGetLegacyRows() async throws {
+        let (model, repository, _) = await makeModel(legacyMeeting())
+        await model.computeVoiceprints(meetingID: meetingID)
+        let embeddings = try await repository.meetingVoiceEmbeddings(meetingID: meetingID)
+        XCTAssertEqual(embeddings.count, 5)
+        XCTAssertTrue(embeddings.allSatisfy { $0.diarizationGeneration == nil })
+        let prints = try await repository.voiceprints()
+        XCTAssertTrue(prints.allSatisfy { $0.sourceDiarizationGeneration == nil })
     }
 
     func testMapperGivesEachExistingSpeakerTheEmbeddingsItCovers() {
