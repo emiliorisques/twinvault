@@ -188,8 +188,9 @@ final class CoreDeliveryHoldTests: XCTestCase {
 
     // MARK: What the package carries
 
-    /// The fields added after the package format (summary draft, voice decisions) never reach
-    /// the package: the same meeting gives the same payload with or without them.
+    /// The fields added after the package format (summary draft and its transcript revision,
+    /// voice decisions, per-recording diarization generations) never reach the package: the same
+    /// meeting gives the same payload with or without them.
     func testNewLocalFieldsDoNotEnterThePackage() throws {
         let builder = CoreCommunicationPackageBuilder(identity: CorePackageIdentity(
             connectionID: Self.connection, installationID: "twinvault-test-installation",
@@ -203,11 +204,19 @@ final class CoreDeliveryHoldTests: XCTestCase {
         enriched.summaryDraft = MeetingSummaryDraft(
             minutes: "## Acta secreta del modelo local", coreSummary: "Resumen IA que no debe salir",
             commitments: [], generatedBy: MeetingSummaryGenerator(provider: "ollama", model: "modelo-local", version: "twinvault-resumen-1"),
-            generatedAt: now
+            generatedAt: now, sourceTranscriptRevision: "revision-de-transcripcion-local"
         )
         enriched.voiceNamingDecisions = [VoiceNamingDecision(
             meetingID: plain.id, sourceRecordingID: plain.audioRecordings[0].id, speakerID: "S1", kind: .notAVoice
         )]
+        let generation = UUID()
+        enriched.setDiarizationGeneration(generation, for: plain.audioRecordings[0].id)
+        var generationsOnly = plain
+        generationsOnly.setDiarizationGeneration(generation, for: plain.audioRecordings[0].id)
+        XCTAssertEqual(plain.reviewableContentFingerprint, generationsOnly.reviewableContentFingerprint,
+                       "fingerprints never include diarization generations")
+        XCTAssertEqual(plain.publishablePayloadFingerprint, generationsOnly.publishablePayloadFingerprint,
+                       "fingerprints never include diarization generations")
         let at = Date(timeIntervalSince1970: 30_000)
         try plain.approve(at: at)
         try enriched.approve(at: at)
@@ -219,7 +228,11 @@ final class CoreDeliveryHoldTests: XCTestCase {
         XCTAssertEqual(a.body, b.body)
         XCTAssertEqual(a.manifestSHA256, b.manifestSHA256)
         let text = String(decoding: b.body, as: UTF8.self)
-        for leaked in ["Acta secreta", "Resumen IA", "modelo-local", "ollama", "notAVoice", "Frase privada"] {
+        for leaked in [
+            "Acta secreta", "Resumen IA", "modelo-local", "ollama", "notAVoice", "Frase privada",
+            "revision-de-transcripcion-local", "diarizationGeneration", generation.uuidString,
+            generation.uuidString.lowercased()
+        ] {
             XCTAssertFalse(text.contains(leaked), leaked)
         }
     }
