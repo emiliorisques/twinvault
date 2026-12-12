@@ -632,6 +632,14 @@ final class SummaryShareTests: XCTestCase {
             meeting: approvedMeeting(segments: [("We talked about the launch of the product in January", "en-US")]),
             translator: translator
         )
+        // A fake Trash: nothing reaches the real one.
+        let trash = FileManager.default.temporaryDirectory.appending(path: "TwinVaultShareTrash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: trash) }
+        model.fileOperations = MeetingFileOperations(
+            trashItem: { try FileManager.default.moveItem(at: $0, to: trash.appending(path: $0.lastPathComponent)) },
+            removeItem: nil
+        )
         // Not started through `startSummaryShare`, so deletion cannot cancel it.
         let share = Task { await model.shareSummary(meetingID: meetingID) }
         while (await translator.requests()).isEmpty { await Task.yield() }
