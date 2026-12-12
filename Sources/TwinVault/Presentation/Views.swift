@@ -738,9 +738,10 @@ struct MeetingApprovalBar: View {
                 Label("Dada por buena · \(approval.approvedAt.formatted(date: .abbreviated, time: .shortened))",
                       systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
-                Text(Self.coreDeliveryText(approval))
+                let hold = model.coreDeliveryHoldReason(for: meeting.id)
+                Text(Self.coreDeliveryText(approval, hold: hold))
                     .font(.caption)
-                    .foregroundStyle(Self.needsAttention(approval) ? .orange : .secondary)
+                    .foregroundStyle(Self.needsAttention(approval, hold: hold) ? .orange : .secondary)
                 if approval.recordingNotified == true {
                     Label("Avisaste de que se grababa", systemImage: "checkmark.square")
                         .font(.caption)
@@ -771,7 +772,7 @@ struct MeetingApprovalBar: View {
         }
     }
 
-    static func coreDeliveryText(_ approval: MeetingApproval) -> String {
+    static func coreDeliveryText(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil) -> String {
         switch approval.coreDelivery {
         case .sent:
             return "Enviada a Company OS. Si hay algo que revisar, lo verás en Hoy"
@@ -783,6 +784,14 @@ struct MeetingApprovalBar: View {
             }
             return "Company OS tiene otra versión de esta reunión (\(approval.coreRejection?.code ?? "sin motivo")). Hay que conciliarla en Company OS: TwinVault todavía no puede hacerlo sola"
         case .pending:
+            switch hold {
+            case .pendingCleanup:
+                return "Retenida: no se enviará a Company OS mientras quede por limpiar un borrado anterior de esta reunión. Revisa «Borrado incompleto» en Inicio"
+            case .unreadableCleanupRecord:
+                return "Retenida: no se enviará a Company OS mientras no se pueda leer el registro de limpieza de reuniones borradas. Revisa «Borrado incompleto» en Inicio"
+            case nil:
+                break
+            }
             if let problem = approval.coreRejection {
                 return approval.canSendToCoreAgain
                     ? "Pendiente: TwinVault no pudo enviarla (\(problem.code)). Puedes volver a enviarla"
@@ -792,8 +801,8 @@ struct MeetingApprovalBar: View {
         }
     }
 
-    static func needsAttention(_ approval: MeetingApproval) -> Bool {
-        approval.coreDelivery == .rejected || approval.coreDelivery == .reconcile || approval.coreRejection != nil
+    static func needsAttention(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil) -> Bool {
+        (approval.coreDelivery == .pending && hold != nil) || approval.coreDelivery == .rejected || approval.coreDelivery == .reconcile || approval.coreRejection != nil
     }
 
     /// Same rule as `AppModel.retryCoreDelivery` (`MeetingApproval.canSendToCoreAgain`).

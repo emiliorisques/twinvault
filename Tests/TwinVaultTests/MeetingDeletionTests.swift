@@ -1647,6 +1647,21 @@ final class MeetingDeletionCleanupTests: XCTestCase {
 
     // MARK: Retryable vs held, in the message and the UI (Codex r13 P2)
 
+    /// The meeting page can tell why a re-imported meeting is not sent to
+    /// Core: its id still has a held plan (Codex paquete r4 P3).
+    func testAHeldPlanExplainsWhyTheMeetingIsNotSentToCore() async throws {
+        let fixture = try await deletionFixture()
+        let audioEntry = "audio/\(fixture.audio.lastPathComponent)"
+        fixture.model.pendingCleanupFingerprintFailure = { $0 == audioEntry }
+        fixture.model.fileOperations = MeetingFileOperations(trashItem: fileOperations().trashItem)
+        XCTAssertNil(fixture.model.coreDeliveryHoldReason(for: fixture.meeting.id))
+
+        await fixture.model.deleteMeeting(meetingID: fixture.meeting.id)
+
+        XCTAssertEqual(fixture.model.coreDeliveryHoldReason(for: fixture.meeting.id), .pendingCleanup)
+        XCTAssertNil(fixture.model.coreDeliveryHoldReason(for: UUID()), "other meetings are not held")
+    }
+
     /// Only held files remain: the message does not promise a retry, asks
     /// for manual review, and «Reintentar» has nothing to act upon.
     func testOnlyHeldFilesAreNotPresentedAsRetried() async throws {

@@ -140,6 +140,76 @@ final class CoreDeliveryHoldTests: XCTestCase {
         XCTAssertEqual(report.stop, .finished)
     }
 
+    // MARK: Approval checked again before every attempt (Codex r4 P2)
+
+    /// Core answers 503 and, during the wait, the approval stops being the one being sent: the old
+    /// package does not leave again, nothing is recorded on the meeting, and the queue goes on.
+    /// In memory, no network.
+    func testNoRetryLeavesForAnApprovalThatIsNoLongerCurrent() async throws {
+        let later = Date(timeIntervalSince1970: 30_000)
+        let changes: [(String, @Sendable (inout Meeting) -> Void)] = [
+            ("edited, back to review", { $0.notes.append(MeetingNote(meetingID: $0.id, text: "Añadida durante la espera")) }),
+            ("approval withdrawn", { $0.approval = nil }),
+            ("approved again", { $0.approval = nil; _ = try? $0.approve(at: later) }),
+            ("no longer pending", { $0.approval?.coreDelivery = .reconcile }),
+            ("package discarded", { $0.approval?.corePackage = nil }),
+        ]
+        for (label, change) in changes {
+            let store = SavedMeetings()
+            let target = meeting(), next = meeting(start: 5_000)
+            await store.putIfMissing([target, next])
+            let transport = MemoryCoreTransport(failFirst: 1)
+            var sender = sender(transport: transport)
+            sender.sleep = { _ in await store.edit(target.id, change) }
+
+            let report = await sender.drain([target, next], store: store)
+
+            let posted = await transport.conversations
+            XCTAssertEqual(posted, [target.id, next.id], "one attempt each: \(label)")
+            XCTAssertEqual(report.changedMeanwhile, [target.id], label)
+            XCTAssertEqual(report.sent, [next.id], label)
+            XCTAssertEqual(report.stop, .finished, label)
+            let left = await store.meeting(target.id)
+            XCTAssertNotEqual(left?.approval?.coreDelivery, .sent, label)
+            XCTAssertNil(left?.approval?.coreRejection, label)
+        }
+    }
+
+    /// Nothing changed during the waits: the same package goes again until Core takes it.
+    func testRetriesGoOnWhileTheApprovalIsCurrent() async throws {
+        let store = SavedMeetings()
+        let target = meeting()
+        await store.putIfMissing([target])
+        let transport = MemoryCoreTransport(failFirst: 2)
+        let report = await sender(transport: transport).drain([target], store: store)
+        let posted = await transport.conversations
+        XCTAssertEqual(posted, [target.id, target.id, target.id])
+        XCTAssertEqual(report.sent, [target.id])
+        XCTAssertTrue(report.changedMeanwhile.isEmpty)
+    }
+
+    // MARK: A lasting hold is explained (Codex r4 P3)
+
+    @MainActor
+    func testALastingHoldIsExplainedOnTheMeetingPage() throws {
+        let approval = try XCTUnwrap(meeting().approval)
+        let normal = MeetingApprovalBar.coreDeliveryText(approval)
+        XCTAssertTrue(normal.contains("se enviará sola"))
+        XCTAssertFalse(MeetingApprovalBar.needsAttention(approval))
+        for reason in [CoreDeliveryHoldReason.pendingCleanup, .unreadableCleanupRecord] {
+            let text = MeetingApprovalBar.coreDeliveryText(approval, hold: reason)
+            XCTAssertTrue(text.hasPrefix("Retenida"), text)
+            XCTAssertTrue(text.contains("«Borrado incompleto» en Inicio"), text)
+            XCTAssertFalse(text.contains("se enviará sola"), text)
+            XCTAssertTrue(MeetingApprovalBar.needsAttention(approval, hold: reason))
+        }
+        // Once sent, the hold is irrelevant.
+        var sent = approval
+        sent.coreDelivery = .sent
+        XCTAssertEqual(MeetingApprovalBar.coreDeliveryText(sent, hold: .pendingCleanup), MeetingApprovalBar.coreDeliveryText(sent))
+        XCTAssertFalse(MeetingApprovalBar.needsAttention(sent, hold: .pendingCleanup))
+    }
+
     // MARK: Receipts never resurrect
 
     func testAReceiptForAMeetingDeletedMeanwhileDoesNotBringItBack() async throws {
@@ -246,6 +316,27 @@ final class CoreDeliveryHoldTests: XCTestCase {
         XCTAssertTrue(CoreCommunicationPackageBuilder.findings([
             MeetingProcessingWarning(kind: .summaryUnavailable, stage: nil, message: "sin resumen"),
         ]).isEmpty)
+    }
+}
+
+/// Core in memory: 503 for the first `failFirst` requests, then its normal receipt.
+actor MemoryCoreTransport: CoreIntakeTransport {
+    private var failures: Int
+    /// The meeting of every package received, in order.
+    private(set) var conversations: [UUID] = []
+
+    init(failFirst: Int) { failures = failFirst }
+
+    func post(_ url: URL, body: Data, headers: [String: String]) async throws -> CoreIntakeResponse {
+        let package = try CorePackageValidator.validate(body: body, idempotencyHeader: headers["Idempotency-Key"])
+        if case let .string(id)? = package.document["origin"]?["conversation_id"], let id = UUID(uuidString: id) {
+            conversations.append(id)
+        }
+        if failures > 0 {
+            failures -= 1
+            return CoreIntakeResponse(status: 503, headers: [:], body: Data())
+        }
+        return CoreIntakeResponse(status: 201, headers: [:], body: FakeCoreServer.receipt(for: package))
     }
 }
 

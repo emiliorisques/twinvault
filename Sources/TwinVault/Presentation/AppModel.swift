@@ -336,10 +336,14 @@ final class AppModel {
         refreshPendingFileCleanup(cleanup)
     }
 
+    /// Meetings with a durable deletion plan, as last read (`coreDeliveryHoldReason`).
+    private(set) var meetingIDsWithDeletionPlan: Set<UUID> = []
+
     private func refreshPendingFileCleanup(_ cleanup: PendingFileCleanup) {
         pendingFileCleanupUnreadable = cleanup.loadState() == .unreadable
         retryableFileCleanupPaths = cleanup.displayPaths()
         heldFileCleanupPaths = cleanup.heldDisplayPaths()
+        meetingIDsWithDeletionPlan = Set(cleanup.plans().map(\.meetingID))
         pendingFileCleanupPaths = retryableFileCleanupPaths + heldFileCleanupPaths
     }
     private var playbackActivityID: UUID?
@@ -1860,6 +1864,13 @@ final class AppModel {
         if !report.sent.isEmpty || !report.rejected.isEmpty || !report.reconcile.isEmpty || report.stop != .finished {
             await load()
         }
+    }
+
+    /// Why an approved meeting waiting for Core is held, for the meeting page; nil when it is not.
+    /// The part of `CoreDeliveryHold` that lasts (a deletion plan or an unreadable record).
+    func coreDeliveryHoldReason(for meetingID: UUID) -> CoreDeliveryHoldReason? {
+        if pendingFileCleanupUnreadable { return .unreadableCleanupRecord }
+        return meetingIDsWithDeletionPlan.contains(meetingID) ? .pendingCleanup : nil
     }
 
     /// What the Core sender must leave alone now: deletions in flight, done or with cancelled work

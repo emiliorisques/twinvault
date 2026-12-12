@@ -243,6 +243,12 @@ struct CoreDeliveryHold: Equatable, Sendable {
     }
 }
 
+/// A lasting hold, explained on the meeting page (the owner has to review the cleanup).
+enum CoreDeliveryHoldReason: Equatable, Sendable {
+    case pendingCleanup
+    case unreadableCleanupRecord
+}
+
 /// The app's store: the repository's atomic update, never for a meeting being deleted (a row
 /// already deleted is never recreated either).
 struct RepositoryCoreDeliveryStore: CoreDeliveryStore {
@@ -423,25 +429,26 @@ struct CoreDeliverySender: Sendable {
                 continue
             }
 
-            // 3. A deletion may have started since the meeting was read: check again right before
-            //    anything leaves the Mac, and before every retry. A meeting gone or held is left
-            //    as it is; one whose approval or package changed meanwhile is left to the new one.
-            if await skipping().contains(meeting.id) { continue }
-            guard let latest = await store.current(meeting.id) else { continue }
-            guard let still = latest.currentApproval(identity), still.coreDelivery == .pending, still.corePackage == sealed else {
-                report.changedMeanwhile.append(meeting.id)
-                continue
-            }
+            // 3. The meeting may have changed since it was read: check again right before anything
+            //    leaves the Mac, and before every retry (the waits add up to minutes). A meeting
+            //    gone or held is left as it is; one whose approval is no longer current, or whose
+            //    delivery or package changed, is left to the new approval.
             let id = meeting.id
-            let stillSendable: @Sendable () async -> Bool = {
-                guard !(await skipping().contains(id)) else { return false }
-                return await store.current(id) != nil
+            let check: @Sendable () async -> SendCheck = {
+                if await skipping().contains(id) { return .withheld }
+                guard let latest = await store.current(id) else { return .withheld }
+                guard let still = latest.currentApproval(identity), still.coreDelivery == .pending,
+                      still.corePackage == sealed else { return .changed }
+                return .sendable
             }
 
             // 4. Send, retrying only what may succeed later.
-            switch await send(sealed, to: active, stillSendable: stillSendable) {
+            switch await send(sealed, to: active, check: check) {
             case .withheld:
-                // Deleted or held while retrying: nothing more leaves the Mac for it.
+                // Deleted or held: nothing (more) leaves the Mac for it.
+                continue
+            case .changed:
+                report.changedMeanwhile.append(meeting.id)
                 continue
             case let .accepted(receipt):
                 guard receipt.manifestSHA256 == sealed.manifestSHA256, receipt.conversationID == meeting.id else {
@@ -537,10 +544,17 @@ struct CoreDeliverySender: Sendable {
         case stop(StopReason)
         /// Not sent (or not sent again): the meeting started being deleted, or is held.
         case withheld
+        /// Not sent (or not sent again): that approval is no longer the current one.
+        case changed
+    }
+
+    /// Whether a frozen package may leave the Mac now; asked before every attempt.
+    enum SendCheck: Sendable {
+        case sendable, withheld, changed
     }
 
     func send(
-        _ sealed: CoreSealedPackage, to active: Active, stillSendable: @Sendable () async -> Bool = { true }
+        _ sealed: CoreSealedPackage, to active: Active, check: @Sendable () async -> SendCheck = { .sendable }
     ) async -> Outcome {
         let headers = [
             "Authorization": "Bearer " + active.token,
@@ -549,7 +563,11 @@ struct CoreDeliverySender: Sendable {
             "Idempotency-Key": sealed.idempotencyKey,
         ]
         for attempt in 1...max(1, retry.maxAttempts) {
-            guard await stillSendable() else { return .withheld }
+            switch await check() {
+            case .sendable: break
+            case .withheld: return .withheld
+            case .changed: return .changed
+            }
             let response: CoreIntakeResponse
             do {
                 response = try await transport.post(active.url, body: sealed.body, headers: headers)
