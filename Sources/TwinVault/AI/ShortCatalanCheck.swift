@@ -283,7 +283,6 @@ enum ShortCatalanCheck {
     /// the pass failed: everything is kept, silently.
     static func apply(
         plan: ShortCatalanCandidatePlanner.Plan,
-        regions: [TranscriptionRegion]? = nil,
         segments: [TranscriptSegment],
         fastSegmentIDs: Set<UUID>,
         retranscribed: [TranscriptSegment]?,
@@ -293,7 +292,7 @@ enum ShortCatalanCheck {
         var output = segments
         var reviews: [TranscriptReviewInterval] = []
         var replaced = 0
-        let cores = regions ?? plan.checked.map(\.region)
+        let cores = plan.checked.map(\.region)
         for region in cores {
             let fast = output.filter { region.containsMidpoint(of: $0) && fastSegmentIDs.contains($0.id) }
             let candidates = (retranscribed ?? []).filter { region.containsMidpoint(of: $0) }

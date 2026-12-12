@@ -780,7 +780,7 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
                 let checked = try await checkShortCatalan(
                     current, fastSegmentIDs: fastSegmentIDs, request: request, recording: recording,
                     observations: observations, includeAcoustic: decision.reason == .shortCatalanSilentCheck,
-                    presetRegions: [], excluding: handled
+                    acousticRegions: [], excluding: handled
                 )
                 current = checked.output
                 handled += checked.regions
@@ -827,7 +827,7 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
                 let checked = try await checkShortCatalan(
                     current, fastSegmentIDs: fastSegmentIDs, request: request, recording: recording,
                     observations: observations, includeAcoustic: false,
-                    presetRegions: silentRegions, excluding: hybridRegions
+                    acousticRegions: silentRegions, excluding: hybridRegions
                 )
                 current = checked.output
                 handled += checked.regions
@@ -849,9 +849,11 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
     }
 
     /// Fix 1 (11 Dec): the silent, capped short Catalan check. Candidates
-    /// are `presetRegions` (decoded as given, already within the hybrid
-    /// budget), the acoustic ones when `includeAcoustic`, and the text
-    /// ones from the fast segments. Never adds a dialog-raising interval.
+    /// are the short `acousticRegions` of the low-confidence Catalan route,
+    /// the acoustic ones when `includeAcoustic`, and the text ones from the
+    /// fast segments. All of them share one budget (`maximumChecks`,
+    /// `maximumContextSeconds`) and the same short context; what does not
+    /// fit keeps its fast text. Never adds a dialog-raising interval.
     /// Returns the stretches it covered (checked or skipped), which the
     /// language-mismatch repair must leave alone.
     private func checkShortCatalan(
@@ -861,50 +863,52 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
         recording: AudioRecordingReference,
         observations: [AcousticLanguageObservation],
         includeAcoustic: Bool,
-        presetRegions: [TranscriptionRegion],
+        acousticRegions: [TranscriptionRegion],
         excluding excluded: [TranscriptionRegion]
     ) async throws -> (output: TranscriptionOutput, regions: [TranscriptionRegion]) {
         let fastSegments = output.segments.filter { fastSegmentIDs.contains($0.id) }
-        let candidates = (includeAcoustic ? ShortCatalanCandidatePlanner.acousticCandidates(from: observations) : [])
+        let candidates = acousticRegions.map {
+            ShortCatalanCandidate(startTime: $0.startTime, endTime: $0.endTime, trigger: .acoustic)
+        }
+            + (includeAcoustic ? ShortCatalanCandidatePlanner.acousticCandidates(from: observations) : [])
             + ShortCatalanCandidatePlanner.textCandidates(
                 segments: fastSegments, observations: observations,
                 trustedConfidence: router.minimumFastConfidence
             )
         var plan = ShortCatalanCandidatePlanner.plan(
             candidates: candidates,
-            excluding: (excluded + presetRegions).map { (start: $0.startTime, end: $0.endTime) }
+            excluding: excluded.map { (start: $0.startTime, end: $0.endTime) }
         )
-        guard !presetRegions.isEmpty || !plan.checked.isEmpty || !plan.skippedByCap.isEmpty else {
+        guard !plan.checked.isEmpty || !plan.skippedByCap.isEmpty else {
             return (output, [])
         }
-        var regions = presetRegions + plan.checked.map(\.region)
         var retranscribed: [TranscriptSegment]?
         if let regionalProvider = multilingualProvider as? any RegionalSpeechToTextProvider {
-            retranscribed = try await regionalPass(regionalProvider, request: request, regions: regions)
+            // Nothing fits (one candidate longer than the budget): no pass.
+            if !plan.checked.isEmpty {
+                retranscribed = try await regionalPass(
+                    regionalProvider, request: request, regions: plan.checked.map(\.region)
+                )
+            }
         } else {
             plan = ShortCatalanCandidatePlanner.Plan(checked: [], skippedByCap: plan.checked + plan.skippedByCap)
-            regions = []
         }
         let result = ShortCatalanCheck.apply(
             plan: plan,
-            regions: regions,
             segments: output.segments,
             fastSegmentIDs: fastSegmentIDs,
             retranscribed: retranscribed,
             meetingID: request.meetingID,
             recordingID: recording.id
         )
-        var parameters = result.parameters(plan: plan)
-        parameters["shortCatalanChecks"] = "\(regions.count)"
-        parameters["shortCatalanPresetRegions"] = "\(presetRegions.count)"
-        let covered = regions + plan.skippedByCap.map(\.region)
+        let covered = (plan.checked + plan.skippedByCap).map(\.region)
         return (
             Self.output(
                 segments: result.segments,
                 reviewIntervals: deduplicatedReviewIntervals(output.reviewIntervals + result.reviewIntervals)
                     .sorted { $0.startTime < $1.startTime },
                 replacing: output,
-                parameters: parameters
+                parameters: result.parameters(plan: plan)
             ),
             covered
         )

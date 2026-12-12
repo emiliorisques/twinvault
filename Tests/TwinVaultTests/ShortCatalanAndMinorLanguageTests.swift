@@ -260,6 +260,49 @@ final class ShortCatalanAndMinorLanguageTests: XCTestCase {
         XCTAssertEqual(calls.first?.count, 8)
     }
 
+    /// Codex r1: low-confidence Catalan regions share the budget too.
+    func testLowConfidenceCatalanRegionsStayWithinTheSharedBudget() async throws {
+        let weak = (0..<10).map { index -> AcousticLanguageObservation in
+            let start = 300 + Double(index) * 200
+            return observation(start, start + 2, "ca", 0.4)
+        }
+        let observations = englishCall(inserting: weak)
+        XCTAssertEqual(ConservativeLanguageRouter.production.decision(for: observations).reason,
+                       .confidentSpanishEnglishWithUncertainCatalan)
+        // A text candidate at the start counts against the same budget.
+        let fast = ScriptedFastProvider(segments: [
+            (10, 12, "gràcies"), (20, 300, englishText), (2_200, recordingLength, englishText)
+        ])
+        let regional = ScriptedRegionalProvider { _ in nil }
+        let output = try await RoutingSpeechToTextProvider(
+            languageIdentifier: ScriptedLanguageID(observations: observations),
+            fastProvider: fast, multilingualProvider: regional, router: .production
+        ).transcribe(request())
+
+        let calls = await regional.regionCalls
+        let checks = calls.flatMap { $0 }.filter { $0.languageCode == "ca" }
+        XCTAssertEqual(checks.count, ShortCatalanPolicy.maximumChecks)
+        XCTAssertEqual(checks.first?.startTime, 10)
+        XCTAssertLessThanOrEqual(
+            checks.reduce(0) { $0 + $1.contextEndTime - $1.contextStartTime }, ShortCatalanPolicy.maximumContextSeconds
+        )
+        XCTAssertEqual(output.engines.first?.parameters["shortCatalanChecks"], "8")
+        XCTAssertEqual(output.engines.first?.parameters["shortCatalanSkippedByCap"], "3")
+        XCTAssertEqual(output.reviewIntervals.filter { $0.reason == .shortCatalanCheckSkipped }.count, 3)
+        XCTAssertNil(AppModel.reviewNotice(for: output.reviewIntervals))
+    }
+
+    /// The sounds of the energy detector reach the hallucination filter.
+    func testDetectedSoundsTravelWithTheTranscription() async throws {
+        let sounds = [SpeechTurn(startTime: 700, endTime: 700.5)]
+        let output = try await RoutingSpeechToTextProvider(
+            languageIdentifier: ScriptedLanguageID(observations: englishCall(), turns: sounds),
+            fastProvider: ScriptedFastProvider(segments: [(0, recordingLength, englishText)]),
+            multilingualProvider: ScriptedRegionalProvider { _ in nil }, router: .production
+        ).transcribe(request())
+        XCTAssertEqual(output.detectedTurns, sounds)
+    }
+
     /// (d) Twenty seconds of trusted Catalan stay hybrid, as before.
     func testTwentySecondsOfTrustedCatalanStayHybrid() async throws {
         let observations = englishCall(inserting: [observation(1_000, 1_020, "ca", 0.9)])
@@ -326,6 +369,18 @@ private struct ScriptedLanguageID: AcousticLanguageIdentifying {
         in recording: AudioRecordingReference,
         progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
     ) async throws -> [AcousticLanguageObservation] { observations }
+
+    var turns: [SpeechTurn] = []
+    func identifyLanguages(
+        in recording: AudioRecordingReference,
+        reusing evidence: PrecomputedLanguageEvidence?,
+        progressHandler: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> LanguageIdentificationResult {
+        LanguageIdentificationResult(
+            observations: observations, source: .postHoc, reusedWindowCount: 0,
+            totalWindowCount: observations.count, speechTurns: turns
+        )
+    }
 }
 
 private actor ScriptedFastProvider: SpeechToTextProvider {
