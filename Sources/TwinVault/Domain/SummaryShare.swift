@@ -164,6 +164,9 @@ enum SummaryShareOutcome: Equatable, Sendable {
     case handedToMail
     /// A machine translation waits for the owner's review before Mail.
     case reviewPending
+    /// Too many recipients (or too long a subject) for Mail's URL: nothing
+    /// was opened and the whole draft is on the clipboard.
+    case draftOnClipboard
     case notShared
 }
 
@@ -425,7 +428,9 @@ enum SummaryShareComposer {
 
     /// The `mailto:` fallback: the whole draft when its URL fits in
     /// `maximumMailtoLength`; otherwise recipients and subject with a short
-    /// hint, and `bodyOnClipboard` true (the opener copies the body).
+    /// hint, and `bodyOnClipboard` true (the opener copies the body). `nil`
+    /// when not even that fits: recipients are never dropped to make it fit,
+    /// the owner completes the draft by hand (`clipboardText`).
     static func mailtoPlan(
         for draft: MailDraft, maximumLength: Int = maximumMailtoLength
     ) -> (url: URL, bodyOnClipboard: Bool)? {
@@ -433,8 +438,14 @@ enum SummaryShareComposer {
             return (url, false)
         }
         let short = MailDraft(recipients: draft.recipients, subject: draft.subject, body: clipboardBodyHint)
-        guard let url = mailtoURL(for: short) else { return nil }
+        guard let url = mailtoURL(for: short), url.absoluteString.count <= maximumLength else { return nil }
         return (url, true)
+    }
+
+    /// The whole draft as text, every recipient included, to complete it by
+    /// hand when no `mailto:` URL fits.
+    static func clipboardText(for draft: MailDraft) -> String {
+        "Para: \(draft.recipients.joined(separator: ", "))\nAsunto: \(draft.subject)\n\n\(draft.body)"
     }
 
     /// `mailto:` URL, built locally. Only ever opened with Mail.

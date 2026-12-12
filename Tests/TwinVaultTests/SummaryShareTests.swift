@@ -391,7 +391,75 @@ final class SummaryShareTests: XCTestCase {
         XCTAssertEqual(components.queryItems?.first { $0.name == "body" }?.value, SummaryShareComposer.clipboardBodyHint)
     }
 
+    @MainActor
+    func testTooManyRecipientsOrALongSubjectOpensNothingAndCopiesTheWholeDraft() throws {
+        let many = (0..<220).map { "asistente.numero.\($0)@empresa-de-prueba.example.com" }
+        let drafts = [
+            MailDraft(recipients: many, subject: "Resumen", body: "Acta"),
+            MailDraft(recipients: ["a@example.com"], subject: String(repeating: "título ", count: 2_000), body: "Acta")
+        ]
+        for draft in drafts {
+            XCTAssertNil(SummaryShareComposer.mailtoPlan(for: draft))
+            var opened: [URL] = []
+            var copied: [String] = []
+            let result = AppleMailDraftOpener.handOffByMailto(
+                draft, open: { opened.append($0); return true }, copy: { copied.append($0); return true }
+            )
+            XCTAssertEqual(result, .draftOnClipboard)
+            XCTAssertTrue(opened.isEmpty, "Mail never gets a URL over the limit")
+            let text = try XCTUnwrap(copied.first)
+            XCTAssertEqual(copied.count, 1)
+            XCTAssertTrue(draft.recipients.allSatisfy(text.contains), "no recipient is dropped")
+            XCTAssertTrue(text.contains(draft.subject))
+            XCTAssertTrue(text.hasSuffix(draft.body))
+        }
+        XCTAssertEqual(
+            AppleMailDraftOpener.handOffByMailto(drafts[0], open: { _ in true }, copy: { _ in false }), .failed
+        )
+    }
+
+    func testTheShortMailtoFitsExactlyUpToTheLimit() throws {
+        let draft = MailDraft(recipients: ["a@example.com"], subject: "Resumen", body: String(repeating: "acta ", count: 500))
+        let length = try XCTUnwrap(SummaryShareComposer.mailtoPlan(for: draft, maximumLength: 1_000)).url.absoluteString.count
+        XCTAssertNotNil(SummaryShareComposer.mailtoPlan(for: draft, maximumLength: length))
+        XCTAssertNil(SummaryShareComposer.mailtoPlan(for: draft, maximumLength: length - 1))
+    }
+
+    @MainActor
+    func testALongBodyIsCopiedOnlyOnceMailIsFound() {
+        let draft = MailDraft(recipients: ["a@example.com"], subject: "Resumen", body: String(repeating: "acta larga ", count: 2_000))
+        var opened: [URL] = []
+        var copied: [String] = []
+        XCTAssertEqual(
+            AppleMailDraftOpener.handOffByMailto(draft, open: { _ in false }, copy: { copied.append($0); return true }), .failed
+        )
+        XCTAssertTrue(copied.isEmpty, "without Mail the clipboard is left alone")
+        XCTAssertEqual(
+            AppleMailDraftOpener.handOffByMailto(
+                draft, open: { opened.append($0); return true }, copy: { copied.append($0); return true }
+            ), .handedToMailBodyOnClipboard
+        )
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(copied, [draft.body])
+    }
+
     // MARK: AppModel
+
+    @MainActor
+    func testADraftLeftOnTheClipboardIsExplained() async throws {
+        let (model, _, meetingID, opener) = try await shareModel(
+            meeting: approvedMeeting(segments: [("Primera frase del cliente sobre el lanzamiento", "es-ES")]),
+            translator: nil
+        )
+        opener.result = .draftOnClipboard
+        let outcome = await model.shareSummary(meetingID: meetingID)
+        XCTAssertEqual(outcome, .draftOnClipboard)
+        XCTAssertTrue(opener.drafts.isEmpty)
+        XCTAssertNil(model.errorMessage)
+        let notice = try XCTUnwrap(model.summaryShareNotice)
+        XCTAssertTrue(notice.hasPrefix("No se ha abierto Mail"), notice)
+        XCTAssertTrue(notice.contains("portapapeles"), notice)
+    }
 
     @MainActor
     func testSpanishMeetingOpensTheDraftDirectlyWithoutTranslating() async throws {

@@ -3865,6 +3865,10 @@ final class AppModel {
             summaryShareNotice = "Se ha pedido a Mail que abra un borrador nuevo \(recipients). Revísalo y envíalo tú desde Mail."
         case .handedToMailBodyOnClipboard:
             summaryShareNotice = "Se ha pedido a Mail que abra un borrador nuevo \(recipients). El resumen era demasiado largo para pasarlo directamente: está copiado en el portapapeles; pégalo en el borrador con ⌘V."
+        case .draftOnClipboard:
+            summaryShareNotice = "No se ha abierto Mail: los destinatarios y el asunto son demasiado largos para pasárselos. "
+                + "El borrador completo (\(recipients)) está copiado en el portapapeles: abre un correo nuevo, pégalo con ⌘V y mueve tú los destinatarios y el asunto a su sitio."
+            return .draftOnClipboard
         }
         return .handedToMail
     }
