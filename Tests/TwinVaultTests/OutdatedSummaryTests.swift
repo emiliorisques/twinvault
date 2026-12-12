@@ -119,4 +119,141 @@ final class OutdatedSummaryTests: XCTestCase {
         ))
         XCTAssertFalse(corrected.isSummaryOutdated)
     }
+
+    // MARK: The meeting changes while the summary is being written
+
+    /// A model whose summary waits until the test releases it.
+    private func modelWithHeldSummary(_ original: Meeting) async -> (AppModel, QualityFixRepository, HeldSummaryProvider) {
+        let repository = QualityFixRepository(meetings: [original])
+        let model = makeQualityFixModel(
+            repository: repository,
+            speech: QualityFixSpeechProvider(segments: [(0, 4, "texto nuevo")], speechActivity: nil),
+            diarizationProvider: OneVoiceDiarizer()
+        )
+        let provider = HeldSummaryProvider()
+        model.summaryProvider = provider
+        await model.load()
+        return (model, repository, provider)
+    }
+
+    private func finish(_ model: AppModel, _ provider: HeldSummaryProvider) async {
+        await provider.release()
+        for _ in 0..<100_000 where model.summaryTaskMeetingID != nil { await Task.yield() }
+        XCTAssertNil(model.summaryTaskMeetingID)
+    }
+
+    func testASummaryOfTheTranscriptReplacedMeanwhileIsNotSaved() async throws {
+        // Without a draft, with an earlier one and with one the owner edited.
+        for existing in [nil, draft(), draft(editedByOwner: true)] {
+            let (model, repository, provider) = await modelWithHeldSummary(meeting(summary: existing))
+            model.startSummaryGeneration(meetingID: meetingID)
+            await provider.waitUntilAsked()
+
+            // «Transcribir» from the meeting page, allowed while it is written.
+            model.startTranscription(meetingID: meetingID, recordingID: recording.id)
+            for _ in 0..<100_000 where model.meetings.first?.transcriptSegments.first?.text != "texto nuevo" { await Task.yield() }
+            XCTAssertEqual(model.meetings.first?.transcriptSegments.map(\.text), ["texto nuevo"])
+            await finish(model, provider)
+
+            let after = try await stored(repository)
+            XCTAssertEqual(after.transcriptSegments.map(\.text), ["texto nuevo"])
+            XCTAssertEqual(after.summaryDraft?.minutes, existing?.minutes, "the stored draft stays")
+            XCTAssertEqual(after.summaryDraft?.editedByOwner, existing?.editedByOwner)
+            XCTAssertEqual(after.isSummaryOutdated, existing != nil)
+            XCTAssertTrue(model.errorMessage?.contains("Genera el resumen de nuevo") == true, model.errorMessage ?? "nil")
+        }
+    }
+
+    func testASummaryWithTheVoicesSeparatedAgainMeanwhileIsNotSaved() async throws {
+        let (model, repository, provider) = await modelWithHeldSummary(meeting(summary: draft()))
+        model.startSummaryGeneration(meetingID: meetingID)
+        await provider.waitUntilAsked()
+        await model.diarizeRecording(meetingID: meetingID, recordingID: recording.id)
+        await finish(model, provider)
+
+        let after = try await stored(repository)
+        XCTAssertEqual(after.diarizationTurns.count, 1)
+        XCTAssertEqual(after.summaryDraft?.minutes, "- acta anterior")
+        XCTAssertTrue(model.errorMessage?.contains("Genera el resumen de nuevo") == true, model.errorMessage ?? "nil")
+    }
+
+    func testACorrectionMeanwhileDoesNotDiscardTheSummary() async throws {
+        let original = meeting(summary: nil)
+        let (model, repository, provider) = await modelWithHeldSummary(original)
+        model.startSummaryGeneration(meetingID: meetingID)
+        await provider.waitUntilAsked()
+        await model.correctTranscriptSegment(
+            meetingID: meetingID, segmentID: original.transcriptSegments[0].id, correctedText: "texto corregido"
+        )
+        await finish(model, provider)
+
+        let after = try await stored(repository)
+        XCTAssertEqual(after.transcriptCorrections.map(\.correctedText), ["texto corregido"])
+        XCTAssertEqual(after.summaryDraft?.minutes, "- acta nueva")
+        XCTAssertFalse(after.isSummaryOutdated)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testAChannelEmptiedByRetranscribingMarksTheSummaryOutdated() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "TwinVaultOutdated-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("silence".utf8).write(to: folder.appending(path: recording.relativePath))
+        // A draft from before provenance existed, as the installed version writes it.
+        let repository = QualityFixRepository(meetings: [meeting(summary: draft())])
+        let model = AppModel(
+            repository: repository, audio: QualityFixMicrophone(), systemAudio: QualityFixSystemAudio(),
+            playback: QualityFixPlayback(),
+            speechToText: QualityFixSpeechProvider(segments: [], speechActivity: nil),
+            audioDirectory: folder, speechTurnDetector: NoSpeechDetector()
+        )
+        await model.load()
+
+        await model.transcribeMeeting(meetingID: meetingID)
+
+        let after = try await stored(repository)
+        XCTAssertTrue(after.transcriptSegments.isEmpty)
+        XCTAssertTrue(after.isSummaryOutdated)
+    }
+}
+
+private actor HeldSummaryProvider: LocalSummaryProvider {
+    nonisolated let displayName = "fake-model (prueba)"
+    private var asked = false
+    private var released = false
+    private var askedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilAsked() async {
+        if !asked { await withCheckedContinuation { askedWaiters.append($0) } }
+    }
+
+    func release() {
+        released = true
+        releaseWaiters.forEach { $0.resume() }
+        releaseWaiters = []
+    }
+
+    func generateSummary(_ request: MeetingSummaryRequest) async throws -> MeetingSummaryProviderResult {
+        asked = true
+        askedWaiters.forEach { $0.resume() }
+        askedWaiters = []
+        if !released { await withCheckedContinuation { releaseWaiters.append($0) } }
+        return MeetingSummaryProviderResult(
+            rawResponse: #"{"minutes":"- acta nueva","coreSummary":"Resumen nuevo","commitments":[]}"#,
+            generatedBy: MeetingSummaryGenerator(provider: "fake", model: "fake-model", version: "test-1")
+        )
+    }
+}
+
+private struct OneVoiceDiarizer: DiarizationProvider {
+    let identifier = "test.one-voice"
+    func diarize(_ request: DiarizationRequest) async throws -> [DiarizationTurn] {
+        [DiarizationTurn(meetingID: request.meetingID, startTime: 0, endTime: 4, sourceRecordingID: request.recording.id,
+                         providerIdentifier: identifier, temporarySpeakerID: "speaker-1")]
+    }
+}
+
+private struct NoSpeechDetector: SpeechTurnDetecting {
+    func detectTurns(in audioFileURL: URL) throws -> [SpeechTurn] { [] }
 }

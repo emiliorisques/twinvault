@@ -470,7 +470,30 @@ enum MeetingSummaryIssue: Error, Equatable, Sendable, LocalizedError {
     }
 }
 
+/// What a summary is written from: the transcript and who spoke. Compared
+/// before saving a generated summary, which takes minutes. Corrections and
+/// names given meanwhile do not count.
+struct MeetingSummarySource: Equatable, Sendable {
+    let transcriptRevision: String
+    let diarizationGenerations: [UUID: UUID]
+}
+
+struct MeetingSummarySourceChanged: Error, LocalizedError {
+    var errorDescription: String? {
+        "La transcripción o la separación de voces cambió mientras se escribía, así que no se ha guardado. Genera el resumen de nuevo cuando termine ese cambio."
+    }
+}
+
 extension Meeting {
+    var summarySource: MeetingSummarySource {
+        MeetingSummarySource(
+            transcriptRevision: transcriptRevision,
+            diarizationGenerations: Dictionary(
+                diarizationGenerations.map { ($0.recordingID, $0.generation) }, uniquingKeysWith: { _, last in last }
+            )
+        )
+    }
+
     /// Identity of the transcript as transcribed: the ids of its segments.
     /// A (re-)transcription replaces a channel's segments with new ones, so
     /// it changes; corrections, names and speaker separation do not.

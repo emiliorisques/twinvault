@@ -3929,12 +3929,17 @@ final class AppModel {
             attendeeNames: meeting.plannedAttendeePersonIDs.compactMap { names[$0] },
             transcript: MeetingSummaryTranscriptBuilder.transcript(for: meeting, personNames: names)
         )
+        // What the request was written from, taken from the same copy.
+        let source = meeting.summarySource
         do {
             let result = try await provider.generateSummary(request)
             try Task.checkCancellation()
             let parsed = try MeetingSummaryResponseParser.parse(result.rawResponse)
             let generatedAt = Date.now
             try await updateMeeting(meetingID) { current in
+                // Transcribed or diarized again meanwhile: this summary is of
+                // the earlier transcript, so the stored draft is left as it is.
+                guard current.summarySource == source else { throw MeetingSummarySourceChanged() }
                 // Quotes are checked against the transcript as it is now.
                 current.summaryDraft = MeetingSummaryDraft.make(
                     from: parsed, meeting: current, generatedBy: result.generatedBy, at: generatedAt
@@ -4279,6 +4284,8 @@ final class AppModel {
     ) async throws {
         let recordingID = recording.id
         try await updateMeeting(meetingID) { meeting in
+            // As in `transcribe`: the summary keeps the revision it came from.
+            meeting.stampSummaryProvenanceBeforeTranscriptChange()
             meeting.transcriptSegments.removeAll { $0.sourceRecordingID == recordingID }
             meeting.transcriptReviewIntervals.removeAll { $0.sourceRecordingID == recordingID }
             meeting.channelAlignmentEstimate = nil
