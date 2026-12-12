@@ -898,6 +898,7 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             segments: output.segments,
             fastSegmentIDs: fastSegmentIDs,
             retranscribed: retranscribed,
+            observations: observations,
             meetingID: request.meetingID,
             recordingID: recording.id
         )

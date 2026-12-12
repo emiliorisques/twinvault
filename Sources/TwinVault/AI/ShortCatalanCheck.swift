@@ -14,6 +14,10 @@ import Foundation
 /// Whisper forced to Catalan, and the Catalan text is accepted only when it
 /// is lexically Catalan and the fast text there is short or a Spanish
 /// lookalike. Nothing about it ever raises a dialog.
+///
+/// Forced Catalan translates real Spanish («Buenos días» → «Bon dia»), so
+/// its output is never the proof (Codex r1): there must also be independent
+/// evidence (`ShortCatalanEvidence`). An unsure Spanish label is not.
 enum ShortCatalanPolicy {
     /// Trusted Catalan (≥ the router's 0.8) totalling less than this…
     static let maximumTrustedDuration: TimeInterval = 5
@@ -140,8 +144,8 @@ struct ShortCatalanCandidate: Equatable, Sendable {
         case acoustic
         /// The fast text itself has Catalan-only words.
         case catalanTokens
-        /// A Spanish greeting early in the meeting where the language ID was
-        /// unsure or heard low-confidence Catalan.
+        /// A Spanish greeting early in the meeting where the language ID
+        /// heard Catalan.
         case openingGreeting
     }
 
@@ -156,6 +160,36 @@ struct ShortCatalanCandidate: Equatable, Sendable {
             contextEndTime: endTime + ShortCatalanPolicy.padding,
             languageCode: "ca"
         )
+    }
+}
+
+/// Evidence of Catalan that does not come from the forced-Catalan pass.
+enum ShortCatalanEvidence {
+    /// The language ID heard Catalan (`candidateMinimumConfidence` or more)
+    /// in more of the stretch's analysed time than any other language.
+    static func isAcoustic(
+        from start: TimeInterval, to end: TimeInterval, observations: [AcousticLanguageObservation]
+    ) -> Bool {
+        var catalan: TimeInterval = 0, other: TimeInterval = 0
+        for observation in observations {
+            let overlap = max(0, min(end, observation.endTime) - max(start, observation.startTime))
+            if LanguageMismatchDetector.code(observation.languageCode) == "ca",
+               observation.confidence >= ShortCatalanPolicy.candidateMinimumConfidence {
+                catalan += overlap
+            } else {
+                other += overlap
+            }
+        }
+        return catalan > other
+    }
+
+    /// Acoustic, or Catalan-only words written by the fast engine, which has
+    /// no Catalan and cannot have translated.
+    static func exists(
+        in region: TranscriptionRegion, fastText: String, observations: [AcousticLanguageObservation]
+    ) -> Bool {
+        isAcoustic(from: region.startTime, to: region.endTime, observations: observations)
+            || CatalanMarkerScorer.hasCatalanOnlyTokens(fastText)
     }
 }
 
@@ -190,9 +224,9 @@ enum ShortCatalanCandidatePlanner {
     /// - Catalan-only tokens anywhere (the fast engine has no Catalan, so a
     ///   Catalan word in its output means it heard Catalan);
     /// - a Spanish greeting in the first `openingWindow` seconds, where the
-    ///   language ID heard Catalan at any confidence or nothing at the
-    ///   trusted level. No observation at all is not a trigger: real Spanish
-    ///   «buenos días» are common, and forced Catalan can translate them.
+    ///   language ID heard Catalan (`ShortCatalanEvidence`). An unsure
+    ///   Spanish or English label, or none, is not a trigger: real Spanish
+    ///   «buenos días» are common, and forced Catalan translates them.
     static func textCandidates(
         segments: [TranscriptSegment],
         observations: [AcousticLanguageObservation],
@@ -206,13 +240,9 @@ enum ShortCatalanCandidatePlanner {
             }
             guard segment.startTime < ShortCatalanPolicy.openingWindow,
                   CatalanMarkerScorer.isSpanishLookalike(segment.text) else { return nil }
-            let overlapping = observations.filter {
-                $0.endTime > segment.startTime && $0.startTime < segment.endTime
-            }
-            let unsure = !overlapping.isEmpty && overlapping.contains {
-                LanguageMismatchDetector.code($0.languageCode) == "ca" || $0.confidence < trustedConfidence
-            }
-            guard unsure else { return nil }
+            guard ShortCatalanEvidence.isAcoustic(
+                from: segment.startTime, to: segment.endTime, observations: observations
+            ) else { return nil }
             return ShortCatalanCandidate(startTime: segment.startTime, endTime: segment.endTime, trigger: .openingGreeting)
         }
     }
@@ -276,7 +306,7 @@ enum ShortCatalanCheck {
     }
 
     /// Replaces the fast segments of a stretch by the Catalan text when
-    /// `accepts`; a replacement is recorded as a silent `shortCatalanReplaced`
+    /// `accepts` and there is `ShortCatalanEvidence`; a replacement is recorded as a silent `shortCatalanReplaced`
     /// interval (the fast text never disappears unseen). A rejected check
     /// keeps the fast text and adds nothing. Candidates over the cap get a
     /// silent `shortCatalanCheckSkipped` interval. `retranscribed` nil means
@@ -286,6 +316,7 @@ enum ShortCatalanCheck {
         segments: [TranscriptSegment],
         fastSegmentIDs: Set<UUID>,
         retranscribed: [TranscriptSegment]?,
+        observations: [AcousticLanguageObservation],
         meetingID: UUID,
         recordingID: UUID
     ) -> Result {
@@ -298,7 +329,9 @@ enum ShortCatalanCheck {
             let candidates = (retranscribed ?? []).filter { region.containsMidpoint(of: $0) }
             let catalanText = candidates.map(\.text).joined(separator: " ")
             let fastText = fast.map(\.text).joined(separator: " ")
-            guard accepts(catalanText: catalanText, fastText: fastText) else { continue }
+            guard accepts(catalanText: catalanText, fastText: fastText),
+                  ShortCatalanEvidence.exists(in: region, fastText: fastText, observations: observations)
+            else { continue }
             let fastIDs = Set(fast.map(\.id))
             output.removeAll { fastIDs.contains($0.id) }
             output.append(contentsOf: candidates)

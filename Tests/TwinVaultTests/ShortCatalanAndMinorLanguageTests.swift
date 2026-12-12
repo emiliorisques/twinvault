@@ -214,8 +214,9 @@ final class ShortCatalanAndMinorLanguageTests: XCTestCase {
         XCTAssertEqual(output.segments.first?.text, "Bon dia, molt bé.")
     }
 
-    func testSpanishGreetingWhereLanguageIDWasUnsureTriggersTheCheck() async throws {
-        // The greeting's window came out as Spanish at 0.55: unsure.
+    func testSpanishGreetingWhereLanguageIDWasUnsureIsKept() async throws {
+        // The greeting's window came out as Spanish at 0.55: unsure, which
+        // is not evidence of Catalan (Codex r1).
         let observations = englishCall(inserting: [observation(0, 2, "es", 0.55)])
         XCTAssertEqual(ConservativeLanguageRouter.production.decision(for: observations).reason, .confidentSpanishEnglish)
         let fast = ScriptedFastProvider(segments: [(0.2, 1.7, "Buen día."), (2, recordingLength, englishText)])
@@ -224,14 +225,43 @@ final class ShortCatalanAndMinorLanguageTests: XCTestCase {
             languageIdentifier: ScriptedLanguageID(observations: observations),
             fastProvider: fast, multilingualProvider: regional, router: .production
         ).transcribe(request())
-        XCTAssertEqual(output.segments.first?.text, "Bon dia.")
-        XCTAssertEqual(output.engines.first?.parameters["shortCatalanTriggers"], "openingGreeting")
+        XCTAssertEqual(output.segments.first?.text, "Buen día.")
+        XCTAssertNil(output.engines.first?.parameters["shortCatalanTriggers"])
 
         // A confident Spanish window does not trigger it.
         XCTAssertTrue(ShortCatalanCandidatePlanner.textCandidates(
             segments: [TranscriptSegment(meetingID: UUID(), startTime: 0.2, endTime: 1.7, text: "Buenos días")],
             observations: [observation(0, 2, "es", 0.95)], trustedConfidence: 0.8
         ).isEmpty)
+    }
+
+    /// Codex r1: real Spanish where the language ID was only unsure. Forced
+    /// Catalan would translate it: the original stays.
+    func testRealSpanishGreetingIsNeverReplacedOnUncertaintyAlone() async throws {
+        for (code, confidence) in [("es", 0.55), ("es", 0.3), ("en", 0.4), ("ca", 0.2)] {
+            let observations = englishCall(inserting: [observation(0, 2, code, confidence)])
+            let regional = ScriptedRegionalProvider { $0.languageCode == "ca" && $0.startTime < 5 ? "Bon dia." : nil }
+            let output = try await RoutingSpeechToTextProvider(
+                languageIdentifier: ScriptedLanguageID(observations: observations),
+                fastProvider: ScriptedFastProvider(segments: [
+                    (0.2, 1.7, "Buenos días."), (2, recordingLength, englishText)
+                ]),
+                multilingualProvider: regional, router: .production
+            ).transcribe(request())
+            XCTAssertEqual(output.segments.first?.text, "Buenos días.", "\(code) \(confidence)")
+            XCTAssertFalse(output.reviewIntervals.contains { $0.reason == .shortCatalanReplaced })
+        }
+    }
+
+    /// The greeting is a bit of a longer stretch heard mostly as Spanish.
+    func testCatalanEvidenceMustCoverMostOfTheStretch() {
+        let observations = [observation(0, 1, "ca", 0.5), observation(1, 6, "es", 0.6)]
+        XCTAssertTrue(ShortCatalanEvidence.isAcoustic(from: 0, to: 1.5, observations: observations))
+        XCTAssertFalse(ShortCatalanEvidence.isAcoustic(from: 0, to: 4, observations: observations))
+        XCTAssertFalse(ShortCatalanEvidence.isAcoustic(from: 10, to: 12, observations: observations))
+        let region = TranscriptionRegion(startTime: 2, endTime: 4, contextStartTime: 1, contextEndTime: 5, languageCode: "ca")
+        XCTAssertTrue(ShortCatalanEvidence.exists(in: region, fastText: "Gràcies.", observations: observations))
+        XCTAssertFalse(ShortCatalanEvidence.exists(in: region, fastText: "Buenos días.", observations: observations))
     }
 
     /// (c) More candidates than the cap: the rest get a silent interval.
