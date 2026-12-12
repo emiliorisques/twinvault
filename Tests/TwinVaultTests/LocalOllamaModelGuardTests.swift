@@ -1012,4 +1012,29 @@ final class OllamaListenerIdentityTests: XCTestCase {
             try CompleteKernelList.read("e", repeating: Int32(7), size: { 40 }, fill: { _ in 6 }), [7]
         )
     }
+
+    /// A live process with no open descriptors: `PROC_PIDLISTFDS` returns 0
+    /// with `errno == 0`. That is an empty list, not an error; a 0 with an
+    /// errno, or where empty is not allowed, still fails closed.
+    func testAnEmptyDescriptorListIsValidOnlyWithoutAnError() throws {
+        func read(allowsEmpty: Bool, returning written: Int32, errno code: Int32) throws -> [Int32] {
+            errno = EBADF                               // stale value: must not count
+            return try CompleteKernelList.read(
+                "PROC_PIDLISTFDS", repeating: 0, allowsEmpty: allowsEmpty,
+                size: { errno = EINVAL; return 360 },
+                fill: { _ in if code != 0 { errno = code }; return written }
+            )
+        }
+        XCTAssertEqual(try read(allowsEmpty: true, returning: 0, errno: 0), [])
+        for (allowsEmpty, written, code) in [(true, 0, EPERM), (true, 0, EIO), (true, -1, 0), (false, 0, 0)]
+            as [(Bool, Int32, Int32)] {
+            XCTAssertThrowsError(try read(allowsEmpty: allowsEmpty, returning: written, errno: code)) {
+                XCTAssertEqual($0 as? OllamaServerInspectionError, .call("PROC_PIDLISTFDS", code))
+            }
+        }
+        // An estimate of 0 stays an error, also where empty is allowed.
+        XCTAssertThrowsError(try CompleteKernelList.read(
+            "PROC_PIDLISTFDS", repeating: Int32(0), allowsEmpty: true, size: { 0 }, fill: { _ in 0 }
+        ))
+    }
 }

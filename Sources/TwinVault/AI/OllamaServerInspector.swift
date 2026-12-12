@@ -137,8 +137,12 @@ enum CompleteKernelList {
     /// fresh estimate plus a margin that doubles every time; a read that
     /// fills the buffer is retried, and after `maxAttempts` the list is
     /// refused. Returns whole elements only.
+    ///
+    /// `allowsEmpty`: a read of exactly 0 bytes with `errno == 0` is a valid
+    /// empty list (a live process with no open descriptors). Off by default:
+    /// an empty list of PIDs is never valid.
     static func read<Element>(
-        _ name: String, repeating initial: Element,
+        _ name: String, repeating initial: Element, allowsEmpty: Bool = false,
         size: () -> Int32, fill: (UnsafeMutableRawBufferPointer) -> Int32
     ) throws -> [Element] {
         let stride = MemoryLayout<Element>.stride
@@ -149,9 +153,15 @@ enum CompleteKernelList {
             let margin = max(estimate / 4, 32 * stride) << attempt
             let capacity = (estimate + margin) / stride
             var elements = [Element](repeating: initial, count: capacity)
-            errno = 0
-            let written = Int(elements.withUnsafeMutableBytes { fill($0) })
-            guard written > 0 else { throw OllamaServerInspectionError.call(name, errno) }
+            // errno is cleared and read next to the call, so it can only be
+            // this call's: libproc returns 0 both for "empty" and on error.
+            let (written, code) = elements.withUnsafeMutableBytes { buffer -> (Int, Int32) in
+                errno = 0
+                let bytes = fill(buffer)
+                return (Int(bytes), errno)
+            }
+            if written == 0, code == 0, allowsEmpty { return [] }
+            guard written > 0 else { throw OllamaServerInspectionError.call(name, code) }
             if written < capacity * stride {
                 return Array(elements.prefix(written / stride))
             }
@@ -185,7 +195,7 @@ struct DarwinOllamaServerInspector: OllamaServerInspector {
         let fds: [proc_fdinfo]
         do {
             fds = try CompleteKernelList.read(
-                "PROC_PIDLISTFDS", repeating: proc_fdinfo(),
+                "PROC_PIDLISTFDS", repeating: proc_fdinfo(), allowsEmpty: true,
                 size: { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0) },
                 fill: { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
             )
