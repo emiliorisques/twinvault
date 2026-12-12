@@ -284,19 +284,24 @@ struct TranscriptionOutput: Equatable, Sendable {
     /// Speech windows (voice activity) the provider measured on the
     /// recording, for the hallucination filter. Nil when it did not.
     let speechActivity: [SpeechTurn]?
+    /// Every sound detected on the recording, also those too short for a
+    /// speech window: the filter never removes text over one.
+    let detectedTurns: [SpeechTurn]
 
     init(
         segments: [TranscriptSegment],
         reviewIntervals: [TranscriptReviewInterval] = [],
         unavailableLocaleIdentifiers: [String] = [],
         engines: [TranscriptionEngineMetadata]? = nil,
-        speechActivity: [SpeechTurn]? = nil
+        speechActivity: [SpeechTurn]? = nil,
+        detectedTurns: [SpeechTurn] = []
     ) {
         self.segments = segments
         self.reviewIntervals = reviewIntervals
         self.unavailableLocaleIdentifiers = unavailableLocaleIdentifiers
         self.engines = engines ?? TranscriptionEngineMetadata.uniqueProviders(from: segments)
         self.speechActivity = speechActivity
+        self.detectedTurns = detectedTurns
     }
 }
 

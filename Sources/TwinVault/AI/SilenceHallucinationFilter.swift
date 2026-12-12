@@ -13,8 +13,14 @@ import Foundation
 /// energy detector's turns: windows with ≥ 1.2 s of detected speech, so
 /// clicks and breathing do not count) together with the recording's
 /// diarization turns, when it has any. Without the speech windows (another
-/// provider, or the language analysis failed) nothing is removed: the
-/// absence of diarization alone is not evidence of silence.
+/// provider, the language analysis failed, or it found no window at all)
+/// nothing is removed: the absence of evidence is not evidence of silence.
+///
+/// Real speech wins over the filter (Codex r1): a segment that touches a
+/// diarization turn, or a short detected sound that formed no window (an
+/// isolated «Sí» of half a second), is never removed, whatever share of the
+/// segment it covers. Keeping an invented phrase is better than losing one
+/// that was said.
 ///
 /// End of the call: no stored signal marks it (the meeting's `endDate` is
 /// when recording stopped; capture issues record failures, not the call
@@ -75,22 +81,27 @@ enum SilenceHallucinationFilter {
     static func apply(
         segments: [TranscriptSegment],
         speechWindows: [SpeechTurn]?,
+        detectedTurns: [SpeechTurn] = [],
         diarizationTurns: [DiarizationTurn],
         channel: AudioRecordingReference.Channel,
         recordingDuration: TimeInterval?,
         meetingID: UUID,
         recordingID: UUID
     ) -> Result {
-        guard let speechWindows else {
+        guard let speechWindows, !speechWindows.isEmpty else {
             return Result(segments: segments, reviewIntervals: [], removedRepeated: 0, removedAfterCall: 0,
                           callEnd: nil, removedTexts: [:], hadSpeechEvidence: false)
         }
-        let voice = EchoTimeline.union(
-            (speechWindows.map { ($0.startTime, $0.endTime) }
-                + diarizationTurns.filter { $0.sourceRecordingID == recordingID }.map { ($0.startTime, $0.endTime) })
-                .filter { $0.1 > $0.0 }
-                .map { $0.0...$0.1 }
-        )
+        func ranges(_ list: [(TimeInterval, TimeInterval)]) -> [ClosedRange<TimeInterval>] {
+            list.filter { $0.1 > $0.0 }.map { $0.0...$0.1 }
+        }
+        let turns = ranges(diarizationTurns.filter { $0.sourceRecordingID == recordingID }.map { ($0.startTime, $0.endTime) })
+        let voice = EchoTimeline.union(ranges(speechWindows.map { ($0.startTime, $0.endTime) }) + turns)
+        let protected = EchoTimeline.union(turns + ranges(detectedTurns.map { ($0.startTime, $0.endTime) }))
+        /// Any contact with a diarization turn or a detected sound.
+        func touchesSpeech(_ segment: TranscriptSegment) -> Bool {
+            protected.contains { segment.startTime < $0.upperBound && max(segment.endTime, segment.startTime) > $0.lowerBound }
+        }
         func voiceShare(_ segment: TranscriptSegment) -> Double {
             let duration = segment.endTime - segment.startTime
             guard duration > 0 else {
@@ -118,6 +129,10 @@ enum SilenceHallucinationFilter {
         var texts: [String: Int] = [:]
         for (segment, text) in zip(segments, normalized) {
             let share = voiceShare(segment)
+            if touchesSpeech(segment) {
+                kept.append(segment)
+                continue
+            }
             if let callEnd, segment.startTime >= callEnd + afterCallGrace, share == 0 {
                 afterCall += 1
             } else if !text.isEmpty,

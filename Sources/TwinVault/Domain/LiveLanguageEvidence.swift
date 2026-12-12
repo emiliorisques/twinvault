@@ -36,6 +36,8 @@ struct LanguageIdentificationResult: Equatable, Sendable {
     /// The speech windows the analysis planned (voice activity evidence for
     /// the hallucination filter); nil when the identifier does not say.
     var speechWindows: [SpeechTurn]? = nil
+    /// Every sound the detector found, also those too short for a window.
+    var speechTurns: [SpeechTurn] = []
 }
 
 /// Decides, per file-planned language window, whether live observations can be

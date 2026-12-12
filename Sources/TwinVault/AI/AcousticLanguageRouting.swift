@@ -615,7 +615,8 @@ actor WhisperKitAcousticLanguageIdentifier: AcousticLanguageIdentifying {
             source: source,
             reusedWindowCount: plan.reusedWindowCount,
             totalWindowCount: windows.count,
-            speechWindows: windows
+            speechWindows: windows,
+            speechTurns: turns
         )
     }
 
@@ -707,7 +708,8 @@ actor RoutingSpeechToTextProvider: SpeechToTextProvider, ModelPreparing {
             reviewIntervals: routed.reviewIntervals,
             unavailableLocaleIdentifiers: routed.unavailableLocaleIdentifiers,
             engines: routed.engines,
-            speechActivity: identification.speechWindows
+            speechActivity: identification.speechWindows,
+            detectedTurns: identification.speechTurns
         )
     }
 

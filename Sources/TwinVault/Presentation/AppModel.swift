@@ -2578,6 +2578,7 @@ final class AppModel {
             let filter = SilenceHallucinationFilter.apply(
                 segments: rawOutput.segments,
                 speechWindows: rawOutput.speechActivity,
+                detectedTurns: rawOutput.detectedTurns,
                 diarizationTurns: currentTurns,
                 channel: recording.channel,
                 recordingDuration: recording.assetMetadata?.duration,
@@ -2589,7 +2590,8 @@ final class AppModel {
                 reviewIntervals: (rawOutput.reviewIntervals + filter.reviewIntervals).sorted { $0.startTime < $1.startTime },
                 unavailableLocaleIdentifiers: rawOutput.unavailableLocaleIdentifiers,
                 engines: rawOutput.engines.map { $0.adding(parameters: filter.parameters) },
-                speechActivity: rawOutput.speechActivity
+                speechActivity: rawOutput.speechActivity,
+                detectedTurns: rawOutput.detectedTurns
             )
             let assignedSegments = output.segments
                 .sorted(by: TranscriptSegment.stableOrder)

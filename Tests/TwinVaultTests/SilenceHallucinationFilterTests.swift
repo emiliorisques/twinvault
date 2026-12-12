@@ -100,6 +100,50 @@ final class SilenceHallucinationFilterTests: XCTestCase {
         XCTAssertTrue(result.parameters.isEmpty)
     }
 
+    // MARK: Codex r1: real speech is never removed
+
+    /// Three «Sí» in 3 s segments over real 0.5 s diarization turns (17 %).
+    func testShortAnswersOverShortDiarizationTurnsAreKept() {
+        let starts: [TimeInterval] = [700, 730, 760]
+        let answers = starts.map { segment($0, $0 + 3, "Sí.") }
+        let turns = starts.map {
+            DiarizationTurn(meetingID: meetingID, startTime: $0 + 1, endTime: $0 + 1.5,
+                            sourceRecordingID: recordingID, temporarySpeakerID: "speaker-1")
+        }
+        XCTAssertEqual(run(answers, turns: turns).segments, answers)
+        // The turns of another recording protect nothing.
+        let other = turns.map {
+            DiarizationTurn(meetingID: meetingID, startTime: $0.startTime, endTime: $0.endTime,
+                            sourceRecordingID: UUID(), temporarySpeakerID: "speaker-1")
+        }
+        XCTAssertEqual(run(answers, turns: other).removedRepeated, 3)
+    }
+
+    /// The same answers before any diarization: an isolated half-second
+    /// sound forms no speech window, but the detector did hear it.
+    func testShortAnswersOverDetectedSoundsWithoutAWindowAreKept() {
+        let starts: [TimeInterval] = [700, 730, 760]
+        let answers = starts.map { segment($0, $0 + 3, "Sí.") }
+        let sounds = starts.map { SpeechTurn(startTime: $0 + 1, endTime: $0 + 1.5) }
+        XCTAssertTrue(LanguageAnalysisWindowPlanner.speechWindows(for: sounds).isEmpty)
+        for channel in [AudioRecordingReference.Channel.microphone, .systemAudio] {
+            let result = SilenceHallucinationFilter.apply(
+                segments: answers, speechWindows: speech, detectedTurns: sounds, diarizationTurns: [],
+                channel: channel, recordingDuration: 1_620, meetingID: meetingID, recordingID: recordingID
+            )
+            XCTAssertEqual(result.segments, answers)
+            XCTAssertTrue(result.reviewIntervals.isEmpty)
+        }
+    }
+
+    func testAnEmptyListOfSpeechWindowsRemovesNothing() {
+        let answers = (0..<5).map { segment(Double($0) * 30 + 21, Double($0) * 30 + 22, "Sí.") }
+        let result = run(answers, channel: .systemAudio, speech: [], duration: 2_000)
+        XCTAssertEqual(result.segments, answers)
+        XCTAssertFalse(result.hadSpeechEvidence)
+        XCTAssertTrue(result.parameters.isEmpty)
+    }
+
     @MainActor
     func testTranscriptionRecordsTheCountAndKeepsTheRemovedStretchesVisible() async throws {
         let meetingID = UUID()
