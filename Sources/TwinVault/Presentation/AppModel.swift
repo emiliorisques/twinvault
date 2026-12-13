@@ -423,6 +423,8 @@ final class AppModel {
     private(set) var workspaces: [Workspace] = []
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
     private(set) var activeSession: RecordingSession?
+    private var isStoppingMeeting = false
+    private(set) var newMeetingRequested = false
     private(set) var playingRecordingID: UUID?
     private(set) var transcriptionActivity: TranscriptionActivity?
     private(set) var transcribingMeetingID: UUID?
@@ -1536,8 +1538,26 @@ final class AppModel {
         activeSession?.updateNote(text)
     }
 
-    func markImportant() {
+    /// False when there is nothing to mark: not recording, or the meeting is
+    /// already being closed and the mark would not be saved.
+    @discardableResult
+    func markImportant() -> Bool {
+        guard activeSession != nil, !isStoppingMeeting else { return false }
         activeSession?.markImportant()
+        return true
+    }
+
+    /// Asks the main window for the «New Meeting» form (⌃⌥⌘N). It only opens
+    /// the form; recording still needs «Start Recording».
+    func requestNewMeeting() {
+        guard activeSession == nil else { return }
+        newMeetingRequested = true
+    }
+
+    /// True once per request, so only one window shows the form.
+    func takeNewMeetingRequest() -> Bool {
+        defer { newMeetingRequested = false }
+        return newMeetingRequested && activeSession == nil
     }
 
     func toggleScriptItem(_ index: Int) {
@@ -1588,6 +1608,8 @@ final class AppModel {
 
     func stopMeeting() async {
         guard var session = activeSession else { return }
+        isStoppingMeeting = true
+        defer { isStoppingMeeting = false }
         audio.stop()
         systemAudioMonitoringTask?.cancel()
         systemAudioMonitoringTask = nil

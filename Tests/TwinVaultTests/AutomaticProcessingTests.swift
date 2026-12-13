@@ -15,6 +15,41 @@ final class AutomaticProcessingTests: XCTestCase {
         await model.stopMeeting()
     }
 
+    // MARK: Global shortcuts
+
+    func testNewMeetingRequestOpensTheFormOnceAndNeverRecords() async {
+        let model = makeModel(directory: FileManager.default.temporaryDirectory)
+        XCTAssertFalse(model.takeNewMeetingRequest())
+        model.requestNewMeeting()
+        XCTAssertNil(model.activeSession)
+        XCTAssertTrue(model.takeNewMeetingRequest())
+        XCTAssertFalse(model.takeNewMeetingRequest())
+        XCTAssertNil(model.activeSession)
+    }
+
+    func testNewMeetingRequestIsIgnoredWhileRecording() async {
+        let model = makeModel(directory: FileManager.default.temporaryDirectory)
+        // Asked just before the recording starts: it must not open later.
+        model.requestNewMeeting()
+        await model.startMeeting(title: "Call", captureSystemAudio: false)
+        XCTAssertFalse(model.takeNewMeetingRequest())
+        model.requestNewMeeting()
+        XCTAssertFalse(model.newMeetingRequested)
+        await model.stopMeeting()
+        XCTAssertFalse(model.takeNewMeetingRequest())
+    }
+
+    func testMarkImportantReportsWhetherTheMomentWasKept() async {
+        let model = makeModel(directory: FileManager.default.temporaryDirectory)
+        XCTAssertFalse(model.markImportant())
+        await model.startMeeting(title: "Call", captureSystemAudio: false)
+        XCTAssertTrue(model.markImportant())
+        XCTAssertEqual(model.activeSession?.meeting.importantMoments.count, 1)
+        await model.stopMeeting()
+        XCTAssertFalse(model.markImportant())
+        XCTAssertEqual(model.meetings.first?.importantMoments.count, 1)
+    }
+
     // MARK: A5
 
     func testVocabularyOrdersTitleNamesThenTermsAndCapsAtTwelve() {

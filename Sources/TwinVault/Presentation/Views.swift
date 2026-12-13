@@ -189,7 +189,7 @@ struct MeetingsListView: View {
                     showingNewMeeting = true
                 }
                 .disabled(model.activeSession != nil)
-                .help("Nueva reunión y empezar a grabar")
+                .help("Nueva reunión y empezar a grabar (⌃⌥⌘N abre este formulario desde cualquier app)")
             }
         }
         .sheet(isPresented: $showingNewMeeting) { NewMeetingView() }
@@ -238,6 +238,10 @@ struct MeetingsListView: View {
             Text(model.errorMessage ?? "Unknown error")
         }
         .task { await model.recoverInterruptedProcessing() }
+        .onAppear { NewMeetingShortcut.shared.register(model: model) }
+        .onChange(of: model.newMeetingRequested, initial: true) { _, requested in
+            if requested, model.takeNewMeetingRequest() { showingNewMeeting = true }
+        }
         .onChange(of: model.activeSession?.meeting.id) { _, id in
             if id != nil { MeetingPanelController.shared.show(model: model) }
             else { MeetingPanelController.shared.hide() }

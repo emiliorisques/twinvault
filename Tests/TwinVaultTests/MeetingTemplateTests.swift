@@ -1,4 +1,5 @@
 import Foundation
+import Carbon.HIToolbox
 import XCTest
 @testable import TwinVault
 
@@ -165,6 +166,40 @@ final class MeetingTemplateFileSafetyTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appending(path: "grande.json").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
         XCTAssertNil(MeetingScriptStore.templates(paths).first { $0.id == "mia" })
+    }
+
+    func testEachGlobalShortcutAnswersOnlyToItself() {
+        for shortcut in GlobalShortcut.allCases {
+            let id = EventHotKeyID(signature: GlobalShortcut.signature, id: shortcut.rawValue)
+            XCTAssertEqual(GlobalShortcut.allCases.filter { $0.matches(id) }, [shortcut])
+            XCTAssertFalse(shortcut.matches(EventHotKeyID(signature: 0, id: shortcut.rawValue)))
+        }
+        XCTAssertEqual(Set(GlobalShortcut.allCases.map { "\($0.keyCode)-\($0.modifiers)" }).count, GlobalShortcut.allCases.count)
+    }
+
+    /// Through Carbon's real dispatch, with the three shortcuts installed at
+    /// once: each press reaches its own action and no other.
+    @MainActor
+    func testInstalledShortcutsDoNotSwallowEachOther() throws {
+        var fired: [GlobalShortcut] = []
+        let keys = try GlobalShortcut.allCases.map { shortcut in
+            try XCTUnwrap(GlobalHotKey(shortcut) { fired.append(shortcut) })
+        }
+        for shortcut in GlobalShortcut.allCases {
+            var event: EventRef?
+            XCTAssertEqual(CreateEvent(
+                nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), 0, EventAttributes(kEventAttributeNone), &event
+            ), noErr)
+            var id = EventHotKeyID(signature: GlobalShortcut.signature, id: shortcut.rawValue)
+            SetEventParameter(
+                event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                MemoryLayout<EventHotKeyID>.size, &id
+            )
+            XCTAssertEqual(SendEventToEventTarget(event, GetApplicationEventTarget()), noErr)
+            ReleaseEvent(event)
+        }
+        XCTAssertEqual(fired, GlobalShortcut.allCases)
+        withExtendedLifetime(keys) {}
     }
 
     func testPanelStripCycleAlwaysReopensAtFullSize() {

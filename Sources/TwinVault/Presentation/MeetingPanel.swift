@@ -11,6 +11,8 @@ final class MeetingPanelState {
     var shareReminderDismissed = false
     var showingHelp = false
     var editingNoteIndex: Int?
+    /// True for a moment after ⌃⌥⌘M, so the owner sees the mark was kept.
+    var showsMarkConfirmation = false
 }
 
 /// Small window that stays above Teams, Meet or Zoom (also in full screen),
@@ -31,6 +33,8 @@ final class MeetingPanelController {
     private var frames = PanelFrames()
     private let state = MeetingPanelState()
     private var hotKey: GlobalHotKey?
+    private var markHotKey: GlobalHotKey?
+    private var markConfirmationTask: Task<Void, Never>?
 
     func show(model: AppModel) {
         restoreExpandedFrame()
@@ -65,13 +69,31 @@ final class MeetingPanelController {
         }
         panel?.orderFrontRegardless()
         hotKey = nil
-        hotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(optionKey | cmdKey)) { [weak self] in
+        hotKey = GlobalHotKey(.toggleStrip) { [weak self] in
             self?.toggleStrip()
+        }
+        markHotKey = nil
+        markHotKey = GlobalHotKey(.markMoment) { [weak self, weak model] in
+            guard let self, let model, model.markImportant() else { return }
+            self.confirmMark()
+        }
+    }
+
+    private func confirmMark() {
+        markConfirmationTask?.cancel()
+        state.showsMarkConfirmation = true
+        markConfirmationTask = Task { [state] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            state.showsMarkConfirmation = false
         }
     }
 
     func hide() {
         hotKey = nil
+        markHotKey = nil
+        markConfirmationTask?.cancel()
+        state.showsMarkConfirmation = false
         restoreExpandedFrame()
         panel?.orderOut(nil)
     }
@@ -130,27 +152,98 @@ private final class FloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// The system-wide shortcuts, for the keyboard or a Stream Deck key. None of
+/// them can start or stop a recording, approve, send or delete.
+enum GlobalShortcut: UInt32, CaseIterable {
+    /// ⌥⌘T, only while recording.
+    case toggleStrip = 1
+    /// ⌃⌥⌘M, only while recording.
+    case markMoment = 2
+    /// ⌃⌥⌘N, while TwinVault is open: shows the «New Meeting» form.
+    case newMeeting = 3
+
+    static let signature = OSType(0x5456_4B59) // "TVKY"
+
+    var keyCode: UInt32 {
+        switch self {
+        case .toggleStrip: UInt32(kVK_ANSI_T)
+        case .markMoment: UInt32(kVK_ANSI_M)
+        case .newMeeting: UInt32(kVK_ANSI_N)
+        }
+    }
+
+    var modifiers: UInt32 {
+        switch self {
+        case .toggleStrip: UInt32(optionKey | cmdKey)
+        case .markMoment, .newMeeting: UInt32(controlKey | optionKey | cmdKey)
+        }
+    }
+
+    /// Every installed handler sees every shortcut press, so each one must
+    /// answer only to its own.
+    func matches(_ id: EventHotKeyID) -> Bool {
+        id.signature == Self.signature && id.id == rawValue
+    }
+}
+
+/// Brings up the «New Meeting» form from any app. It never records: the owner
+/// still presses «Start Recording».
+@MainActor
+final class NewMeetingShortcut {
+    static let shared = NewMeetingShortcut()
+    private var hotKey: GlobalHotKey?
+
+    func register(model: AppModel) {
+        guard hotKey == nil else { return }
+        hotKey = GlobalHotKey(.newMeeting) { [weak model] in
+            guard let model else { return }
+            // While recording nothing happens: bringing the main window to
+            // the front could show it on a shared screen.
+            guard model.activeSession == nil else { return }
+            // With a dialog already open (deleting, a form half written),
+            // only come to the front; never stack another one.
+            let isBusy = NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
+            if !isBusy { model.requestNewMeeting() }
+            // Same as a click on the Dock icon: macOS reopens the main window
+            // if it was closed or minimised.
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+        }
+    }
+}
+
 /// System-wide shortcut through Carbon `RegisterEventHotKey`, which needs no
 /// Accessibility permission. Released when the object goes away.
 @MainActor
 final class GlobalHotKey {
     nonisolated(unsafe) private var reference: EventHotKeyRef?
     nonisolated(unsafe) private var handler: EventHandlerRef?
+    private let shortcut: GlobalShortcut
     private let action: () -> Void
 
-    init?(keyCode: UInt32, modifiers: UInt32, action: @escaping () -> Void) {
+    init?(_ shortcut: GlobalShortcut, action: @escaping () -> Void) {
+        self.shortcut = shortcut
         self.action = action
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let context = Unmanaged.passUnretained(self).toOpaque()
-        let status = InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
-            guard let userData else { return noErr }
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+            var id = EventHotKeyID()
+            guard let userData, GetEventParameter(
+                event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                nil, MemoryLayout<EventHotKeyID>.size, nil, &id
+            ) == noErr else { return OSStatus(eventNotHandledErr) }
             let hotKey = Unmanaged<GlobalHotKey>.fromOpaque(userData).takeUnretainedValue()
-            MainActor.assumeIsolated { hotKey.action() }
-            return noErr
+            return MainActor.assumeIsolated {
+                // Not ours: let the next handler see it.
+                guard hotKey.shortcut.matches(id) else { return OSStatus(eventNotHandledErr) }
+                hotKey.action()
+                return noErr
+            }
         }, 1, &eventType, context, &handler)
         guard status == noErr else { return nil }
-        let id = EventHotKeyID(signature: OSType(0x5456_4B59), id: 1) // "TVKY"
-        guard RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &reference) == noErr else {
+        let id = EventHotKeyID(signature: GlobalShortcut.signature, id: shortcut.rawValue)
+        guard RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, id, GetApplicationEventTarget(), 0, &reference) == noErr else {
             if let handler { RemoveEventHandler(handler) }
             return nil
         }
@@ -192,7 +285,11 @@ struct MeetingPanelView: View {
     private var strip: some View {
         Button(action: toggleStrip) {
             HStack(spacing: 6) {
-                Circle().fill(isRecording ? Color.red : Color.secondary).frame(width: 9, height: 9)
+                if state.showsMarkConfirmation {
+                    Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(.orange)
+                } else {
+                    Circle().fill(isRecording ? Color.red : Color.secondary).frame(width: 9, height: 9)
+                }
                 Text(elapsed).font(.system(size: 14, weight: .semibold)).monospacedDigit()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -354,9 +451,12 @@ struct MeetingPanelView: View {
 
     private var footer: some View {
         HStack {
-            Button("Momento", systemImage: "star") { model.markImportant() }
+            Button(
+                state.showsMarkConfirmation ? "Marcado" : "Momento",
+                systemImage: state.showsMarkConfirmation ? "star.fill" : "star"
+            ) { model.markImportant() }
                 .disabled(!isRecording)
-                .help("Marcar un momento importante")
+                .help("Marcar un momento importante (⌃⌥⌘M desde cualquier app)")
             Spacer()
             Button("Tira", systemImage: "rectangle.compress.vertical", action: toggleStrip)
                 .help("Encoger a «● 12:34» sin guion ni notas (⌥⌘T)")
