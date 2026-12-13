@@ -20,6 +20,33 @@ final class AppModelTests: XCTestCase {
         }
     }
 
+    func testStreamDeckLightFollowsTheWholeMeeting() async {
+        let microphone = FakeMicrophoneService()
+        let systemAudio = InterruptibleSystemAudioService()
+        let model = AppModel(
+            repository: InMemoryMeetingRepository(),
+            audio: microphone,
+            systemAudio: systemAudio,
+            playback: FakePlaybackService(),
+            speechToText: FakeSpeechToTextProvider(),
+            audioDirectory: FileManager.default.temporaryDirectory
+        )
+        XCTAssertEqual(model.recordingLight, .idle)
+        await model.startMeeting(title: "Call", captureSystemAudio: true)
+        XCTAssertEqual(model.recordingLight, .recording)
+        systemAudio.simulateInterruption("stopped")
+        XCTAssertEqual(model.recordingLight, .problem)
+        await model.stopMeeting()
+        XCTAssertEqual(model.recordingLight, .idle)
+
+        await model.startMeeting(title: "In person", captureSystemAudio: false)
+        XCTAssertEqual(model.recordingLight, .recording)
+        microphone.isRecording = false
+        XCTAssertEqual(model.recordingLight, .problem)
+        await model.stopMeeting()
+        XCTAssertEqual(model.recordingLight, .idle)
+    }
+
     func testSystemAudioInterruptionWarnsImmediatelyAndMicrophoneContinues() async {
         let microphone = FakeMicrophoneService()
         let systemAudio = InterruptibleSystemAudioService()

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "Name": "TwinVault",
+  "UUID": "com.twinvault.light",
+  "Version": "1.0.0.0",
+  "Author": "Solution Puzzle",
+  "Description": "Una tecla que se pone roja mientras TwinVault graba. Solo informa: pulsarla no hace nada.",
+  "Category": "TwinVault",
+  "CategoryIcon": "images/icon",
+  "Icon": "images/plugin",
+  "CodePath": "TwinVaultLight",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.6" },
+  "OS": [{ "Platform": "mac", "MinimumVersion": "15.0" }],
+  "Actions": [
+    {
+      "Name": "¿Está grabando?",
+      "UUID": "com.twinvault.light.recording",
+      "Icon": "images/icon",
+      "Tooltip": "Roja mientras TwinVault graba. Pulsarla no hace nada.",
+      "SupportedInMultiActions": false,
+      "UserTitleEnabled": false,
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "images/unknown", "ShowTitle": false }]
+    }
+  ]
+}

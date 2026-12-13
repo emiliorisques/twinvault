@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct TwinVaultApplication: App {
     @State private var model: AppModel
+    private let recordingLight: RecordingLightPublisher
 
     init() {
         GranolaCommandLineImport.runIfRequested()
@@ -92,6 +93,8 @@ struct TwinVaultApplication: App {
                 systemAudio: systemAudio
             )
             _model = State(initialValue: appModel)
+            recordingLight = RecordingLightPublisher { [weak appModel] in appModel?.recordingLight ?? .idle }
+            recordingLight.start()
         } catch {
             fatalError("Unable to initialize local vault: \(error)")
         }

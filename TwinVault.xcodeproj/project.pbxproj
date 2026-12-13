@@ -13,6 +13,7 @@
 		A1000000000000000000009D /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009D /* AppIcon.icns */; };
 		A1000000000000000000009C /* TemplatesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009C /* TemplatesView.swift */; };
 		A1000000000000000000009B /* MeetingPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009B /* MeetingPanel.swift */; };
+		A100000000000000000000D0 /* RecordingLight.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000D0 /* RecordingLight.swift */; };
 		A1000000000000000000009A /* MeetingTemplate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009A /* MeetingTemplate.swift */; };
 		A10000000000000000000099 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000099 /* HomeView.swift */; };
 		A10000000000000000000098 /* CompanyOSCalendarFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000098 /* CompanyOSCalendarFeed.swift */; };
@@ -121,6 +122,7 @@
 		A100000000000000000000C6 /* CoreDeliveryHoldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C6 /* CoreDeliveryHoldTests.swift */; };
 		A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AB /* MeetingDeletionTests.swift */; };
 		A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AC /* MeetingTemplateTests.swift */; };
+		A100000000000000000000D1 /* RecordingLightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000D1 /* RecordingLightTests.swift */; };
 		A100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -141,6 +143,7 @@
 		B1000000000000000000009D /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		B1000000000000000000009C /* TemplatesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemplatesView.swift; sourceTree = "<group>"; };
 		B1000000000000000000009B /* MeetingPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingPanel.swift; sourceTree = "<group>"; };
+		B100000000000000000000D0 /* RecordingLight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingLight.swift; sourceTree = "<group>"; };
 		B1000000000000000000009A /* MeetingTemplate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTemplate.swift; sourceTree = "<group>"; };
 		B10000000000000000000099 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		B10000000000000000000098 /* CompanyOSCalendarFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyOSCalendarFeed.swift; sourceTree = "<group>"; };
@@ -250,6 +253,7 @@
 		B100000000000000000000C6 /* CoreDeliveryHoldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreDeliveryHoldTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AB /* MeetingDeletionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDeletionTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AC /* MeetingTemplateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTemplateTests.swift; sourceTree = "<group>"; };
+		B100000000000000000000D1 /* RecordingLightTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingLightTests.swift; sourceTree = "<group>"; };
 		B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelatedMeetingsMeasurementTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -372,6 +376,7 @@
 				B10000000000000000000099 /* HomeView.swift */,
 				B1000000000000000000009C /* TemplatesView.swift */,
 				B1000000000000000000009B /* MeetingPanel.swift */,
+				B100000000000000000000D0 /* RecordingLight.swift */,
 			);
 			path = Presentation;
 			sourceTree = "<group>";
@@ -454,6 +459,7 @@
 				B100000000000000000000C6 /* CoreDeliveryHoldTests.swift */,
 				B100000000000000000000AB /* MeetingDeletionTests.swift */,
 				B100000000000000000000AC /* MeetingTemplateTests.swift */,
+				B100000000000000000000D1 /* RecordingLightTests.swift */,
 				B100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift */,
 			);
 			path = Tests/TwinVaultTests;
@@ -594,6 +600,7 @@
 				A10000000000000000000099 /* HomeView.swift in Sources */,
 				A1000000000000000000009C /* TemplatesView.swift in Sources */,
 				A1000000000000000000009B /* MeetingPanel.swift in Sources */,
+				A100000000000000000000D0 /* RecordingLight.swift in Sources */,
 				A10000000000000000000009 /* TwinVaultApp.swift in Sources */,
 				A10000000000000000000012 /* Transcript.swift in Sources */,
 				A10000000000000000000013 /* SystemAudioCaptureService.swift in Sources */,
@@ -675,6 +682,7 @@
 				A100000000000000000000C6 /* CoreDeliveryHoldTests.swift in Sources */,
 				A100000000000000000000AB /* MeetingDeletionTests.swift in Sources */,
 				A100000000000000000000AC /* MeetingTemplateTests.swift in Sources */,
+				A100000000000000000000D1 /* RecordingLightTests.swift in Sources */,
 				A100000000000000000000AD /* RelatedMeetingsMeasurementTests.swift in Sources */,
 				A10000000000000000000011 /* JSONMeetingRepositoryTests.swift in Sources */,
 				A10000000000000000000014 /* TranscriptTests.swift in Sources */,

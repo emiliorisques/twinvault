@@ -524,6 +524,15 @@ final class AppModel {
         }
         return RecordingCaptureStatus(microphone: microphoneStatus, systemAudio: systemStatus)
     }
+    /// For the Stream Deck key (`RecordingLightPublisher`).
+    var recordingLight: RecordingLight {
+        .current(
+            microphone: audio.isRecording,
+            systemAudio: systemAudio.isCapturing,
+            systemAudioRequested: activeSession?.meeting.requestedSystemAudioCapture ?? false,
+            meetingOpen: activeSession != nil && !isStoppingMeeting
+        )
+    }
     let transcriptionProfiles: [TranscriptionProfile]
     var errorMessage: String?
 

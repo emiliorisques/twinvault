@@ -5,3 +5,4 @@ xcuserdata/
 .DS_Store
 benchmark_asr/audio/
 benchmark_asr.zip
+StreamDeck/build/
