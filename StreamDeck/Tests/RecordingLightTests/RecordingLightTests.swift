@@ -10,7 +10,6 @@ final class RecordingLightTests: XCTestCase {
 
     func testFaces() {
         let teams = KeyFace.AudioProcess(bundleID: "com.microsoft.teams2", usesMicrophone: true)
-        XCTAssertEqual(KeyFace.current([]), .idle)
         XCTAssertEqual(KeyFace.current([teams]), .idle)
         XCTAssertEqual(KeyFace.current([teams, app(false)]), .idle)
         XCTAssertEqual(KeyFace.current([teams, app(true)]), .recording)
@@ -24,9 +23,29 @@ final class RecordingLightTests: XCTestCase {
         XCTAssertEqual(KeyFace.current(nil), .unknown)
         XCTAssertEqual(KeyFace.current([app(nil)]), .unknown)
         XCTAssertEqual(KeyFace.current([app(false), app(nil)]), .unknown)
-        XCTAssertEqual(KeyFace.current([.init(bundleID: nil, usesMicrophone: true)]), .unknown)
-        // A process that has just ended answers nothing at all.
-        XCTAssertEqual(KeyFace.current([.init(bundleID: nil, usesMicrophone: nil)]), .idle)
+        XCTAssertEqual(KeyFace.current([]), .unknown)
+        for usesMicrophone in [true, nil] {
+            let nameless = KeyFace.AudioProcess(bundleID: nil, usesMicrophone: usesMicrophone)
+            XCTAssertEqual(KeyFace.current([nameless]), .unknown)
+            XCTAssertEqual(KeyFace.current([app(false), nameless]), .unknown)
+            XCTAssertEqual(KeyFace.current([nameless, app(true)]), .recording)
+        }
+        XCTAssertEqual(KeyFace.current([.init(bundleID: nil, usesMicrophone: false)]), .idle)
+    }
+
+    func testAsksAgainOnlyOnceAndOnlyInDoubt() {
+        let nameless = KeyFace.AudioProcess(bundleID: nil, usesMicrophone: nil)
+        func read(_ answers: [[KeyFace.AudioProcess]?]) -> (KeyFace, Int) {
+            var asked = 0
+            let face = KeyFace.read { defer { asked += 1 }; return answers[asked] }
+            return (face, asked)
+        }
+        // It ended in between: not in the second list.
+        XCTAssertTrue(read([[app(false), nameless], [app(false)]]) == (.idle, 2))
+        XCTAssertTrue(read([[app(false), nameless], [app(false), nameless]]) == (.unknown, 2))
+        XCTAssertTrue(read([nil, nil]) == (.unknown, 2))
+        XCTAssertTrue(read([[app(false)]]) == (.idle, 1))
+        XCTAssertTrue(read([[app(true)]]) == (.recording, 1))
     }
 
     func testAnOldAnswerExpires() {

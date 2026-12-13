@@ -22,18 +22,27 @@ public enum KeyFace: String, CaseIterable, Sendable {
     /// Any copy of TwinVault counts. In doubt the answer is `unknown`, never
     /// `idle`.
     static func current(_ processes: [AudioProcess]?) -> KeyFace {
-        guard let processes else { return .unknown }
+        // This Mac always has audio processes: an empty list is no answer.
+        guard let processes, !processes.isEmpty else { return .unknown }
         let app = processes.filter { $0.bundleID == appBundleID }
         if app.contains(where: { $0.usesMicrophone == true }) { return .recording }
         if app.contains(where: { $0.usesMicrophone == nil }) { return .unknown }
-        // Someone uses the microphone and macOS does not say who.
-        if processes.contains(where: { $0.bundleID == nil && $0.usesMicrophone == true }) { return .unknown }
+        // A process without a name could be TwinVault, unless macOS says that
+        // it does not use the microphone.
+        if processes.contains(where: { $0.bundleID == nil && $0.usesMicrophone != false }) { return .unknown }
         return .idle
     }
 
     /// Asks macOS now. It only reads: no audio is opened or received, and
     /// TwinVault takes no part, so it also works if the app is stuck.
-    public static func read() -> KeyFace { current(AudioProcess.all()) }
+    public static func read() -> KeyFace { read(AudioProcess.all) }
+
+    /// Asks again once when in doubt: a process that ended while macOS was
+    /// answering is no longer in the second list.
+    static func read(_ ask: () -> [AudioProcess]?) -> KeyFace {
+        let face = current(ask())
+        return face == .unknown ? current(ask()) : face
+    }
 }
 
 extension KeyFace.AudioProcess {
