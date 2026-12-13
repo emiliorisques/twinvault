@@ -1,45 +1,94 @@
+import CoreAudio
 import Foundation
 
-/// The five faces of the key. The raw value is the image's file name.
+/// The three faces of the key. The raw value is the image's file name.
 public enum KeyFace: String, CaseIterable, Sendable {
-    case recording, problem, idle, closed, unknown
+    /// TwinVault is using the microphone.
+    case recording
+    /// TwinVault is not using the microphone (or is closed).
+    case idle
+    /// macOS did not answer.
+    case unknown
 
-    /// TwinVault renews the file every two seconds while it records.
-    public static let staleAfter: TimeInterval = 10
+    public static let appBundleID = "com.twinvault.app"
 
-    struct Status: Decodable {
-        enum State: String, Decodable { case idle, recording, problem }
-        let version: Int
-        let state: State
-        let pid: Int32
-        let updatedAt: Double
+    /// One process as macOS's audio system sees it; nil where it did not
+    /// answer.
+    struct AudioProcess: Equatable {
+        let bundleID: String?
+        let usesMicrophone: Bool?
     }
 
-    /// In doubt the answer is `unknown`, never `idle`: the key must not say
-    /// «not recording» without knowing it.
-    public static func current(
-        data: Data?, now: Date, isRunning: (Int32) -> Bool
-    ) -> KeyFace {
-        guard let data, let status = try? JSONDecoder().decode(Status.self, from: data),
-              status.version == 1, status.pid > 0 else { return .unknown }
-        guard isRunning(status.pid) else { return .closed }
-        switch status.state {
-        case .idle:
-            return .idle
-        case .recording, .problem:
-            guard abs(now.timeIntervalSince1970 - status.updatedAt) <= staleAfter else { return .unknown }
-            return status.state == .recording ? .recording : .problem
+    /// Any copy of TwinVault counts. In doubt the answer is `unknown`, never
+    /// `idle`.
+    static func current(_ processes: [AudioProcess]?) -> KeyFace {
+        guard let processes else { return .unknown }
+        let app = processes.filter { $0.bundleID == appBundleID }
+        if app.contains(where: { $0.usesMicrophone == true }) { return .recording }
+        if app.contains(where: { $0.usesMicrophone == nil }) { return .unknown }
+        // Someone uses the microphone and macOS does not say who.
+        if processes.contains(where: { $0.bundleID == nil && $0.usesMicrophone == true }) { return .unknown }
+        return .idle
+    }
+
+    /// Asks macOS now. It only reads: no audio is opened or received, and
+    /// TwinVault takes no part, so it also works if the app is stuck.
+    public static func read() -> KeyFace { current(AudioProcess.all()) }
+}
+
+extension KeyFace.AudioProcess {
+    static func all() -> [Self]? {
+        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+        var objects = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &objects) == noErr else { return nil }
+        return objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size).map {
+            Self(bundleID: bundleID(of: $0), usesMicrophone: usesMicrophone($0))
         }
     }
 
-    public static var statusFile: URL {
-        URL.applicationSupportDirectory.appending(path: "TwinVault Status/recording.json")
+    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+        )
     }
 
-    public static func read(now: Date = .now) -> KeyFace {
-        current(data: try? Data(contentsOf: statusFile), now: now) { pid in
-            // Signal 0 sends nothing: it only asks whether the process exists.
-            kill(pid, 0) == 0 || errno == EPERM
-        }
+    private static func bundleID(of object: AudioObjectID) -> String? {
+        var address = address(kAudioProcessPropertyBundleID)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
+    }
+
+    private static func usesMicrophone(_ object: AudioObjectID) -> Bool? {
+        var address = address(kAudioProcessPropertyIsRunningInput)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value != 0
+    }
+}
+
+/// The last answer, with its age: if macOS stops answering, the key must not
+/// keep showing an old one.
+public struct LatestFace: Sendable {
+    public static let staleAfter: Duration = .seconds(3)
+    private var face = KeyFace.unknown
+    private var readAt: ContinuousClock.Instant?
+
+    public init() {}
+
+    /// `asked` is when the question was sent, not when the answer came.
+    public mutating func store(_ face: KeyFace, asked: ContinuousClock.Instant) {
+        self.face = face
+        readAt = asked
+    }
+
+    public func current(now: ContinuousClock.Instant = .now) -> KeyFace {
+        guard let readAt, now - readAt < Self.staleAfter else { return .unknown }
+        return face
     }
 }

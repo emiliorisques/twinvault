@@ -45,9 +45,7 @@ func key(_ name: String, _ back: NSColor, _ front: NSColor, _ word: String, _ sy
 
 let grey = NSColor(white: 0.62, alpha: 1)
 key("recording", NSColor(red: 0.80, green: 0.04, blue: 0.06, alpha: 1), .white, "GRABANDO", nil, filled: true)
-key("problem", NSColor(red: 1, green: 0.66, blue: 0, alpha: 1), .black, "REVISA", "!", filled: true)
-key("idle", NSColor(white: 0.13, alpha: 1), grey, "SIN GRABAR", nil, filled: false)
-key("closed", .black, NSColor(white: 0.4, alpha: 1), "CERRADO", "×", filled: false)
+key("idle", NSColor(white: 0.13, alpha: 1), grey, "MIC PARADO", nil, filled: false)
 key("unknown", NSColor(white: 0.13, alpha: 1), .white, "SIN DATOS", "?", filled: false)
 
 for (suffix, scale) in [("", 1), ("@2x", 2)] {

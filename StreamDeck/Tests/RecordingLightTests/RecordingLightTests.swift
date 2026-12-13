@@ -4,33 +4,45 @@ import XCTest
 @testable import RecordingLight
 
 final class RecordingLightTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_000)
-
-    private func face(_ state: String, age: Double = 0, running: Bool = true, version: Int = 1) -> KeyFace {
-        let text = #"{"version":\#(version),"state":"\#(state)","pid":42,"updatedAt":\#(1_000 - age)}"#
-        return KeyFace.current(data: Data(text.utf8), now: now) { $0 == 42 && running }
+    private func app(_ usesMicrophone: Bool?) -> KeyFace.AudioProcess {
+        .init(bundleID: KeyFace.appBundleID, usesMicrophone: usesMicrophone)
     }
 
     func testFaces() {
-        XCTAssertEqual(face("recording"), .recording)
-        XCTAssertEqual(face("problem"), .problem)
-        XCTAssertEqual(face("idle"), .idle)
-        // Idle is written once, so it does not expire while TwinVault runs.
-        XCTAssertEqual(face("idle", age: 86_400), .idle)
-        XCTAssertEqual(face("recording", running: false), .closed)
-        XCTAssertEqual(face("idle", running: false), .closed)
+        let teams = KeyFace.AudioProcess(bundleID: "com.microsoft.teams2", usesMicrophone: true)
+        XCTAssertEqual(KeyFace.current([]), .idle)
+        XCTAssertEqual(KeyFace.current([teams]), .idle)
+        XCTAssertEqual(KeyFace.current([teams, app(false)]), .idle)
+        XCTAssertEqual(KeyFace.current([teams, app(true)]), .recording)
+        // Two copies: the one at rest does not hide the other.
+        XCTAssertEqual(KeyFace.current([app(true), app(false)]), .recording)
+        XCTAssertEqual(KeyFace.current([app(false), app(true)]), .recording)
+        XCTAssertEqual(KeyFace.current([app(nil), app(true)]), .recording)
     }
 
-    func testInDoubtItNeverSaysNotRecording() {
-        XCTAssertEqual(face("recording", age: 11), .unknown)
-        XCTAssertEqual(face("problem", age: 11), .unknown)
-        XCTAssertEqual(face("recording", age: -60), .unknown)
-        XCTAssertEqual(face("paused"), .unknown)
-        XCTAssertEqual(face("idle", version: 2), .unknown)
-        for text in ["", "{", #"{"version":1,"state":"idle","pid":0,"updatedAt":1000}"#] {
-            XCTAssertEqual(KeyFace.current(data: Data(text.utf8), now: now) { _ in true }, .unknown)
-        }
-        XCTAssertEqual(KeyFace.current(data: nil, now: now) { _ in true }, .unknown)
+    func testInDoubtItNeverSaysIdle() {
+        XCTAssertEqual(KeyFace.current(nil), .unknown)
+        XCTAssertEqual(KeyFace.current([app(nil)]), .unknown)
+        XCTAssertEqual(KeyFace.current([app(false), app(nil)]), .unknown)
+        XCTAssertEqual(KeyFace.current([.init(bundleID: nil, usesMicrophone: true)]), .unknown)
+        // A process that has just ended answers nothing at all.
+        XCTAssertEqual(KeyFace.current([.init(bundleID: nil, usesMicrophone: nil)]), .idle)
+    }
+
+    func testAnOldAnswerExpires() {
+        let asked = ContinuousClock.now
+        var latest = LatestFace()
+        XCTAssertEqual(latest.current(now: asked), .unknown)
+        latest.store(.idle, asked: asked)
+        XCTAssertEqual(latest.current(now: asked + .seconds(2)), .idle)
+        XCTAssertEqual(latest.current(now: asked + .seconds(3)), .unknown)
+    }
+
+    /// The real question to macOS gets an answer, and this Mac's audio
+    /// processes come with their names.
+    func testMacOSAnswers() throws {
+        let processes = try XCTUnwrap(KeyFace.AudioProcess.all())
+        XCTAssertTrue(processes.contains { $0.bundleID?.hasPrefix("com.apple.") == true && $0.usesMicrophone != nil })
     }
 
     func testLaunchArguments() {
@@ -62,48 +74,41 @@ final class RecordingLightTests: XCTestCase {
     }
 
     /// The real program against a stand-in for the Stream Deck app: it
-    /// registers, paints, follows the file and ignores presses.
+    /// registers, paints the key, ignores presses and ends with the app.
     func testProgramPaintsTheKey() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "light-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let status = root.appending(path: "home/Library/Application Support/TwinVault Status/recording.json")
-        try FileManager.default.createDirectory(at: status.deletingLastPathComponent(), withIntermediateDirectories: true)
         let package = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let images = package.appending(path: "Plugin/images")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: images, to: root.appending(path: "images"))
         let built = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appending(path: "TwinVaultLight")
         let program = root.appending(path: "TwinVaultLight")
         try FileManager.default.copyItem(at: built, to: program)
-
-        func write(_ state: String, pid: Int32 = ProcessInfo.processInfo.processIdentifier) throws {
-            try Data(#"{"version":1,"state":"\#(state)","pid":\#(pid),"updatedAt":\#(Date.now.timeIntervalSince1970)}"#.utf8)
-                .write(to: status, options: .atomic)
-        }
         func image(_ face: KeyFace) throws -> String {
             setImageMessage(context: "key", png: try Data(contentsOf: images.appending(path: "\(face.rawValue)@2x.png")))
         }
 
-        try write("idle")
         let server = try FakeStreamDeck()
         let process = Process()
         process.executableURL = program
         process.arguments = [
             "-port", "\(server.port)", "-pluginUUID", "plugin", "-registerEvent", "registerPlugin", "-info", "{}"
         ]
-        process.environment = ["CFFIXED_USER_HOME": root.appending(path: "home").path]
         try process.run()
         defer { if process.isRunning { process.terminate() } }
 
         XCTAssertEqual(server.next(), #"{"event":"registerPlugin","uuid":"plugin"}"#)
         server.send(#"{"event":"willAppear","context":"key","action":"com.twinvault.light.recording"}"#)
-        XCTAssertEqual(server.next(), try image(.idle))
-        try write("recording")
-        XCTAssertEqual(server.next(), try image(.recording))
+        // The first picture can be «sin datos» until macOS answers.
+        let real = try image(KeyFace.read())
+        let first = server.next()
+        if first != real {
+            XCTAssertEqual(first, try image(.unknown))
+            XCTAssertEqual(server.next(), real)
+        }
         server.send(#"{"event":"keyDown","context":"key"}"#)
-        try write("problem")
-        XCTAssertEqual(server.next(), try image(.problem), "a press sends nothing")
-        try FileManager.default.removeItem(at: status)
-        XCTAssertEqual(server.next(), try image(.unknown))
+        XCTAssertNil(server.next(timeout: 2.5), "a press sends nothing")
 
         // The Stream Deck app closes: the program ends by itself.
         server.close()
@@ -147,8 +152,8 @@ private final class FakeStreamDeck: @unchecked Sendable {
         }
     }
 
-    func next() -> String? {
-        guard arrived.wait(timeout: .now() + 5) == .success else { return nil }
+    func next(timeout: TimeInterval = 5) -> String? {
+        guard arrived.wait(timeout: .now() + timeout) == .success else { return nil }
         return queue.sync { messages.removeFirst() }
     }
 
