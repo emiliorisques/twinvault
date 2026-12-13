@@ -39,6 +39,30 @@ final class AutomaticProcessingTests: XCTestCase {
         XCTAssertFalse(model.takeNewMeetingRequest())
     }
 
+    func testNewMeetingRequestIsDroppedWhenOldOrBehindADialog() {
+        let model = makeModel(directory: FileManager.default.temporaryDirectory)
+        let now = Date.now
+        model.requestNewMeeting(now: now)
+        XCTAssertFalse(model.takeNewMeetingRequest(now: now.addingTimeInterval(6)))
+        XCTAssertFalse(model.newMeetingRequested)
+        model.requestNewMeeting()
+        XCTAssertFalse(model.takeNewMeetingRequest(hasOpenDialog: true))
+        XCTAssertFalse(model.takeNewMeetingRequest())
+    }
+
+    /// With a dialog open the app must not come to the front: its focused
+    /// button would receive the next key.
+    func testNewMeetingShortcutNeverBringsBackAnOpenDialog() async {
+        let model = makeModel(directory: FileManager.default.temporaryDirectory)
+        XCTAssertEqual(NewMeetingShortcut.response(model: model, hasOpenDialog: false), .openForm)
+        XCTAssertEqual(NewMeetingShortcut.response(model: model, hasOpenDialog: true), .askForAttention)
+        await model.startMeeting(title: "Call", captureSystemAudio: false)
+        XCTAssertEqual(NewMeetingShortcut.response(model: model, hasOpenDialog: false), .ignore)
+        XCTAssertEqual(NewMeetingShortcut.response(model: model, hasOpenDialog: true), .ignore)
+        await model.stopMeeting()
+        XCTAssertEqual(NewMeetingShortcut.response(model: model, hasOpenDialog: false), .openForm)
+    }
+
     func testMarkImportantReportsWhetherTheMomentWasKept() async {
         let model = makeModel(directory: FileManager.default.temporaryDirectory)
         XCTAssertFalse(model.markImportant())

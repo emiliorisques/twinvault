@@ -424,7 +424,9 @@ final class AppModel {
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
     private(set) var activeSession: RecordingSession?
     private var isStoppingMeeting = false
+    private var isStartingMeeting = false
     private(set) var newMeetingRequested = false
+    private var newMeetingRequestedAt = Date.distantPast
     private(set) var playingRecordingID: UUID?
     private(set) var transcriptionActivity: TranscriptionActivity?
     private(set) var transcribingMeetingID: UUID?
@@ -1471,6 +1473,8 @@ final class AppModel {
         attendeeEmails: [String] = [],
         calendarEvent: MeetingCalendarEvent? = nil
     ) async {
+        isStartingMeeting = true
+        defer { isStartingMeeting = false }
         stopPlayback()
         guard await audio.requestPermission() == .granted else {
             errorMessage = AudioRecordingError.permissionDenied.localizedDescription
@@ -1549,15 +1553,23 @@ final class AppModel {
 
     /// Asks the main window for the «New Meeting» form (⌃⌥⌘N). It only opens
     /// the form; recording still needs «Start Recording».
-    func requestNewMeeting() {
-        guard activeSession == nil else { return }
+    func requestNewMeeting(now: Date = .now) {
+        guard canRequestNewMeeting else { return }
+        newMeetingRequestedAt = now
         newMeetingRequested = true
     }
 
-    /// True once per request, so only one window shows the form.
-    func takeNewMeetingRequest() -> Bool {
+    /// Not while recording, nor between «Start Recording» and the meeting
+    /// being active.
+    var canRequestNewMeeting: Bool { activeSession == nil && !isStartingMeeting }
+
+    /// True once per request, so only one window shows the form. A request
+    /// nobody took within a few seconds, or that finds a dialog open, is
+    /// dropped: the form never appears later by surprise.
+    func takeNewMeetingRequest(hasOpenDialog: Bool = false, now: Date = .now) -> Bool {
         defer { newMeetingRequested = false }
-        return newMeetingRequested && activeSession == nil
+        return newMeetingRequested && canRequestNewMeeting && !hasOpenDialog
+            && abs(now.timeIntervalSince(newMeetingRequestedAt)) < 5
     }
 
     func toggleScriptItem(_ index: Int) {

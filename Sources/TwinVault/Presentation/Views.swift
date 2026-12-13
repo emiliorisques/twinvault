@@ -240,7 +240,9 @@ struct MeetingsListView: View {
         .task { await model.recoverInterruptedProcessing() }
         .onAppear { NewMeetingShortcut.shared.register(model: model) }
         .onChange(of: model.newMeetingRequested, initial: true) { _, requested in
-            if requested, model.takeNewMeetingRequest() { showingNewMeeting = true }
+            if requested, model.takeNewMeetingRequest(hasOpenDialog: NewMeetingShortcut.hasOpenDialog) {
+                showingNewMeeting = true
+            }
         }
         .onChange(of: model.activeSession?.meeting.id) { _, id in
             if id != nil { MeetingPanelController.shared.show(model: model) }

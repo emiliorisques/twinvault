@@ -202,6 +202,28 @@ final class MeetingTemplateFileSafetyTests: XCTestCase {
         withExtendedLifetime(keys) {}
     }
 
+    /// A shortcut already taken: the second one fails cleanly (its handler is
+    /// released once) and the first keeps answering.
+    @MainActor
+    func testRefusedShortcutLeavesTheFirstOneWorking() throws {
+        var fired = 0
+        let first = try XCTUnwrap(GlobalHotKey(.newMeeting) { fired += 1 })
+        for _ in 0..<20 { XCTAssertNil(GlobalHotKey(.newMeeting) { XCTFail("refused shortcut answered") }) }
+        var event: EventRef?
+        XCTAssertEqual(CreateEvent(
+            nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), 0, EventAttributes(kEventAttributeNone), &event
+        ), noErr)
+        var id = EventHotKeyID(signature: GlobalShortcut.signature, id: GlobalShortcut.newMeeting.rawValue)
+        SetEventParameter(
+            event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+            MemoryLayout<EventHotKeyID>.size, &id
+        )
+        XCTAssertEqual(SendEventToEventTarget(event, GetApplicationEventTarget()), noErr)
+        ReleaseEvent(event)
+        XCTAssertEqual(fired, 1)
+        withExtendedLifetime(first) {}
+    }
+
     func testPanelStripCycleAlwaysReopensAtFullSize() {
         var frames = PanelFrames()
         let full = NSRect(x: 100, y: 200, width: 360, height: 540)

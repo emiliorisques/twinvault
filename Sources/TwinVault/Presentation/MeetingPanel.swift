@@ -197,19 +197,39 @@ final class NewMeetingShortcut {
         guard hotKey == nil else { return }
         hotKey = GlobalHotKey(.newMeeting) { [weak model] in
             guard let model else { return }
-            // While recording nothing happens: bringing the main window to
-            // the front could show it on a shared screen.
-            guard model.activeSession == nil else { return }
-            // With a dialog already open (deleting, a form half written),
-            // only come to the front; never stack another one.
-            let isBusy = NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
-            if !isBusy { model.requestNewMeeting() }
-            // Same as a click on the Dock icon: macOS reopens the main window
-            // if it was closed or minimised.
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+            switch Self.response(model: model, hasOpenDialog: Self.hasOpenDialog) {
+            case .ignore:
+                break
+            case .askForAttention:
+                NSApp.requestUserAttention(.informationalRequest)
+            case .openForm:
+                // No button keeps the focus: a key pressed before the form
+                // appears must not act on the page behind it.
+                for window in NSApp.windows { window.makeFirstResponder(nil) }
+                model.requestNewMeeting()
+                // Same as a click on the Dock icon: macOS reopens the main
+                // window if it was closed or minimised.
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+            }
         }
+    }
+
+    enum Response: Equatable { case ignore, askForAttention, openForm }
+
+    static func response(model: AppModel, hasOpenDialog: Bool) -> Response {
+        // While recording (or starting) nothing happens: bringing the main
+        // window to the front could show it on a shared screen.
+        guard model.canRequestNewMeeting else { return .ignore }
+        // With a dialog open (a form half written, deleting), TwinVault stays
+        // behind and the Dock icon bounces. Coming to the front would give the
+        // focus back to the dialog's button, and the next key could press it.
+        return hasOpenDialog ? .askForAttention : .openForm
+    }
+
+    static var hasOpenDialog: Bool {
+        NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
     }
 }
 
@@ -243,10 +263,11 @@ final class GlobalHotKey {
         }, 1, &eventType, context, &handler)
         guard status == noErr else { return nil }
         let id = EventHotKeyID(signature: GlobalShortcut.signature, id: shortcut.rawValue)
-        guard RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, id, GetApplicationEventTarget(), 0, &reference) == noErr else {
-            if let handler { RemoveEventHandler(handler) }
-            return nil
-        }
+        // On failure `deinit` removes the handler; removing it here too would
+        // release it twice.
+        guard RegisterEventHotKey(
+            shortcut.keyCode, shortcut.modifiers, id, GetApplicationEventTarget(), 0, &reference
+        ) == noErr else { return nil }
     }
 
     deinit {
