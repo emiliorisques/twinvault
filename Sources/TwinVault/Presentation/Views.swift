@@ -666,6 +666,16 @@ struct RecordingView: View {
             if model.activeSession == nil, let starting = model.startingMeeting {
                 StartingMeetingView(starting: starting, now: now)
             }
+            // The window's alert waits behind this sheet, so it is said here.
+            if let message = model.errorMessage {
+                HStack(alignment: .top) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Entendido") { model.errorMessage = nil }
+                }
+            }
             if let session = model.activeSession {
                 HStack {
                     Circle().fill(.red).frame(width: 10, height: 10)

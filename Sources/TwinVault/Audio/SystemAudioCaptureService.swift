@@ -99,8 +99,18 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
     let interruptionEvents: AsyncStream<SystemAudioCaptureInterruption>
     private let interruptionContinuation: AsyncStream<SystemAudioCaptureInterruption>.Continuation
 
-    init(audioDirectory: URL) {
+    /// What macOS can share. Tests replace it; nil means nothing to capture.
+    typealias ContentLoader = @MainActor () async throws -> SCShareableContent?
+    private let loadContent: ContentLoader
+
+    init(
+        audioDirectory: URL,
+        loadContent: @escaping ContentLoader = {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+    ) {
         self.audioDirectory = audioDirectory
+        self.loadContent = loadContent
         let stream = AsyncStream<SystemAudioCaptureInterruption>.makeStream()
         interruptionEvents = stream.stream
         interruptionContinuation = stream.continuation
@@ -131,9 +141,10 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
 
         return try await pendingStart.run(
             open: { checkpoint in
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await loadContent()
                 // Abandoned while macOS prepared the list: never start capturing.
                 try checkpoint()
+                guard let content else { throw SystemAudioCaptureError.noDisplayAvailable }
                 return try await openStream(content: content, outputURL: outputURL)
             },
             close: { opened in

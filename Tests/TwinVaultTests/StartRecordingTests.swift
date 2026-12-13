@@ -26,6 +26,18 @@ final class StartRecordingTests: XCTestCase {
         let trash: FakeTrash
     }
 
+    /// With a work calendar chosen. The choice is read when the model is
+    /// created, here from memory: no preference is written.
+    private func setupWithWorkCalendar() -> Setup {
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(
+            previous.merging(["workCalendarIDs": ["trabajo"]]) { $1 }, forName: UserDefaults.argumentDomain
+        )
+        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+        return setup()
+    }
+
     private func setup() -> Setup {
         let repository = QualityFixRepository()
         let microphone = CountingMicrophone(folder: folder)
@@ -136,6 +148,7 @@ final class StartRecordingTests: XCTestCase {
         await start.value
         XCTAssertNil(s.model.activeSession)
         XCTAssertFalse(s.microphone.isRecording)
+        XCTAssertFalse(s.systemAudio.isCapturing)
         let after = await s.repository.meetings()
         XCTAssertEqual(after.count, 1)
     }
@@ -224,6 +237,20 @@ final class StartRecordingTests: XCTestCase {
         XCTAssertEqual(s.microphone.starts, 1)
     }
 
+    func testAFailedFirstSaveSaysWhereTheAudioIs() async throws {
+        let microphone = CountingMicrophone(folder: folder)
+        let model = AppModel(
+            repository: FailingSaveRepository(), audio: microphone, systemAudio: HeldSystemAudio(),
+            playback: QualityFixPlayback(),
+            speechToText: QualityFixSpeechProvider(segments: [], speechActivity: nil), audioDirectory: folder
+        )
+        await model.startMeeting(title: "Sin guardar", captureSystemAudio: false)
+        XCTAssertFalse(microphone.isRecording)
+        XCTAssertNil(model.startingMeeting)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: folder.path).first)
+        XCTAssertTrue(model.errorMessage?.contains(file) == true)
+    }
+
     func testADeniedMicrophoneCanBeTriedAgain() async {
         let s = setup()
         s.microphone.permission = .denied
@@ -246,7 +273,78 @@ final class StartRecordingTests: XCTestCase {
         XCTAssertNil(s.model.activeSession)
     }
 
+    // MARK: The next meeting while the previous stop is finishing
+
+    /// `stopMeeting` still reloads and reads the calendar after the meeting is
+    /// closed; the next one can already be started, cancelled and stopped.
+    func testTheNextMeetingCanBeCancelledOrStoppedWhileThePreviousStopFinishes() async {
+        for cancels in [true, false] {
+            let s = setupWithWorkCalendar()
+            await s.model.startMeeting(title: "A", captureSystemAudio: false)
+            let calendar = HeldCalendar()
+            s.model.calendarContextProvider = calendar
+            let stopA = Task { await s.model.stopMeeting() }
+            await waitUntil { s.model.activeSession == nil && calendar.isWaiting }
+
+            let startB = Task { await s.model.startMeeting(title: "B", captureSystemAudio: cancels) }
+            if cancels {
+                await waitUntil { s.systemAudio.waiting == 1 }
+                let cancel = Task { await s.model.cancelStartingMeeting(id: s.model.startingMeeting!.id, recorded: .keep) }
+                await waitUntil { s.systemAudio.stops == 2 && s.model.activeSession == nil }
+                s.systemAudio.answer(.success(()))
+                calendar.release()
+                await cancel.value
+            } else {
+                await waitUntil { s.model.activeSession?.meeting.title == "B" }
+                let stopB = Task { await s.model.stopMeeting() }
+                await waitUntil { s.model.activeSession == nil }
+                calendar.release()
+                await stopB.value
+            }
+            await startB.value
+            await stopA.value
+            XCTAssertFalse(s.microphone.isRecording)
+            XCTAssertFalse(s.systemAudio.isCapturing)
+            let stored = await s.repository.meetings()
+            XCTAssertEqual(Set(stored.map(\.title)), ["A", "B"])
+            XCTAssertTrue(stored.allSatisfy { $0.status == .completed })
+        }
+    }
+
+    /// Stopped while the start was still reloading: the live analysis must
+    /// not begin to listen afterwards.
+    func testNothingStartsListeningAfterAStopDuringTheReload() async {
+        let s = setupWithWorkCalendar()
+        let analysis = CountingLiveAnalysis()
+        s.model.liveLanguageAnalysis = analysis
+        let calendar = HeldCalendar()
+        s.model.calendarContextProvider = calendar
+        let start = Task { await s.model.startMeeting(title: "Corta", captureSystemAudio: false) }
+        await waitUntil { s.model.activeSession != nil && calendar.isWaiting }
+        let stop = Task { await s.model.stopMeeting() }
+        await waitUntil { s.model.activeSession == nil }
+        calendar.release()
+        await start.value
+        await stop.value
+        XCTAssertEqual(analysis.starts, 0)
+    }
+
     // MARK: The service's own rule (`AbandonableStart`)
+
+    /// The real service, with macOS's answer replaced: nothing is captured.
+    func testStoppingTheRealServiceAbandonsAStartThatIsWaiting() async throws {
+        var continuation: CheckedContinuation<Void, Never>?
+        let service = ScreenCaptureSystemAudioService(audioDirectory: folder, loadContent: {
+            await withCheckedContinuation { continuation = $0 }
+            return nil
+        })
+        let start = Task { try await service.startSystemAudioCapture(meetingID: UUID(), meetingStartDate: .now) }
+        await waitUntil { continuation != nil }
+        try await service.stopSystemAudioCapture()
+        continuation?.resume()
+        do { _ = try await start.value; XCTFail("the abandoned start succeeded") } catch is CancellationError {}
+        XCTAssertFalse(service.isCapturing)
+    }
 
     func testAnAbandonedStartClosesWhatItOpensAndNeverBecomesActive() async throws {
         let starts = AbandonableStart()
@@ -329,13 +427,16 @@ private final class HeldSystemAudio: SystemAudioCaptureService {
     /// Starts asked for so far.
     private(set) var waiting = 0
     private var continuations: [CheckedContinuation<Void, any Error>] = []
+    private let pendingStart = AbandonableStart()
 
     func answer(_ result: Result<Void, any Error>) { continuations.removeFirst().resume(with: result) }
     func authorizationStatus() -> CaptureAuthorizationStatus { .authorized }
 
     func startSystemAudioCapture(meetingID: UUID, meetingStartDate: Date) async throws -> AudioRecordingReference {
-        try await withCheckedThrowingContinuation { continuations.append($0); waiting += 1 }
-        isCapturing = true
+        try await pendingStart.run(
+            open: { _ in try await withCheckedThrowingContinuation { continuations.append($0); waiting += 1 } },
+            close: { _ in }, commit: { _ in isCapturing = true }
+        )
         return AudioRecordingReference(
             meetingID: meetingID, relativePath: "\(meetingID.uuidString)-system.m4a", channel: .systemAudio, meetingTimelineOffset: 0
         )
@@ -343,7 +444,38 @@ private final class HeldSystemAudio: SystemAudioCaptureService {
 
     func stopSystemAudioCapture() async throws {
         stops += 1
+        pendingStart.abandon()
         isCapturing = false
+    }
+}
+
+@MainActor
+private final class CountingLiveAnalysis: LiveLanguageAnalysisService {
+    private(set) var starts = 0
+    func start(microphone: AudioRecordingReference?, systemAudio: AudioRecordingReference?) { starts += 1 }
+    func finish() async -> [UUID: PrecomputedLanguageEvidence] { [:] }
+}
+
+/// A calendar that does not answer until the test says so.
+private final class HeldCalendar: CalendarContextProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private var asked = false
+    var isWaiting: Bool { lock.withLock { asked && !released } }
+    func release() { lock.withLock { released = true } }
+    private func hold() async {
+        lock.withLock { asked = true }
+        while !lock.withLock({ released }) { try? await Task.sleep(for: .milliseconds(1)) }
+    }
+    func currentMeetingContext(at date: Date, calendarIDs: Set<String>) async -> CalendarMeetingContext? { nil }
+    func upcomingEvents(from date: Date, horizon: TimeInterval, calendarIDs: Set<String>) async -> [UpcomingCalendarEvent] {
+        await hold()
+        return []
+    }
+    func availableCalendars() async -> [CalendarSource] { [] }
+    func pastEvents(from start: Date, to end: Date, calendarIDs: Set<String>) async -> [CalendarEventSelector.Candidate] {
+        await hold()
+        return []
     }
 }
 
@@ -356,4 +488,19 @@ private final class FakeTrash: @unchecked Sendable {
         if fails { throw CocoaError(.fileWriteNoPermission) }
         lock.withLock { taken.append(url.lastPathComponent) }
     }
+}
+
+private actor FailingSaveRepository: MeetingRepository {
+    func meetings() async throws -> [Meeting] { [] }
+    func meeting(id: UUID) async throws -> Meeting? { nil }
+    func save(_ meeting: Meeting) async throws { throw CocoaError(.fileWriteOutOfSpace) }
+    func delete(id: UUID) async throws {}
+    func persons() async throws -> [Person] { [] }
+    func person(id: UUID) async throws -> Person? { nil }
+    func save(_ person: Person) async throws {}
+    func save(_ person: Person, and meeting: Meeting) async throws {}
+    func workspaces() async throws -> [Workspace] { [] }
+    func externalIdentityLinks(workspaceID: UUID) async throws -> [ExternalIdentityLink] { [] }
+    func save(_ link: ExternalIdentityLink) async throws {}
+    func save(_ person: Person, with link: ExternalIdentityLink) async throws {}
 }

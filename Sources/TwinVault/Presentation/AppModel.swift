@@ -423,7 +423,9 @@ final class AppModel {
     private(set) var workspaces: [Workspace] = []
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
     private(set) var activeSession: RecordingSession?
-    private var isStoppingMeeting = false
+    /// The meeting being closed. By id, because the next one can start while
+    /// the end of the previous stop (reloading, calendar) is still running.
+    private var stoppingMeetingID: UUID?
     /// A recording being started: from the click until `activeSession` is set,
     /// or until a cancelled start has closed what it opened. Only one at a time.
     private(set) var startingMeeting: StartingMeeting?
@@ -1549,6 +1551,9 @@ final class AppModel {
                 scriptProgress = nil
             }
             await load()
+            // Stopped while reloading: nothing may start listening now.
+            guard activeSession?.meeting.id == session.meeting.id,
+                  stoppingMeetingID != session.meeting.id else { return }
             startModelWarmUp()
             liveLanguageAnalysis?.start(
                 microphone: session.meeting.audioRecordings.first { $0.channel == .microphone },
@@ -1559,7 +1564,9 @@ final class AppModel {
             audio.stop()
             try? await systemAudio.stopSystemAudioCapture()
             endStart(attempt)
-            errorMessage = error.localizedDescription
+            let files = session.meeting.audioRecordings.map(\.relativePath)
+            errorMessage = files.isEmpty ? error.localizedDescription
+                : "\(error.localizedDescription) La reunión no se ha guardado y la grabación se ha parado. Lo grabado sigue en la carpeta de audio de TwinVault: \(files.joined(separator: ", "))."
         }
     }
 
@@ -1630,8 +1637,8 @@ final class AppModel {
     /// already being closed and the mark would not be saved.
     @discardableResult
     func markImportant() -> Bool {
-        guard activeSession != nil, !isStoppingMeeting else { return false }
-        activeSession?.markImportant()
+        guard let activeSession, activeSession.meeting.id != stoppingMeetingID else { return false }
+        self.activeSession?.markImportant()
         return true
     }
 
@@ -1703,9 +1710,10 @@ final class AppModel {
     }
 
     func stopMeeting() async {
-        guard !isStoppingMeeting, var session = activeSession else { return }
-        isStoppingMeeting = true
-        defer { isStoppingMeeting = false }
+        guard var session = activeSession, session.meeting.id != stoppingMeetingID else { return }
+        let meetingID = session.meeting.id
+        stoppingMeetingID = meetingID
+        defer { if stoppingMeetingID == meetingID { stoppingMeetingID = nil } }
         audio.stop()
         systemAudioMonitoringTask?.cancel()
         systemAudioMonitoringTask = nil
