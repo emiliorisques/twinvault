@@ -188,7 +188,7 @@ struct MeetingsListView: View {
                 Button("Grabar", systemImage: "mic") {
                     showingNewMeeting = true
                 }
-                .disabled(model.activeSession != nil)
+                .disabled(!model.canRequestNewMeeting)
                 .help("Nueva reunión y empezar a grabar (⌃⌥⌘N abre este formulario desde cualquier app)")
             }
         }
@@ -228,7 +228,7 @@ struct MeetingsListView: View {
             Text(model.granolaImportMessage ?? "")
         }
         .sheet(isPresented: Binding(
-            get: { model.activeSession != nil },
+            get: { !model.canRequestNewMeeting },
             set: { _ in }
         )) { RecordingView() }
         .alert("TwinVault", isPresented: Binding(
@@ -663,6 +663,9 @@ struct RecordingView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            if model.activeSession == nil, let starting = model.startingMeeting {
+                StartingMeetingView(starting: starting, now: now)
+            }
             if let session = model.activeSession {
                 HStack {
                     Circle().fill(.red).frame(width: 10, height: 10)
@@ -725,6 +728,64 @@ struct RecordingView: View {
                     .fontWeight(.semibold)
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+/// «Iniciando…»: shown from the click until the meeting is recording, so it
+/// is never unclear whether the microphone is open, and it can be cancelled.
+struct StartingMeetingView: View {
+    @Environment(AppModel.self) private var model
+    let starting: StartingMeeting
+    let now: Date
+    @State private var askingAboutAudio = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(starting.phase == .cancelling ? "Cancelando…" : "Iniciando…").fontWeight(.semibold)
+            }
+            if !starting.title.isEmpty { Text(starting.title).font(.title2.bold()) }
+            Text(Self.explanation(starting, now: now))
+                .foregroundStyle(starting.microphoneSince == nil ? Color.secondary : Color.red)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            HStack {
+                Spacer()
+                Button("Cancelar") {
+                    if starting.microphoneSince == nil { cancel(.keep) } else { askingAboutAudio = true }
+                }
+                .disabled(!starting.canBeCancelled)
+            }
+        }
+        .confirmationDialog(
+            "¿Qué hago con lo que ya ha grabado el micrófono?",
+            isPresented: $askingAboutAudio, titleVisibility: .visible
+        ) {
+            Button("Guardarlo como reunión") { cancel(.keep) }
+            Button("Moverlo a la Papelera", role: .destructive) { cancel(.moveToTrash) }
+            Button("Seguir iniciando", role: .cancel) {}
+        } message: {
+            Text("Mientras decides, el micrófono sigue grabando.")
+        }
+    }
+
+    private func cancel(_ recorded: AppModel.CancelledStartAudio) {
+        let id = starting.id
+        Task { await model.cancelStartingMeeting(id: id, recorded: recorded) }
+    }
+
+    static func explanation(_ starting: StartingMeeting, now: Date) -> String {
+        switch starting.phase {
+        case .waitingForMicrophone:
+            return "Esperando el permiso del micrófono. Todavía no se graba nada."
+        case let .waitingForSystemAudio(since):
+            let seconds = max(0, Int(now.timeIntervalSince(since)))
+            return "El micrófono ya está grabando (\(seconds / 60):\(String(format: "%02d", seconds % 60))). "
+                + "Falta el audio de la videollamada; macOS puede estar pidiendo permiso."
+        case .finishing: return "Guardando la reunión…"
+        case .cancelling: return "Cerrando el micrófono y el audio del sistema."
         }
     }
 }

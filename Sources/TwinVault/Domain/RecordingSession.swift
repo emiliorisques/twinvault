@@ -90,3 +90,33 @@ struct RecordingSession: Equatable, Sendable {
         meeting.updatedAt = now
     }
 }
+
+/// A recording that has been asked for and is not active yet.
+struct StartingMeeting: Equatable, Sendable, Identifiable {
+    enum Phase: Equatable, Sendable {
+        /// macOS may be asking for permission. Nothing is recorded.
+        case waitingForMicrophone
+        /// The microphone already records; macOS has not given the call's audio.
+        case waitingForSystemAudio(microphoneSince: Date)
+        /// Being saved, or closed after an error: no longer cancellable.
+        case finishing
+        /// The owner cancelled: closing what was opened.
+        case cancelling
+    }
+
+    let id: UUID
+    let title: String
+    var phase: Phase = .waitingForMicrophone
+
+    var canBeCancelled: Bool {
+        switch phase {
+        case .waitingForMicrophone, .waitingForSystemAudio: true
+        case .finishing, .cancelling: false
+        }
+    }
+
+    /// Since when there is audio a cancel would have to keep or throw away.
+    var microphoneSince: Date? {
+        if case let .waitingForSystemAudio(since) = phase { since } else { nil }
+    }
+}

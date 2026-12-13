@@ -424,7 +424,12 @@ final class AppModel {
     private(set) var externalIdentityLinks: [ExternalIdentityLink] = []
     private(set) var activeSession: RecordingSession?
     private var isStoppingMeeting = false
-    private var isStartingMeeting = false
+    /// A recording being started: from the click until `activeSession` is set,
+    /// or until a cancelled start has closed what it opened. Only one at a time.
+    private(set) var startingMeeting: StartingMeeting?
+    /// What the start has recorded so far (the microphone), so a cancelled
+    /// start can keep it.
+    private var startingSession: RecordingSession?
     private(set) var newMeetingRequested = false
     private var newMeetingRequestedAt = Date.distantPast
     private(set) var playingRecordingID: UUID?
@@ -1473,10 +1478,18 @@ final class AppModel {
         attendeeEmails: [String] = [],
         calendarEvent: MeetingCalendarEvent? = nil
     ) async {
-        isStartingMeeting = true
-        defer { isStartingMeeting = false }
+        // Refused here, before anything opens, whoever asks: the buttons are
+        // also disabled, but a second click can arrive before they are.
+        guard startingMeeting == nil, activeSession == nil else { return }
+        let attempt = UUID()
+        startingMeeting = StartingMeeting(id: attempt, title: title)
+        // Taken now: another event's button may change it while this one starts.
+        let templateID = pendingTemplateID
         stopPlayback()
-        guard await audio.requestPermission() == .granted else {
+        let permission = await audio.requestPermission()
+        guard isCurrentStart(attempt) else { return }
+        guard permission == .granted else {
+            endStart(attempt)
             errorMessage = AudioRecordingError.permissionDenied.localizedDescription
             return
         }
@@ -1497,17 +1510,23 @@ final class AppModel {
             )
             session.attachAudio(reference)
             if captureSystemAudio {
+                startingSession = session
+                startingMeeting?.phase = .waitingForSystemAudio(microphoneSince: reference.createdAt)
                 do {
                     let systemReference = try await systemAudio.startSystemAudioCapture(
                         meetingID: session.meeting.id,
                         meetingStartDate: session.meeting.startDate
                     )
+                    // Cancelled while waiting: `cancelStartingMeeting` already
+                    // closed everything, and a newer start may be running.
+                    guard isCurrentStart(attempt) else { return }
                     guard systemAudio.isCapturing else {
                         throw SystemAudioCaptureError.captureDidNotBecomeActive
                     }
                     session.attachAudio(systemReference)
                     monitorSystemAudioInterruptions()
                 } catch {
+                    guard isCurrentStart(attempt) else { return }
                     session.recordCaptureIssue(
                         channel: .systemAudio,
                         kind: .startFailed,
@@ -1516,9 +1535,13 @@ final class AppModel {
                     errorMessage = "The meeting started with microphone only. \(error.localizedDescription)"
                 }
             }
+            // From here the start can no longer be cancelled: it is being saved.
+            startingMeeting?.phase = .finishing
+            startingSession = nil
             try await persistMeeting(session.meeting)
             activeSession = session
-            if let templateID = pendingTemplateID,
+            endStart(attempt)
+            if let templateID,
                let template = availableTemplates.first(where: { $0.id == templateID }) {
                 scriptProgress = MeetingScriptProgress(meetingID: session.meeting.id, template: template)
                 persistScriptProgress()
@@ -1532,9 +1555,70 @@ final class AppModel {
                 systemAudio: session.meeting.audioRecordings.first { $0.channel == .systemAudio }
             )
         } catch {
+            startingMeeting?.phase = .finishing
             audio.stop()
             try? await systemAudio.stopSystemAudioCapture()
+            endStart(attempt)
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Whether `attempt` is still the start in progress (not cancelled).
+    private func isCurrentStart(_ attempt: UUID) -> Bool {
+        startingMeeting?.id == attempt && startingMeeting?.phase != .cancelling
+    }
+
+    private func endStart(_ attempt: UUID) {
+        guard startingMeeting?.id == attempt else { return }
+        startingMeeting = nil
+        startingSession = nil
+    }
+
+    /// What to do with what the microphone recorded before the start was cancelled.
+    enum CancelledStartAudio: Equatable { case keep, moveToTrash }
+
+    /// Cancels the start `id`: the microphone closes at once and the system
+    /// audio is stopped, or abandoned if macOS has not answered yet. With
+    /// `.keep` the recorded part is saved as a short meeting; with
+    /// `.moveToTrash` the file goes to the Trash, and if that fails it is kept.
+    /// Nothing happens if that start already finished or is being saved.
+    func cancelStartingMeeting(id: UUID, recorded: CancelledStartAudio) async {
+        guard let starting = startingMeeting, starting.id == id, starting.canBeCancelled else { return }
+        guard var session = startingSession else {
+            // Nothing is open yet: macOS is still asking about the microphone.
+            endStart(id)
+            return
+        }
+        startingMeeting?.phase = .cancelling
+        audio.stop()
+        var trashFailure: String?
+        if recorded == .moveToTrash {
+            try? await systemAudio.stopSystemAudioCapture()
+            do {
+                for recording in session.meeting.audioRecordings {
+                    try fileOperations.trashItem(validatedAudioURL(for: recording))
+                }
+                endStart(id)
+                return
+            } catch AudioPlaybackError.fileMissing {
+                endStart(id)   // nothing was written
+                return
+            } catch {
+                trashFailure = error.localizedDescription
+            }
+        }
+        session.recordCaptureIssue(
+            channel: .systemAudio, kind: .startFailed,
+            message: "Cancelaste el inicio antes de que el audio del sistema estuviera listo."
+        )
+        // The normal close: it saves the meeting with its microphone audio and,
+        // if saving fails, the session stays on screen to try again.
+        scriptProgress = nil
+        activeSession = session
+        endStart(id)
+        await stopMeeting()
+        if let trashFailure {
+            errorMessage = "No se pudo mover el audio a la Papelera, así que se ha guardado como reunión. \(trashFailure)"
         }
     }
 
@@ -1560,8 +1644,8 @@ final class AppModel {
     }
 
     /// Not while recording, nor between «Start Recording» and the meeting
-    /// being active.
-    var canRequestNewMeeting: Bool { activeSession == nil && !isStartingMeeting }
+    /// being active. Also what the buttons that start a recording look at.
+    var canRequestNewMeeting: Bool { activeSession == nil && startingMeeting == nil }
 
     /// True once per request, so only one window shows the form. A request
     /// nobody took within a few seconds, or that finds a dialog open, is
@@ -1619,7 +1703,7 @@ final class AppModel {
     }
 
     func stopMeeting() async {
-        guard var session = activeSession else { return }
+        guard !isStoppingMeeting, var session = activeSession else { return }
         isStoppingMeeting = true
         defer { isStoppingMeeting = false }
         audio.stop()

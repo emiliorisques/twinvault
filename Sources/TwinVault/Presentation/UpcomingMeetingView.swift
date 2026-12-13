@@ -112,7 +112,8 @@ struct UpcomingMeetingView: View {
                 Button("Unirse", systemImage: "video") { openURL(url) }
                     .help(url.host() ?? url.absoluteString)
             }
-            Button("Grabar ahora", systemImage: "record.circle") {
+            Button(model.startingMeeting == nil ? "Grabar ahora" : "Iniciando…", systemImage: "record.circle") {
+                guard model.canRequestNewMeeting else { return }
                 let title = event.title
                 let names = event.attendeeNames
                 let emails = event.attendeeEmails
@@ -125,7 +126,7 @@ struct UpcomingMeetingView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(model.activeSession != nil)
+            .disabled(!model.canRequestNewMeeting)
             if event.callURL == nil {
                 Text("La invitación no trae enlace de videollamada.")
                     .font(.caption).foregroundStyle(.secondary)

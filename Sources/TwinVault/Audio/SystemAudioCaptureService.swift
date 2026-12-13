@@ -9,7 +9,42 @@ protocol SystemAudioCaptureService: AnyObject {
     var interruptionEvents: AsyncStream<SystemAudioCaptureInterruption> { get }
     func authorizationStatus() -> CaptureAuthorizationStatus
     func startSystemAudioCapture(meetingID: UUID, meetingStartDate: Date) async throws -> AudioRecordingReference
+    /// Also abandons a start that has not finished: it returns without waiting
+    /// for it, and whatever that start opens later is closed by the service.
     func stopSystemAudioCapture() async throws
+}
+
+/// One start at a time that can be abandoned while macOS has not answered.
+/// The abandoned start keeps running, but what it opens is closed and never
+/// becomes the active capture, even if a newer start is already running.
+@MainActor
+final class AbandonableStart {
+    private var current: UUID?
+
+    var isRunning: Bool { current != nil }
+
+    func abandon() { current = nil }
+
+    /// `open` may call its argument between steps to stop early. `commit` runs
+    /// in the same step as the check, so nothing can be abandoned in between.
+    func run<Opened, Result>(
+        open: (_ checkpoint: @MainActor () throws -> Void) async throws -> Opened,
+        close: (Opened) async -> Void,
+        commit: (Opened) -> Result
+    ) async throws -> Result {
+        guard current == nil else { throw SystemAudioCaptureError.alreadyCapturing }
+        let attempt = UUID()
+        current = attempt
+        defer { if current == attempt { current = nil } }
+        let opened = try await open { [weak self] in
+            guard self?.current == attempt else { throw CancellationError() }
+        }
+        guard current == attempt else {
+            await close(opened)
+            throw CancellationError()
+        }
+        return commit(opened)
+    }
 }
 
 extension SystemAudioCaptureService {
@@ -60,6 +95,7 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
     private var finalizationTask: Task<Void, Error>?
     private var pendingInterruptionMessage: String?
     private var isStopping = false
+    private let pendingStart = AbandonableStart()
     let interruptionEvents: AsyncStream<SystemAudioCaptureInterruption>
     private let interruptionContinuation: AsyncStream<SystemAudioCaptureInterruption>.Continuation
 
@@ -93,7 +129,41 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
         let outputURL = audioDirectory.appending(path: fileName)
         try? FileManager.default.removeItem(at: outputURL)
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return try await pendingStart.run(
+            open: { checkpoint in
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                // Abandoned while macOS prepared the list: never start capturing.
+                try checkpoint()
+                return try await openStream(content: content, outputURL: outputURL)
+            },
+            close: { opened in
+                try? await opened.stream.stopCapture()
+                try? await opened.writer.finish()
+                try? FileManager.default.removeItem(at: outputURL)
+            },
+            commit: { opened in
+                let recordingStartedAt = Date.now
+                sampleWriter = opened.writer
+                stream = opened.stream
+                streamDelegate = opened.delegate
+                return AudioRecordingReference(
+                    meetingID: meetingID,
+                    relativePath: fileName,
+                    channel: .systemAudio,
+                    meetingTimelineOffset: recordingStartedAt.timeIntervalSince(meetingStartDate),
+                    createdAt: recordingStartedAt
+                )
+            }
+        )
+    }
+
+    private struct OpenedStream {
+        let stream: SCStream
+        let writer: SystemAudioSampleWriter
+        let delegate: SystemAudioStreamDelegate
+    }
+
+    private func openStream(content: SCShareableContent, outputURL: URL) async throws -> OpenedStream {
         guard let display = content.displays.first else {
             throw SystemAudioCaptureError.noDisplayAvailable
         }
@@ -115,26 +185,18 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
 
         let writer = try SystemAudioSampleWriter(outputURL: outputURL)
-        let delegate = SystemAudioStreamDelegate { [weak self] message in
+        let delegate = SystemAudioStreamDelegate { [weak self] stopped, message in
             Task { @MainActor [weak self] in
-                self?.handleUnexpectedStop(message: message)
+                // A late notice from an abandoned start is not about this one.
+                guard let self, self.stream.map(ObjectIdentifier.init) == stopped else { return }
+                self.handleUnexpectedStop(message: message)
             }
         }
         let stream = SCStream(filter: filter, configuration: configuration, delegate: delegate)
         do {
             try stream.addStreamOutput(writer, type: .audio, sampleHandlerQueue: writer.sampleQueue)
             try await stream.startCapture()
-            let recordingStartedAt = Date.now
-            sampleWriter = writer
-            self.stream = stream
-            streamDelegate = delegate
-            return AudioRecordingReference(
-                meetingID: meetingID,
-                relativePath: fileName,
-                channel: .systemAudio,
-                meetingTimelineOffset: recordingStartedAt.timeIntervalSince(meetingStartDate),
-                createdAt: recordingStartedAt
-            )
+            return OpenedStream(stream: stream, writer: writer, delegate: delegate)
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
             throw error
@@ -142,6 +204,7 @@ final class ScreenCaptureSystemAudioService: SystemAudioCaptureService {
     }
 
     func stopSystemAudioCapture() async throws {
+        pendingStart.abandon()
         if let finalizationTask {
             let interruptionMessage = pendingInterruptionMessage
             defer {
@@ -208,14 +271,14 @@ enum SystemAudioStopFinalizer {
 }
 
 private final class SystemAudioStreamDelegate: NSObject, SCStreamDelegate, @unchecked Sendable {
-    private let onUnexpectedStop: @Sendable (String) -> Void
+    private let onUnexpectedStop: @Sendable (ObjectIdentifier, String) -> Void
 
-    init(onUnexpectedStop: @escaping @Sendable (String) -> Void) {
+    init(onUnexpectedStop: @escaping @Sendable (ObjectIdentifier, String) -> Void) {
         self.onUnexpectedStop = onUnexpectedStop
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        onUnexpectedStop(error.localizedDescription)
+        onUnexpectedStop(ObjectIdentifier(stream), error.localizedDescription)
     }
 }
 
