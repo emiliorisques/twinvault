@@ -43,13 +43,14 @@ final class CoreConnectionModel {
     }
 
     enum FormProblem: Error, Equatable, LocalizedError {
-        case address, ownerEmail, connectionID, key, pass, nothingSaved
+        case address, ownerEmail, connectionID, keyMissing, key, pass, nothingSaved
 
         var errorDescription: String? {
             switch self {
             case .address: "La dirección debe empezar por https://."
-            case .ownerEmail: "Escribe el correo con el que abriste la conexión en Company OS."
+            case .ownerEmail: "Escribe el correo con el que sales como asistente en tus reuniones, el mismo que pusiste al conectar el Mac en Company OS."
             case .connectionID: "El número de conexión no está completo. Cópialo entero desde Company OS."
+            case .keyMissing: "Falta la llave de esta conexión. Cópiala desde Company OS."
             case .key: "La llave no tiene la forma correcta. Empieza por «coos_ci.» y se copia entera."
             case .pass: "El pase de Cloudflare no está completo: el identificador termina en «.access» y el secreto tiene 64 caracteres."
             case .nothingSaved: "Guarda antes la conexión."
@@ -108,7 +109,9 @@ final class CoreConnectionModel {
             guard CoreText.isContractEmail(owner) else { throw FormProblem.ownerEmail }
             guard let connection = UUID(uuidString: Self.trimmed(form.connectionID)) else { throw FormProblem.connectionID }
             let key = Self.trimmed(form.key)
-            guard key.isEmpty ? secrets.key(for: connection) != nil : CoreIntakeKeyFormat.isValid(key) else { throw FormProblem.key }
+            if key.isEmpty {
+                guard secrets.key(for: connection) != nil else { throw FormProblem.keyMissing }
+            } else if !CoreIntakeKeyFormat.isValid(key) { throw FormProblem.key }
             let pass = CoreAccessPass(clientID: Self.trimmed(form.passID), clientSecret: Self.trimmed(form.passSecret))
             let changesPass = !pass.clientID.isEmpty || !pass.clientSecret.isEmpty
             guard !changesPass || pass.isValid else { throw FormProblem.pass }
@@ -117,6 +120,9 @@ final class CoreConnectionModel {
             if !key.isEmpty { try secrets.save(key: key, for: connection) }
             if changesPass { try secrets.save(pass: pass, for: connection) }
             let previous = savedConnectionID
+            // The pass is Cloudflare's, not the connection's, and its secret is shown only once: it moves along.
+            if !changesPass, let previous, previous != connection, secrets.pass(for: connection) == nil,
+               let kept = secrets.pass(for: previous) { try secrets.save(pass: kept, for: connection) }
             defaults.set(url.absoluteString, forKey: CoreDeliverySettings.Key.intakeURL)
             defaults.set(connection.uuidString.lowercased(), forKey: CoreDeliverySettings.Key.connectionID)
             defaults.set(owner, forKey: CoreDeliverySettings.Key.ownerEmail)
@@ -246,6 +252,8 @@ extension CoreDeliverySender.StopReason {
         switch self {
         case .finished, .disabled: nil
         case .invalidCredentials: "Company OS no acepta la llave. Las reuniones siguen aquí, pendientes."
+        case .configuration("http_403"): "Cloudflare no dejó pasar el último envío: revisa el pase."
+        case .configuration("owner_not_participant"): "El correo guardado aquí no es el que pusiste al conectar este Mac en Company OS. Corrígelo arriba; las reuniones siguen aquí, pendientes."
         case let .configuration(code): "Company OS no acepta esta conexión (\(code)). Las reuniones siguen aquí, pendientes."
         case let .retryLater(code), let .clientDefect(code): "El último envío se paró (\(code)). Las reuniones siguen aquí, pendientes."
         case .intakeUnavailable: "Company OS no tiene encendida la entrada de reuniones."

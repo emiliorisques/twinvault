@@ -43,7 +43,7 @@ struct CoreConnectionView: View {
         HomeCard(title: "1 · Conexión", trailing: connection.isSaved ? "Guardada" : nil) {
             VStack(alignment: .leading, spacing: 10) {
                 field("Dirección", text: $connection.form.address)
-                field("Tu correo en Company OS", text: $connection.form.ownerEmail)
+                field("Tu correo en las reuniones", text: $connection.form.ownerEmail)
                 field("Número de conexión", text: $connection.form.connectionID)
                 secret("Llave", saved: connection.hasKey, text: $connection.form.key)
                 field("Pase de Cloudflare · identificador", text: $connection.form.passID,

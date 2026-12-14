@@ -44,6 +44,11 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         }
     }
 
+    /// A package was prepared and its answer never saved, or Core said it holds another version.
+    var leavesDoubtInCore: Bool {
+        mayBeInCore == true || coreDelivery == .reconcile || (coreDelivery == .pending && corePackage != nil)
+    }
+
     /// Why a package was refused or held, in Core's words (`code`), never its
     /// content. Also set on a `.pending` approval when TwinVault itself could
     /// not send it (a client defect), so the reason is visible.
@@ -83,6 +88,13 @@ struct MeetingApproval: Codable, Equatable, Sendable {
     /// Nil in approvals saved before the choice existed.
     let coreChoice: CoreChoice?
 
+    /// An earlier approval of this meeting may have reached Core without its receipt being saved here: the app must not
+    /// say it was never sent. Nil when there is no such doubt.
+    let mayBeInCore: Bool?
+
+    /// «No enviar» on a meeting waiting to be sent: possible while no package was prepared for it.
+    var canCancelSending: Bool { coreDelivery == .pending && corePackage == nil && coreChoice == .summaryOnly }
+
     /// Not sent and not being sent: the owner may still choose «Solo el resumen» (a frozen package cannot change).
     var canChooseSummary: Bool { coreDelivery == .pending && corePackage == nil && coreChoice != .summaryOnly }
 
@@ -94,8 +106,10 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         sentToCoreAt: Date? = nil,
         supersedesCorePublicationID: UUID? = nil,
         recordingNotified: Bool? = nil,
-        coreChoice: CoreChoice? = nil
+        coreChoice: CoreChoice? = nil,
+        mayBeInCore: Bool? = nil
     ) {
+        self.mayBeInCore = mayBeInCore
         self.approvedAt = approvedAt
         self.contentFingerprint = contentFingerprint
         self.payloadFingerprint = payloadFingerprint
@@ -280,7 +294,8 @@ extension Meeting {
             payloadFingerprint: candidate.publishablePayloadFingerprint,
             supersedesCorePublicationID: head,
             recordingNotified: recordingNotified,
-            coreChoice: coreChoice
+            coreChoice: coreChoice,
+            mayBeInCore: self.approval?.leavesDoubtInCore == true ? true : nil
         )
         candidate.approval = approval
         candidate.updatedAt = date
@@ -295,7 +310,19 @@ extension Meeting {
         try checkSummaryOnly(notified: recordingNotified, at: date)
         approval = MeetingApproval(
             approvedAt: date, contentFingerprint: current.contentFingerprint, payloadFingerprint: current.payloadFingerprint,
-            supersedesCorePublicationID: current.supersedesCorePublicationID, recordingNotified: recordingNotified, coreChoice: .summaryOnly
+            supersedesCorePublicationID: current.supersedesCorePublicationID, recordingNotified: recordingNotified,
+            coreChoice: .summaryOnly, mayBeInCore: current.mayBeInCore
+        )
+        updatedAt = date
+    }
+
+    /// «No enviar» on a meeting that was waiting: the same approval, kept on this Mac.
+    mutating func cancelSending(at date: Date = .now) throws {
+        guard case let .approved(current) = approvalState, current.canCancelSending else { throw MeetingApprovalError.notApprovable }
+        approval = MeetingApproval(
+            approvedAt: date, contentFingerprint: current.contentFingerprint, payloadFingerprint: current.payloadFingerprint,
+            supersedesCorePublicationID: current.supersedesCorePublicationID, recordingNotified: current.recordingNotified,
+            coreChoice: .keepLocal, mayBeInCore: current.mayBeInCore
         )
         updatedAt = date
     }

@@ -38,6 +38,12 @@ Reglas:
   versión que sustituir si más adelante se vuelve a enviar.
 - Sin borrador del modelo local, valen las notas de Emilio si caben (origen `owner`).
 - Reuniones de hace más de 3 años: no se envían (Core las rechaza).
+- Mientras no se haya preparado el paquete, «No enviar» deshace la elección. Si hubo un intento sin respuesta guardada, la
+  pantalla dice que puede que Company OS la tenga, nunca que no se envió.
+- Si Core rechaza el correo del dueño o la conexión, el paquete se vuelve a preparar con lo que esté guardado en ese momento.
+- Las etiquetas de voz se cambian por «alguien» en el resumen, los temas y las tareas, antes de enseñarlos y de enviarlos.
+- El interruptor se guarda con otro nombre (`CoreDelivery.sendsChosenSummaries`): una versión anterior de TwinVault lo ve
+  apagado y no puede enviar lo que aquí se decidió no enviar.
 - El paquete 1.0 no cambia ni un byte. La copia de los casos 1.1 de Core está en
   `Tests/Fixtures/coos-communication-package-1.1/`.
 

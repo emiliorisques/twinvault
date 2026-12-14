@@ -24,7 +24,7 @@ struct CoreSummaryOnly: Equatable, Sendable {
             switch self {
             case .noticeMissing: "Para enviar el resumen, marca «Avisé de que se grababa». Si no avisaste, dala por buena sin enviar."
             case .noTranscript: "Sin transcripción revisada no se puede enviar a Company OS."
-            case .noSummary: "No hay resumen para Company OS. Genera el resumen o escríbelo en «Para Company OS»."
+            case .noSummary: "No hay resumen para Company OS. Pulsa «Generar resumen» o escribe una nota breve en la reunión."
             case .summaryDoesNotFit: "El resumen para Company OS no cabe: como máximo 6 líneas y 1200 caracteres."
             case .olderThanRetention: "Company OS no guarda reuniones de hace más de 3 años."
             }
@@ -60,7 +60,7 @@ struct CoreSummaryOnly: Equatable, Sendable {
             guard let notes = CoreSummaryDraft.fromNotes(meeting.notes) else { throw .summaryDoesNotFit }
             return CoreSummaryOnly(summary: notes.text, lineCount: notes.lineCount, origin: "owner", modelCode: nil, topics: [], tasks: [])
         }
-        let text = CoreSummaryLimits.normalized(CoreText.cleaned(draft.coreSummary, newline: true))
+        let text = CoreSummaryLimits.normalized(CoreText.cleaned(withoutTurnLabels(draft.coreSummary), newline: true))
         switch CoreSummaryLimits.violation(in: text) {
         case .empty: throw .noSummary
         case .some: throw .summaryDoesNotFit
@@ -84,7 +84,7 @@ struct CoreSummaryOnly: Equatable, Sendable {
             guard trimmed.hasPrefix("## ") else { continue }
             let plain = trimmed.dropFirst(3).filter { !"*_`#".contains($0) }
                 .replacing(/^\s*\d+[.)]\s*/, with: "")
-            var title = CoreText.cleaned(String(plain))
+            var title = CoreText.cleaned(withoutTurnLabels(String(plain)))
             while title.hasSuffix(":") || title.hasSuffix(".") { title.removeLast() }
             title = CoreText.cleaned(CoreText.prefix(title, scalars: CoreCommunicationContract.maxTopicLength))
             let key = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "es_ES"))
@@ -108,11 +108,27 @@ struct CoreSummaryOnly: Equatable, Sendable {
             let value = CoreText.cleaned(CoreText.prefix(CoreText.cleaned(text ?? ""), scalars: max))
             return value.isEmpty ? nil : value
         }
-        guard let what = short(commitment.what, CoreCommunicationContract.maxCommitmentLength) else { return nil }
-        // «micro-hablante-1» says nothing in Company OS and could be read as somebody.
-        let isLabel = commitment.owner.lowercased().firstMatch(of: /^(micro|llamada|hablante|speaker)([-\s]|$)/) != nil
-        return Task(what: what, owner: isLabel ? nil : short(commitment.owner, CoreCommunicationContract.maxDisplayNameLength),
+        guard let what = short(withoutTurnLabels(commitment.what), CoreCommunicationContract.maxCommitmentLength) else { return nil }
+        let owner = short(withoutTurnLabels(commitment.owner), CoreCommunicationContract.maxDisplayNameLength)
+        let nobody = owner?.lowercased().wholeMatch(of: /(alguien|sin indicar|micro|llamada|hablante|speaker)/) != nil
+        return Task(what: what, owner: nobody ? nil : owner,
                     due: short(commitment.due, CoreCommunicationContract.maxDueTextLength))
+    }
+
+    /// «micro-hablante-1», «llamada-speaker_2» or «el hablante 2» mean nothing outside this Mac and could be read as somebody:
+    /// «alguien» in the text. A label that already carries a confirmed name («micro-Ana García») keeps only the name.
+    static func withoutTurnLabels(_ text: String) -> String {
+        let label = #"(?:(?:micro|llamada)-)?(?:hablante|speaker)[-_ ]?\d+"#
+        var result = text
+        for (pattern, replacement) in [
+            (#"\s*[\[(]\s*(?:"# + label + #"|micro|llamada)\s*[\])](?=\s*\S|\s*$)(?<=\S)"#, ""),
+            (#"(?m)^(\s*)(?:(?:el|la)\s+)?\b"# + label + #"\b"#, "$1Alguien"),
+            (#"(?:\b(?:el|la)\s+)?\b"# + label + #"\b"#, "alguien"),
+            (#"\b(?:micro|llamada)-(?=\p{L})"#, ""),
+        ] {
+            result = result.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
+        }
+        return result
     }
 
     private static func modelCode(_ model: String) -> String? {

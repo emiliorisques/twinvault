@@ -950,7 +950,7 @@ enum CorePackageValidator {
         guard p.approval.authority == "coos-source-connection" else { throw CorePackageRejection(422, "approval_mismatch") }
         guard topics.isEmpty != categories.contains("topics") else { throw CorePackageRejection(422, "selection_mismatch") }
         // Python compares `casefold()`; folding case alone agrees on every title TwinVault can write.
-        guard Set(topics.map { $0.folding(options: .caseInsensitive, locale: nil) }).count == topics.count,
+        guard Set(topics.map { CoreText.pythonStrip($0).folding(options: .caseInsensitive, locale: nil) }).count == topics.count,
               !topics.contains(where: { CoreText.pythonStrip($0).isEmpty }) else { throw CorePackageRejection(422, "topics_invalid") }
         if pl.summary?.origin == "owner", pl.summary?.modelCode != nil { throw CorePackageRejection(422, "summary_invalid") }
         for c in pl.commitments {
@@ -1315,7 +1315,8 @@ enum CoreText {
             }
             scalars.append(scalar)
         }
-        return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Again: removing an invisible character may join a letter and its accent.
+        return String(scalars).precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Python's `str.strip()`.

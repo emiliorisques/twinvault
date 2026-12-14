@@ -98,7 +98,7 @@ final class CoreConnectionTests: XCTestCase {
             (.ownerEmail, { $0.ownerEmail = "nadie" }),
             (.connectionID, { $0.connectionID = "3737A589" }),
             (.key, { $0.key = "coos_ci.corta" }),
-            (.key, { $0.key = "" }),
+            (.keyMissing, { $0.key = "" }),
             (.pass, { $0.passSecret = "" }),
             (.pass, { $0.passID = "sin-sufijo" }),
         ]
@@ -178,7 +178,7 @@ final class CoreConnectionTests: XCTestCase {
         XCTAssertNil(CoreDeliverySettings.load(from: defaults).connectionID)
     }
 
-    func testReplacingTheConnectionForgetsTheOldSecrets() {
+    func testReplacingTheConnectionForgetsTheOldKeyAndKeepsCloudflaresPass() {
         let secrets = MemorySecrets(), model = filled(secrets), other = UUID()
         model.save()
         model.form.connectionID = other.uuidString
@@ -187,7 +187,10 @@ final class CoreConnectionTests: XCTestCase {
         XCTAssertEqual(secrets.key(for: other), key)
         XCTAssertNil(secrets.key(for: connection))
         XCTAssertNil(secrets.pass(for: connection))
-        XCTAssertFalse(model.hasPass, "the pass belonged to the other connection")
+        XCTAssertTrue(model.hasPass, "Cloudflare shows it only once, and it is not the connection's")
+        model.form.connectionID = UUID().uuidString
+        XCTAssertFalse(model.save())
+        XCTAssertEqual(model.problem, CoreConnectionModel.FormProblem.keyMissing.localizedDescription)
     }
 
     // MARK: The sender

@@ -821,7 +821,7 @@ struct MeetingApprovalBar: View {
                       systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
                 let hold = model.coreDeliveryHoldReason(for: meeting.id)
-                Text(Self.statusText(approval, hold: hold))
+                Text(Self.statusText(approval, hold: hold, sending: CoreDeliverySettings.load().isEnabled))
                     .font(.caption)
                     .foregroundStyle(Self.needsAttention(approval, hold: hold) ? .orange : .secondary)
                 if approval.recordingNotified == true {
@@ -835,6 +835,11 @@ struct MeetingApprovalBar: View {
                     }
                     .controlSize(.small)
                     .disabled(model.isDeletingMeeting(meeting.id))
+                }
+                if approval.canCancelSending {
+                    Button("No enviar") { Task { await model.cancelSendingToCore(meetingID: meeting.id) } }
+                        .controlSize(.small)
+                        .help("Sigue dada por buena y se queda en este Mac.")
                 }
                 if approval.canChooseSummary {
                     Button("Enviar el resumen…", systemImage: "paperplane") { showsSend = true }
@@ -860,9 +865,15 @@ struct MeetingApprovalBar: View {
         }
     }
 
-    static func statusText(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil) -> String {
+    static func statusText(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil, sending: Bool = true) -> String {
         guard approval.coreDelivery == .pending, approval.coreRejection == nil, approval.coreChoice != .summaryOnly else {
+            if !sending, hold == nil, approval.coreDelivery == .pending, approval.coreRejection == nil {
+                return "Elegida para enviar su resumen, pero el envío está apagado. Después de encenderlo, pulsa «Enviar también…» en «Company OS»"
+            }
             return coreDeliveryText(approval, hold: hold)
+        }
+        if approval.mayBeInCore == true {
+            return "Se queda en este Mac, pero puede que Company OS tenga una versión anterior. Compruébalo allí y, si no debe estar, retírala"
         }
         return approval.supersedesCorePublicationID == nil
             ? "Solo en este Mac: no se ha enviado a Company OS"

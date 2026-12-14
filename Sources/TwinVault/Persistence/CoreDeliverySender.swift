@@ -21,7 +21,8 @@ struct CoreDeliverySettings: Equatable, Sendable {
     // the notice per approval, with the checkbox that starts unticked (`MeetingApproval.recordingNotified`).
 
     enum Key {
-        static let enabled = "CoreDelivery.enabled"
+        // Its own name: a TwinVault from before the choice must never read it and send what was kept here.
+        static let enabled = "CoreDelivery.sendsChosenSummaries"
         static let intakeURL = "CoreDelivery.intakeURL"
         static let connectionID = "CoreDelivery.connectionID"
         static let ownerEmail = "CoreDelivery.ownerEmail"
@@ -399,7 +400,9 @@ struct CoreDeliverySender: Sendable {
         guard let active else { report.stop = .disabled; return report }
         let builder = CoreCommunicationPackageBuilder(identity: active.identity)
 
-        for candidate in Meeting.awaitingCoreDelivery(meetings) {
+        var queue = Meeting.awaitingCoreDelivery(meetings)[...]
+        var rebuilt: Set<UUID> = []
+        while let candidate = queue.popFirst() {
             if await skipping().contains(candidate.id) { continue }
             guard let meeting = await store.current(candidate.id),
                   case let .approved(approval) = meeting.approvalState, approval.coreDelivery == .pending,
@@ -515,6 +518,21 @@ struct CoreDeliverySender: Sendable {
                     report.stop = .clientDefect(code: code)
                     return report
                 case .configuration:
+                    if Self.refusesTheIdentity(code) {
+                        // Core kept nothing of it: the package was frozen with an address or a connection that are not (or no
+                        // longer) right. Forget it, so it is prepared again with those saved now; once in this drain.
+                        do {
+                            _ = try await store.updateDelivery(meeting.id, expected: identity) {
+                                guard $0.coreDelivery == .pending, $0.corePackage == sealed else { return false }
+                                $0.corePackage = nil
+                                return true
+                            }
+                        } catch { report.stop = .saveFailed; return report }
+                        if approval.corePackage != nil, rebuilt.insert(meeting.id).inserted {
+                            queue = [candidate] + queue
+                            continue
+                        }
+                    }
                     report.stop = status == 401 ? .invalidCredentials : .configuration(code: code)
                     return report
                 }
@@ -525,6 +543,9 @@ struct CoreDeliverySender: Sendable {
         }
         return report
     }
+
+    /// Refusals about who sends, not about the meeting: they change when the owner corrects the connection.
+    static func refusesTheIdentity(_ code: String) -> Bool { ["owner_not_participant", "approval_mismatch"].contains(code) }
 
     struct CorePackageProblem: Error, Sendable {
         let status: Int

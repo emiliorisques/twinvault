@@ -10,7 +10,6 @@ struct SummaryOnlySheet: View {
     let approved: Bool
     /// D2: off by default, ticked by the owner each time; stored with the approval.
     @State private var recordingNotified = false
-    @State private var isWorking = false
 
     var body: some View {
         let content = Result { () throws(CoreSummaryOnly.Issue) in try CoreSummaryOnly.content(of: meeting) }
@@ -18,13 +17,17 @@ struct SummaryOnlySheet: View {
             Text("Solo el resumen").font(.title2.weight(.semibold))
             switch content {
             case let .success(summary):
-                Text("Esto es todo lo que recibe Company OS. El acta, la transcripción, las citas y el audio se quedan en este Mac.")
+                Text("Esto es lo que recibe Company OS, con tu correo y unos datos técnicos (idioma, modelo usado y avisos). El acta, la transcripción, las citas y el audio se quedan en este Mac.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 ScrollView { preview(summary).frame(maxWidth: .infinity, alignment: .leading) }
                     .frame(minHeight: 160, maxHeight: 360)
+                if meeting.isSummaryOutdated {
+                    Text("Este resumen es de la transcripción anterior. Genera otro antes de enviarlo si algo importante cambió.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 if !CoreDeliverySettings.load().isEnabled {
-                    Text("El envío a Company OS está apagado: quedará en espera hasta que lo enciendas en «Company OS».")
+                    Text("El envío a Company OS está apagado: no sale nada ahora. Después de encenderlo en «Company OS», pulsa allí «Enviar también…».")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Toggle("Avisé de que se grababa", isOn: $recordingNotified).toggleStyle(.checkbox)
@@ -39,7 +42,7 @@ struct SummaryOnlySheet: View {
                 Button("Cancelar", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(approved ? "Enviar el resumen" : "Dar por buena y enviar") { send() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!recordingNotified || isWorking || (try? content.get()) == nil)
+                    .disabled(!recordingNotified || (try? content.get()) == nil)
             }
         }
         .padding(20)
@@ -69,22 +72,22 @@ struct SummaryOnlySheet: View {
         "· " + (task.owner.map { "\($0): " } ?? "") + task.what + (task.due.map { " (\($0))" } ?? "")
     }
 
-    /// The same addresses the package carries (`CoreCommunicationPackageBuilder.participants`), besides the owner's.
-    static func attendees(_ meeting: Meeting) -> [String] {
-        let emails = AttendeeEmail.normalized(meeting.attendeeEmails).filter(CoreText.isContractEmail)
-            .prefix(CoreCommunicationContract.maxParticipants - 1)
+    /// The addresses the package carries, besides the owner's.
+    static func attendees(_ meeting: Meeting, owner: String? = CoreDeliverySettings.load().ownerEmail) -> [String] {
+        let emails = CoreCommunicationPackageBuilder.participants(meeting: meeting, ownerEmail: owner?.lowercased() ?? "")
+            .filter { $0.role == "attendee" }.compactMap(\.email)
         return emails.isEmpty ? ["Solo tú: la reunión no tiene correos de asistentes."] : Array(emails)
     }
 
     private func send() {
-        isWorking = true
         Task {
             if approved {
                 await model.sendSummaryToCore(meetingID: meeting.id, recordingNotified: recordingNotified)
             } else {
                 await model.approveMeeting(meetingID: meeting.id, recordingNotified: recordingNotified, coreChoice: .summaryOnly)
             }
-            dismiss()
         }
+        // The result, or what is missing, shows on the meeting: sending may take a while without network.
+        dismiss()
     }
 }

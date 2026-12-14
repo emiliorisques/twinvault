@@ -236,6 +236,88 @@ final class CoreSummaryOnlyTests: XCTestCase {
         let meeting = meeting()
         let content = try CoreSummaryOnly.content(of: meeting, now: now)
         XCTAssertEqual(content.tasks.map(SummaryOnlySheet.taskText), ["· Laura: Enviar el precio (el viernes)", "· Reservar sala"])
-        XCTAssertEqual(SummaryOnlySheet.attendees(meeting), ["ana@cliente-tv.test"])
+        XCTAssertEqual(SummaryOnlySheet.attendees(meeting, owner: identity.ownerEmail), ["ana@cliente-tv.test"])
+        var crowded = meeting
+        crowded.attendeeEmails = [identity.ownerEmail] + (0..<60).map { String(format: "p%02d@cliente-tv.test", $0) }
+        XCTAssertEqual(SummaryOnlySheet.attendees(crowded, owner: identity.ownerEmail),
+                       CoreCommunicationPackageBuilder.participants(meeting: crowded, ownerEmail: identity.ownerEmail).dropFirst().compactMap(\.email))
+    }
+
+    // MARK: Found in review
+
+    func testTurnLabelsNeverLeaveTheMac() throws {
+        for (text, clean) in [
+            ("micro-hablante-1 propone el piloto", "Alguien propone el piloto"), ("Llamar a llamada-hablante-2.", "Llamar a alguien."),
+            ("Ana (micro-hablante-1)", "Ana"), ("lo dijo el hablante 2", "lo dijo alguien"), ("micro-Ana García", "Ana García"),
+            ("La videollamada-demo del micrófono", "La videollamada-demo del micrófono"), ("Una.\nspeaker_01 sigue", "Una.\nAlguien sigue"),
+        ] { XCTAssertEqual(CoreSummaryOnly.withoutTurnLabels(text), clean) }
+        let content = try CoreSummaryOnly.content(of: meeting(
+            core: "micro-hablante-1 propone.", minutes: "## Dudas de micro-hablante-2",
+            commitments: ["[micro-hablante-1]", "el hablante 2", "speaker_01", "Sin indicar", "micro", "Ana (micro-hablante-1)"]
+                .map { ($0, "Llamar a llamada-hablante-2", nil) }
+        ), now: now)
+        XCTAssertEqual(content.summary, "Alguien propone.")
+        XCTAssertEqual(content.topics, ["Dudas de alguien"])
+        XCTAssertEqual(content.tasks.map(\.owner), [nil, nil, nil, nil, nil, "Ana"])
+        XCTAssertEqual(Set(content.tasks.map(\.what)), ["Llamar a alguien"])
+    }
+
+    func testAnInvisibleCharacterBeforeAnAccentStillMakesAValidPackage() throws {
+        var meeting = meeting(core: "Cafe\u{200B}\u{301} con Laura")
+        try meeting.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        XCTAssertNoThrow(try CorePackageValidator.validate(body: package(meeting).sealed().body))
+    }
+
+    @MainActor
+    func testKeepingItAfterAnAttemptDoesNotSayItWasNeverSent() throws {
+        var meeting = meeting()
+        try meeting.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        let sealed = try package(meeting).sealed()
+        meeting.approval?.corePackage = sealed   // left the Mac; the receipt was never saved
+        XCTAssertFalse(try XCTUnwrap(meeting.approval).canCancelSending)
+        meeting.summaryDraft?.coreSummary = "Otro resumen."
+        try meeting.approve(at: now.addingTimeInterval(5), coreChoice: .keepLocal)
+        XCTAssertTrue(MeetingApprovalBar.statusText(try XCTUnwrap(meeting.approval)).contains("puede que Company OS"))
+    }
+
+    @MainActor
+    func testAWaitingMeetingCanStillBeKept() throws {
+        var meeting = meeting()
+        try meeting.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        XCTAssertTrue(MeetingApprovalBar.statusText(try XCTUnwrap(meeting.approval), sending: false).contains("apagado"))
+        try meeting.cancelSending(at: now.addingTimeInterval(1))
+        XCTAssertTrue(meeting.isApproved)
+        XCTAssertTrue(Meeting.awaitingCoreDelivery([meeting]).isEmpty)
+        XCTAssertTrue(MeetingApprovalBar.statusText(try XCTUnwrap(meeting.approval)).contains("no se ha enviado"))
+    }
+
+    func testCorrectingTheOwnersAddressUnblocksTheQueue() async throws {
+        let server = try FakeCoreServer()
+        defer { server.stop() }
+        var settings = CoreDeliverySettings()
+        settings.isEnabled = true
+        settings.intakeURL = server.url
+        settings.connectionID = identity.connectionID
+        settings.installationID = identity.installationID
+        settings.ownerEmail = "equivocado@synthetic-tv.test"
+        var first = meeting(daysAgo: 2), second = meeting()
+        try first.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        try second.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        let store = SavedMeetings(), later = now.addingTimeInterval(2)
+        await store.putIfMissing([first, second])
+        func drain() async -> CoreDeliverySender.Report {
+            var sender = CoreDeliverySender(settings: settings, keys: MemoryKeyStore(keys: [identity.connectionID: CoreDeliverySenderTests.token]),
+                                            transport: URLSessionCoreIntakeTransport())
+            sender.now = { later }
+            return await sender.drain([first, second], store: store)
+        }
+        server.enqueue({ _ in FakeCoreServer.problem(422, "owner_not_participant") })
+        let refused = await drain()
+        XCTAssertEqual(refused.stop, .configuration(code: "owner_not_participant"))
+        let waiting = await store.meeting(first.id)
+        XCTAssertNil(waiting?.approval?.corePackage)
+        settings.ownerEmail = identity.ownerEmail
+        let sent = await drain()
+        XCTAssertEqual(sent.sent, [first.id, second.id])
     }
 }

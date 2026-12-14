@@ -1966,6 +1966,16 @@ final class AppModel {
         await sendApprovedMeetingsToCore()
     }
 
+    /// «No enviar» on a meeting that was waiting to be sent.
+    func cancelSendingToCore(meetingID: UUID) async {
+        do {
+            try await updateMeeting(meetingID) { try $0.cancelSending() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        await load()
+    }
+
     /// How the last attempt to send to Core ended (nil: the sender is off or has not run).
     private(set) var coreDeliveryStop: CoreDeliverySender.StopReason?
 
