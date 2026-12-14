@@ -73,18 +73,18 @@ struct CoreConnectionView: View {
     private var sendingCard: some View {
         HomeCard(title: "2 · Envío", trailing: connection.isSending ? "Encendido" : "Apagado") {
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Enviar las reuniones que dé por buenas a partir de ahora", isOn: Binding(
+                Toggle("Enviar el resumen de las reuniones que yo elija", isOn: Binding(
                     get: { connection.isSending },
                     set: { on in
                         if on { Task { await connection.switchOn() } } else { connection.switchOff() }
                     }
                 ))
                 .disabled(connection.isChecking)
-                Text("Al encenderlo se comprueba antes la conexión. Solo sale lo que marques con «Dar por buena».")
+                Text("Al encenderlo se comprueba antes la conexión. Solo sale el resumen de las reuniones en las que elijas enviarlo.")
                     .font(.caption).foregroundStyle(.secondary)
                 if earlier > 0 {
                     HStack {
-                        Text("\(earlier) dadas por buenas antes de encenderlo no se envían solas.").foregroundStyle(.secondary)
+                        Text("\(earlier) elegidas antes de encenderlo no se envían solas.").foregroundStyle(.secondary)
                         Button("Enviar también…") { asksForEarlier = true }.controlSize(.small)
                     }
                 }
