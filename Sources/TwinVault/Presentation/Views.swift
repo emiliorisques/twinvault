@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 enum AppNavigationRoute: Hashable {
     case home
     case calendarSettings
+    case companyOS
     case templates
     case meeting(UUID)
     case person(UUID)
@@ -63,6 +64,8 @@ struct MeetingsListView: View {
             HomeView(testIDs: testMeetingIDs, reviewedIDs: $reviewedIDs) { selection = $0 }
         case .calendarSettings:
             CalendarSettingsView()
+        case .companyOS:
+            CoreConnectionView()
         case .templates:
             TemplatesView()
         case let .meeting(id):
@@ -101,6 +104,9 @@ struct MeetingsListView: View {
                         }
                         NavigationLink(value: AppNavigationRoute.calendarSettings) {
                             Label("Calendario de trabajo", systemImage: "calendar")
+                        }
+                        NavigationLink(value: AppNavigationRoute.companyOS) {
+                            Label("Company OS", systemImage: "arrow.up.forward.app")
                         }
                         NavigationLink(value: AppNavigationRoute.templates) {
                             Label("Plantillas", systemImage: "checklist")
@@ -866,6 +872,8 @@ struct MeetingApprovalBar: View {
                 return "Retenida: no se enviará a Company OS mientras quede por limpiar un borrado anterior de esta reunión. Revisa «Borrado incompleto» en Inicio"
             case .unreadableCleanupRecord:
                 return "Retenida: no se enviará a Company OS mientras no se pueda leer el registro de limpieza de reuniones borradas. Revisa «Borrado incompleto» en Inicio"
+            case .approvedBeforeSwitchOn:
+                return "No se envía sola: la diste por buena antes de encender el envío. Puedes enviarla desde «Company OS»"
             case nil:
                 break
             }
@@ -879,7 +887,7 @@ struct MeetingApprovalBar: View {
     }
 
     static func needsAttention(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil) -> Bool {
-        (approval.coreDelivery == .pending && hold != nil) || approval.coreDelivery == .rejected || approval.coreDelivery == .reconcile || approval.coreRejection != nil
+        (approval.coreDelivery == .pending && hold != nil && hold != .approvedBeforeSwitchOn) || approval.coreDelivery == .rejected || approval.coreDelivery == .reconcile || approval.coreRejection != nil
     }
 
     /// Same rule as `AppModel.retryCoreDelivery` (`MeetingApproval.canSendToCoreAgain`).

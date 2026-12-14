@@ -14,6 +14,9 @@ struct CoreDeliverySettings: Equatable, Sendable {
     var ownerEmail: String?
     /// Opaque, created once per installation (Core pins it to the connection on the first package).
     var installationID: String?
+    /// Set when the owner switches sending on: meetings approved before that moment wait until
+    /// they ask for them too, so switching it on never sends a backlog by surprise.
+    var sendsApprovedSince: Date?
     // No global «recording notice always given» setting (decided 11 Dec 2026): the owner confirms
     // the notice per approval, with the checkbox that starts unticked (`MeetingApproval.recordingNotified`).
 
@@ -23,6 +26,7 @@ struct CoreDeliverySettings: Equatable, Sendable {
         static let connectionID = "CoreDelivery.connectionID"
         static let ownerEmail = "CoreDelivery.ownerEmail"
         static let installationID = "CoreDelivery.installationID"
+        static let sendsApprovedSince = "CoreDelivery.sendsApprovedSince"
     }
 
     static func load(from defaults: UserDefaults = .standard) -> CoreDeliverySettings {
@@ -31,7 +35,8 @@ struct CoreDeliverySettings: Equatable, Sendable {
             intakeURL: defaults.string(forKey: Key.intakeURL).flatMap(URL.init(string:)),
             connectionID: defaults.string(forKey: Key.connectionID).flatMap(UUID.init(uuidString:)),
             ownerEmail: defaults.string(forKey: Key.ownerEmail),
-            installationID: defaults.string(forKey: Key.installationID)
+            installationID: defaults.string(forKey: Key.installationID),
+            sendsApprovedSince: defaults.object(forKey: Key.sendsApprovedSince) as? Date
         )
     }
 
@@ -71,9 +76,8 @@ enum CoreIntakeKeyFormat {
 }
 
 /// Generic password, service `com.twinvault.app.core-intake`, account = the connection id.
-/// Emilio stores it once (Keychain Access, or `security add-generic-password` with `-w` and no
-/// value so it is asked for, never typed on the command line). TwinVault never writes it to a
-/// file, a log or the meeting database.
+/// The owner pastes it once in TwinVault's «Company OS» page, which saves it here
+/// (`CoreConnectionStore.swift`). TwinVault never writes it to a file, a log or the meeting database.
 struct CoreIntakeKeychain: CoreIntakeKeyStoring {
     static let service = "com.twinvault.app.core-intake"
 
@@ -247,6 +251,8 @@ struct CoreDeliveryHold: Equatable, Sendable {
 enum CoreDeliveryHoldReason: Equatable, Sendable {
     case pendingCleanup
     case unreadableCleanupRecord
+    /// Approved before the owner switched sending on (`CoreDeliverySettings.sendsApprovedSince`).
+    case approvedBeforeSwitchOn
 }
 
 /// The app's store: the repository's atomic update, never for a meeting being deleted (a row
@@ -347,6 +353,8 @@ struct CoreDeliverySender: Sendable {
     let settings: CoreDeliverySettings
     let keys: any CoreIntakeKeyStoring
     let transport: any CoreIntakeTransport
+    /// Cloudflare's pass, when the route needs one; without it the headers are simply not sent.
+    var passes: (any CoreAccessPassStoring)?
     var retry = Retry()
     var sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     var now: @Sendable () -> Date = { Date() }
@@ -355,7 +363,18 @@ struct CoreDeliverySender: Sendable {
     struct Active {
         let url: URL
         let token: String
+        var pass: CoreAccessPass?
         let identity: CorePackageIdentity
+
+        /// Credentials of every request: Core's key and, if there is one, Cloudflare's pass.
+        var credentialHeaders: [String: String] {
+            var headers = ["Authorization": "Bearer " + token]
+            if let pass {
+                headers["CF-Access-Client-Id"] = pass.clientID
+                headers["CF-Access-Client-Secret"] = pass.clientSecret
+            }
+            return headers
+        }
     }
 
     var active: Active? {
@@ -364,7 +383,7 @@ struct CoreDeliverySender: Sendable {
               let owner = settings.ownerEmail?.lowercased(), CoreText.isContractEmail(owner),
               let installation = settings.installationID, Patterns.installation.matches(installation),
               let token = keys.key(for: connection), CoreIntakeKeyFormat.isValid(token) else { return nil }
-        return Active(url: url, token: token,
+        return Active(url: url, token: token, pass: passes?.pass(for: connection).flatMap { $0.isValid ? $0 : nil },
                       identity: CorePackageIdentity(connectionID: connection, installationID: installation, ownerEmail: owner))
     }
 
@@ -384,6 +403,7 @@ struct CoreDeliverySender: Sendable {
             if await skipping().contains(candidate.id) { continue }
             guard let meeting = await store.current(candidate.id),
                   case let .approved(approval) = meeting.approvalState, approval.coreDelivery == .pending else { continue }
+            if let since = settings.sendsApprovedSince, approval.approvedAt < since { continue }
             let identity = approval.coreIdentity
 
             // 1. Freeze the package (once) and save it before anything leaves the Mac.
@@ -556,12 +576,11 @@ struct CoreDeliverySender: Sendable {
     func send(
         _ sealed: CoreSealedPackage, to active: Active, check: @Sendable () async -> SendCheck = { .sendable }
     ) async -> Outcome {
-        let headers = [
-            "Authorization": "Bearer " + active.token,
+        let headers = active.credentialHeaders.merging([
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Idempotency-Key": sealed.idempotencyKey,
-        ]
+        ]) { _, new in new }
         for attempt in 1...max(1, retry.maxAttempts) {
             switch await check() {
             case .sendable: break

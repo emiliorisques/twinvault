@@ -1967,7 +1967,9 @@ final class AppModel {
         var settings = CoreDeliverySettings.load()
         guard settings.isEnabled else { return }
         settings.installationID = CoreDeliverySettings.installationID()
-        let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport())
+        let sender = CoreDeliverySender(settings: settings, keys: CoreIntakeKeychain(), transport: URLSessionCoreIntakeTransport(),
+                                        passes: CoreIntakeKeychain())
+        let connection = settings.connectionID, address = settings.intakeURL
         let all = (try? await repository.meetings()) ?? meetings
         let allIDs = Set(all.map(\.id))
         // A meeting being deleted, deleted, with a durable deletion plan (prepared, committed or
@@ -1977,6 +1979,9 @@ final class AppModel {
         let cleanup = pendingFileCleanup
         let hold: @Sendable () async -> CoreDeliveryHold = { await self.coreDeliveryHold(cleanup) }
         let skipping: @Sendable () async -> Set<UUID> = {
+            // Switched off, or the connection changed, while this drain waits: nothing more leaves.
+            let latest = CoreDeliverySettings.load()
+            guard latest.isEnabled, latest.connectionID == connection, latest.intakeURL == address else { return allIDs }
             let current = await hold()
             return current.all ? allIDs : current.meetingIDs
         }
@@ -1996,7 +2001,13 @@ final class AppModel {
     /// The part of `CoreDeliveryHold` that lasts (a deletion plan or an unreadable record).
     func coreDeliveryHoldReason(for meetingID: UUID) -> CoreDeliveryHoldReason? {
         if pendingFileCleanupUnreadable { return .unreadableCleanupRecord }
-        return meetingIDsWithDeletionPlan.contains(meetingID) ? .pendingCleanup : nil
+        if meetingIDsWithDeletionPlan.contains(meetingID) { return .pendingCleanup }
+        let settings = CoreDeliverySettings.load()
+        if settings.isEnabled, let since = settings.sendsApprovedSince,
+           let approval = meetings.first(where: { $0.id == meetingID })?.approval, approval.approvedAt < since {
+            return .approvedBeforeSwitchOn
+        }
+        return nil
     }
 
     /// What the Core sender must leave alone now: deletions in flight, done or with cancelled work
