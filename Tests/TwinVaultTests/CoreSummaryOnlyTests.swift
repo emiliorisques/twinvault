@@ -282,6 +282,24 @@ final class CoreSummaryOnlyTests: XCTestCase {
         XCTAssertTrue(MeetingApprovalBar.statusText(try XCTUnwrap(meeting.approval)).contains("puede que Company OS"))
     }
 
+    /// Given for good with the build before R15: no choice saved, a package prepared, its answer lost.
+    @MainActor
+    func testAnOlderApprovalWithAPackageDoesNotSayItWasNeverSent() throws {
+        var meeting = meeting()
+        var other = meeting
+        try other.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        let sealed = try package(other).sealed()
+        try meeting.approve(at: now)
+        let untouched = try XCTUnwrap(meeting.approval)
+        XCTAssertNil(untouched.coreChoice)
+        XCTAssertTrue(MeetingApprovalBar.statusText(untouched).contains("no se ha enviado"))
+        meeting.approval?.corePackage = sealed
+        let pending = try XCTUnwrap(meeting.approval)
+        XCTAssertNil(pending.mayBeInCore)
+        XCTAssertFalse(MeetingApprovalBar.statusText(pending).contains("no se ha enviado"))
+        XCTAssertTrue(MeetingApprovalBar.statusText(pending).contains("puede que Company OS"))
+    }
+
     @MainActor
     func testAWaitingMeetingCanStillBeKept() throws {
         var meeting = meeting()

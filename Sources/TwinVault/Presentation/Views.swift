@@ -872,7 +872,10 @@ struct MeetingApprovalBar: View {
             }
             return coreDeliveryText(approval, hold: hold)
         }
-        if approval.mayBeInCore == true {
+        if approval.corePackage != nil {
+            return "Se preparó su envío y no se guardó la respuesta: puede que Company OS ya la tenga. Compruébalo allí y, si no debe estar, retírala"
+        }
+        if approval.leavesDoubtInCore {
             return "Se queda en este Mac, pero puede que Company OS tenga una versión anterior. Compruébalo allí y, si no debe estar, retírala"
         }
         return approval.supersedesCorePublicationID == nil
