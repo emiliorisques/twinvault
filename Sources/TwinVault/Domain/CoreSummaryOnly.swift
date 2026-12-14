@@ -60,7 +60,8 @@ struct CoreSummaryOnly: Equatable, Sendable {
             guard let notes = CoreSummaryDraft.fromNotes(meeting.notes) else { throw .summaryDoesNotFit }
             return CoreSummaryOnly(summary: notes.text, lineCount: notes.lineCount, origin: "owner", modelCode: nil, topics: [], tasks: [])
         }
-        let text = CoreSummaryLimits.normalized(CoreText.cleaned(withoutTurnLabels(draft.coreSummary), newline: true))
+        let names = voiceNames(meeting, draft)
+        let text = CoreSummaryLimits.normalized(CoreText.cleaned(withoutTurnLabels(draft.coreSummary, names: names), newline: true))
         switch CoreSummaryLimits.violation(in: text) {
         case .empty: throw .noSummary
         case .some: throw .summaryDoesNotFit
@@ -70,13 +71,13 @@ struct CoreSummaryOnly: Equatable, Sendable {
             summary: text, lineCount: CoreSummaryLimits.lines(of: text).count,
             origin: draft.editedByOwner ? "local_model_edited" : "local_model",
             modelCode: modelCode(draft.generatedBy.model),
-            topics: topics(inMinutes: draft.minutes),
-            tasks: draft.commitments.prefix(CoreCommunicationContract.maxCommitments).compactMap(task)
+            topics: topics(inMinutes: draft.minutes, names: names),
+            tasks: draft.commitments.prefix(CoreCommunicationContract.maxCommitments).compactMap { task($0, names: names) }
         )
     }
 
     /// The section titles («## …») of the minutes the owner reads, without the ones every minutes has.
-    static func topics(inMinutes minutes: String) -> [String] {
+    static func topics(inMinutes minutes: String, names: [String] = []) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
         for line in minutes.split(whereSeparator: \.isNewline) {
@@ -84,7 +85,7 @@ struct CoreSummaryOnly: Equatable, Sendable {
             guard trimmed.hasPrefix("## ") else { continue }
             let plain = trimmed.dropFirst(3).filter { !"*_`#".contains($0) }
                 .replacing(/^\s*\d+[.)]\s*/, with: "")
-            var title = CoreText.cleaned(withoutTurnLabels(String(plain)))
+            var title = CoreText.cleaned(withoutTurnLabels(String(plain), names: names))
             while title.hasSuffix(":") || title.hasSuffix(".") { title.removeLast() }
             title = CoreText.cleaned(CoreText.prefix(title, scalars: CoreCommunicationContract.maxTopicLength))
             let key = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "es_ES"))
@@ -103,32 +104,48 @@ struct CoreSummaryOnly: Equatable, Sendable {
         "datos de la reunion", "antecedentes", "preguntas abiertas",
     ]
 
-    private static func task(_ commitment: MeetingSummaryCommitment) -> Task? {
+    private static func task(_ commitment: MeetingSummaryCommitment, names: [String]) -> Task? {
         func short(_ text: String?, _ max: Int) -> String? {
             let value = CoreText.cleaned(CoreText.prefix(CoreText.cleaned(text ?? ""), scalars: max))
             return value.isEmpty ? nil : value
         }
-        guard let what = short(withoutTurnLabels(commitment.what), CoreCommunicationContract.maxCommitmentLength) else { return nil }
-        let owner = short(withoutTurnLabels(commitment.owner), CoreCommunicationContract.maxDisplayNameLength)
+        guard let what = short(withoutTurnLabels(commitment.what, names: names), CoreCommunicationContract.maxCommitmentLength) else { return nil }
+        let owner = short(withoutChannel(withoutTurnLabels(commitment.owner)), CoreCommunicationContract.maxDisplayNameLength)
         let nobody = owner?.lowercased().wholeMatch(of: /(alguien|sin indicar|micro|llamada|hablante|speaker)/) != nil
         return Task(what: what, owner: nobody ? nil : owner,
-                    due: short(commitment.due, CoreCommunicationContract.maxDueTextLength))
+                    due: short(commitment.due.map { withoutTurnLabels($0, names: names) }, CoreCommunicationContract.maxDueTextLength))
     }
 
     /// «micro-hablante-1», «llamada-speaker_2» or «el hablante 2» mean nothing outside this Mac and could be read as somebody:
-    /// «alguien» in the text. A label that already carries a confirmed name («micro-Ana García») keeps only the name.
-    static func withoutTurnLabels(_ text: String) -> String {
+    /// «alguien» in the text. A label that carries one of `names` («micro-Ana García») keeps only the name; any other word
+    /// after «micro-» («micro-pagos») is the owner's text and stays.
+    static func withoutTurnLabels(_ text: String, names: [String] = []) -> String {
         let label = #"(?:(?:micro|llamada)-)?(?:hablante|speaker)[-_ ]?\d+"#
         var result = text
+        let named = names.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
         for (pattern, replacement) in [
             (#"\s*[\[(]\s*(?:"# + label + #"|micro|llamada)\s*[\])](?=\s*\S|\s*$)(?<=\S)"#, ""),
+            (#"\bal\s+"# + label + #"\b"#, "a alguien"),
+            (#"\bdel\s+"# + label + #"\b"#, "de alguien"),
             (#"(?m)^(\s*)(?:(?:el|la)\s+)?\b"# + label + #"\b"#, "$1Alguien"),
             (#"(?:\b(?:el|la)\s+)?\b"# + label + #"\b"#, "alguien"),
-            (#"\b(?:micro|llamada)-(?=\p{L})"#, ""),
-        ] {
+            (#"\b(?:micro|llamada)-(?=(?:"# + named + #")\b)"#, ""),
+        ] where !(names.isEmpty && pattern.contains("(?=(?:)")) {
             result = result.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
         }
         return result
+    }
+
+    /// Who does a task is one person, so there the channel is always a label.
+    private static func withoutChannel(_ owner: String) -> String {
+        owner.replacingOccurrences(of: #"^\s*(?:micro|llamada)-(?=\p{L})"#, with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// The names the model may have read after «micro-» or «llamada-» in this meeting.
+    private static func voiceNames(_ meeting: Meeting, _ draft: MeetingSummaryDraft) -> [String] {
+        (meeting.speakerLabels.map(\.displayName)
+            + draft.commitments.map(\.owner).filter { $0.hasPrefix("micro-") || $0.hasPrefix("llamada-") }.map(withoutChannel))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 
     private static func modelCode(_ model: String) -> String? {

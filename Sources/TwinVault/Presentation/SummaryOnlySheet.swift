@@ -10,6 +10,8 @@ struct SummaryOnlySheet: View {
     let approved: Bool
     /// D2: off by default, ticked by the owner each time; stored with the approval.
     @State private var recordingNotified = false
+    /// One click, one sending, also while the sheet closes.
+    @State private var sent = false
 
     var body: some View {
         let content = Result { () throws(CoreSummaryOnly.Issue) in try CoreSummaryOnly.content(of: meeting) }
@@ -42,7 +44,7 @@ struct SummaryOnlySheet: View {
                 Button("Cancelar", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(approved ? "Enviar el resumen" : "Dar por buena y enviar") { send() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!recordingNotified || (try? content.get()) == nil)
+                    .disabled(sent || !recordingNotified || (try? content.get()) == nil)
             }
         }
         .padding(20)
@@ -80,6 +82,8 @@ struct SummaryOnlySheet: View {
     }
 
     private func send() {
+        guard !sent else { return }
+        sent = true
         Task {
             if approved {
                 await model.sendSummaryToCore(meetingID: meeting.id, recordingNotified: recordingNotified)

@@ -249,8 +249,10 @@ final class CoreSummaryOnlyTests: XCTestCase {
         for (text, clean) in [
             ("micro-hablante-1 propone el piloto", "Alguien propone el piloto"), ("Llamar a llamada-hablante-2.", "Llamar a alguien."),
             ("Ana (micro-hablante-1)", "Ana"), ("lo dijo el hablante 2", "lo dijo alguien"), ("micro-Ana García", "Ana García"),
+            ("Pedir al hablante 2 la copia del micro-hablante-1", "Pedir a alguien la copia de alguien"),
+            ("Migrar a micro-servicios, micro-pagos y Micro-USB", "Migrar a micro-servicios, micro-pagos y Micro-USB"),
             ("La videollamada-demo del micrófono", "La videollamada-demo del micrófono"), ("Una.\nspeaker_01 sigue", "Una.\nAlguien sigue"),
-        ] { XCTAssertEqual(CoreSummaryOnly.withoutTurnLabels(text), clean) }
+        ] { XCTAssertEqual(CoreSummaryOnly.withoutTurnLabels(text, names: ["Ana García"]), clean) }
         let content = try CoreSummaryOnly.content(of: meeting(
             core: "micro-hablante-1 propone.", minutes: "## Dudas de micro-hablante-2",
             commitments: ["[micro-hablante-1]", "el hablante 2", "speaker_01", "Sin indicar", "micro", "Ana (micro-hablante-1)"]
@@ -319,5 +321,35 @@ final class CoreSummaryOnlyTests: XCTestCase {
         settings.ownerEmail = identity.ownerEmail
         let sent = await drain()
         XCTAssertEqual(sent.sent, [first.id, second.id])
+    }
+
+    /// The other connection may have kept it and only the receipt was lost: Core compares the connection first.
+    func testARefusalAfterChangingTheConnectionKeepsTheDoubt() async throws {
+        let server = try FakeCoreServer()
+        defer { server.stop() }
+        var settings = CoreDeliverySettings()
+        settings.isEnabled = true
+        settings.intakeURL = server.url
+        settings.connectionID = identity.connectionID
+        settings.installationID = identity.installationID
+        settings.ownerEmail = identity.ownerEmail
+        var meeting = meeting()
+        try meeting.approve(at: now, recordingNotified: true, coreChoice: .summaryOnly)
+        let frozen = try package(meeting).sealed()
+        meeting.approval?.corePackage = frozen
+        let store = SavedMeetings(), later = now.addingTimeInterval(2)
+        await store.putIfMissing([meeting])
+        var sender = CoreDeliverySender(settings: settings, keys: MemoryKeyStore(keys: [identity.connectionID: CoreDeliverySenderTests.token]),
+                                        transport: URLSessionCoreIntakeTransport())
+        sender.now = { later }
+        for _ in 0..<2 { server.enqueue({ _ in FakeCoreServer.problem(422, "approval_mismatch") }) }
+        let report = await sender.drain([meeting], store: store)
+        XCTAssertEqual(report.stop, .configuration(code: "approval_mismatch"))
+        let stored = await store.meeting(meeting.id)
+        var kept = try XCTUnwrap(stored)
+        XCTAssertNil(kept.approval?.corePackage)
+        try kept.cancelSending(at: later)
+        let text = await MeetingApprovalBar.statusText(try XCTUnwrap(kept.approval))
+        XCTAssertTrue(text.contains("puede que Company OS"), text)
     }
 }

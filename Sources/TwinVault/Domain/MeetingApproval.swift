@@ -90,7 +90,7 @@ struct MeetingApproval: Codable, Equatable, Sendable {
 
     /// An earlier approval of this meeting may have reached Core without its receipt being saved here: the app must not
     /// say it was never sent. Nil when there is no such doubt.
-    let mayBeInCore: Bool?
+    var mayBeInCore: Bool?
 
     /// «No enviar» on a meeting waiting to be sent: possible while no package was prepared for it.
     var canCancelSending: Bool { coreDelivery == .pending && corePackage == nil && coreChoice == .summaryOnly }
@@ -136,11 +136,15 @@ enum MeetingApprovalError: Error, Equatable, LocalizedError {
     case summaryNotSignable(MeetingSummaryIssue)
     /// «Solo el resumen» was chosen and there is something missing to send it.
     case summaryNotSendable(CoreSummaryOnly.Issue)
+    /// «No enviar» came when the package was already prepared.
+    case alreadySending
 
     var errorDescription: String? {
         switch self {
         case .notApprovable:
             "Esta reunión no se puede dar por buena todavía."
+        case .alreadySending:
+            "Ya no se puede parar: el envío a Company OS estaba preparado."
         case let .transcriptNotCertifiable(_, reason):
             "No se ha dado por buena: la transcripción no se puede certificar. \(reason.localizedDescription)"
         case .attestationNotIntact:
@@ -318,7 +322,7 @@ extension Meeting {
 
     /// «No enviar» on a meeting that was waiting: the same approval, kept on this Mac.
     mutating func cancelSending(at date: Date = .now) throws {
-        guard case let .approved(current) = approvalState, current.canCancelSending else { throw MeetingApprovalError.notApprovable }
+        guard case let .approved(current) = approvalState, current.canCancelSending else { throw MeetingApprovalError.alreadySending }
         approval = MeetingApproval(
             approvedAt: date, contentFingerprint: current.contentFingerprint, payloadFingerprint: current.payloadFingerprint,
             supersedesCorePublicationID: current.supersedesCorePublicationID, recordingNotified: current.recordingNotified,

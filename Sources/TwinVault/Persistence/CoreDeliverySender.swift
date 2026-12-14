@@ -519,16 +519,19 @@ struct CoreDeliverySender: Sendable {
                     return report
                 case .configuration:
                     if Self.refusesTheIdentity(code) {
-                        // Core kept nothing of it: the package was frozen with an address or a connection that are not (or no
-                        // longer) right. Forget it, so it is prepared again with those saved now; once in this drain.
+                        // The package was frozen with an address or a connection that are not (or no longer) right. Forget it, so
+                        // it is prepared again with those saved now; once in this drain. If it was frozen before this drain, an
+                        // earlier send may have reached Core through the other connection: that doubt stays written.
+                        let frozenBefore = approval.corePackage != nil
                         do {
                             _ = try await store.updateDelivery(meeting.id, expected: identity) {
                                 guard $0.coreDelivery == .pending, $0.corePackage == sealed else { return false }
                                 $0.corePackage = nil
+                                if frozenBefore { $0.mayBeInCore = true }
                                 return true
                             }
                         } catch { report.stop = .saveFailed; return report }
-                        if approval.corePackage != nil, rebuilt.insert(meeting.id).inserted {
+                        if frozenBefore, rebuilt.insert(meeting.id).inserted {
                             queue = [candidate] + queue
                             continue
                         }
