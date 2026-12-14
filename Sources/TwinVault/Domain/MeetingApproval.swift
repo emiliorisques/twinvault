@@ -24,6 +24,14 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         case reconcile
     }
 
+    /// R15 (11 Dec): what the owner chose for Company OS on giving the meeting for good. «Completa» comes later.
+    enum CoreChoice: String, Codable, Sendable {
+        /// «No enviar»: stays on this Mac. It can be sent later from the meeting.
+        case keepLocal
+        /// «Solo el resumen»: contract 1.1 (`CoreSummaryOnly`).
+        case summaryOnly
+    }
+
     /// Whether «Volver a enviar» can do something useful: a version Core withdrew (sent again as a
     /// supersede of it), or a package TwinVault itself could not send. Not for `stale_head`,
     /// `conversation_exists` or a `superseded` receipt (Core's current head is unknown here), and
@@ -72,6 +80,11 @@ struct MeetingApproval: Codable, Equatable, Sendable {
     /// D2: the owner ticked «Avisé de que se grababa» when approving. Nil in
     /// approvals saved before the checkbox existed.
     let recordingNotified: Bool?
+    /// Nil in approvals saved before the choice existed.
+    let coreChoice: CoreChoice?
+
+    /// Not sent and not being sent: the owner may still choose «Solo el resumen» (a frozen package cannot change).
+    var canChooseSummary: Bool { coreDelivery == .pending && corePackage == nil && coreChoice != .summaryOnly }
 
     init(
         approvedAt: Date,
@@ -80,7 +93,8 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         coreDelivery: CoreDelivery = .pending,
         sentToCoreAt: Date? = nil,
         supersedesCorePublicationID: UUID? = nil,
-        recordingNotified: Bool? = nil
+        recordingNotified: Bool? = nil,
+        coreChoice: CoreChoice? = nil
     ) {
         self.approvedAt = approvedAt
         self.contentFingerprint = contentFingerprint
@@ -89,6 +103,7 @@ struct MeetingApproval: Codable, Equatable, Sendable {
         self.sentToCoreAt = sentToCoreAt
         self.supersedesCorePublicationID = supersedesCorePublicationID
         self.recordingNotified = recordingNotified
+        self.coreChoice = coreChoice
     }
 }
 
@@ -105,6 +120,8 @@ enum MeetingApprovalError: Error, Equatable, LocalizedError {
     case meetingBusy
     /// The summary draft cannot be signed as it is.
     case summaryNotSignable(MeetingSummaryIssue)
+    /// «Solo el resumen» was chosen and there is something missing to send it.
+    case summaryNotSendable(CoreSummaryOnly.Issue)
 
     var errorDescription: String? {
         switch self {
@@ -120,6 +137,8 @@ enum MeetingApprovalError: Error, Equatable, LocalizedError {
             "Espera a que termine lo que se está haciendo con esta reunión antes de darla por buena."
         case let .summaryNotSignable(issue):
             "No se ha dado por buena: \(issue.localizedDescription)"
+        case let .summaryNotSendable(issue):
+            issue.localizedDescription
         }
     }
 }
@@ -184,8 +203,11 @@ extension Meeting {
     /// (data from before versioning) are first preserved as version 1 so they
     /// can be certified too.
     @discardableResult
-    mutating func approve(at date: Date = .now, recordingNotified: Bool? = nil) throws -> MeetingApproval {
+    mutating func approve(
+        at date: Date = .now, recordingNotified: Bool? = nil, coreChoice: MeetingApproval.CoreChoice? = nil
+    ) throws -> MeetingApproval {
         guard canBeApproved else { throw MeetingApprovalError.notApprovable }
+        if coreChoice == .summaryOnly { try checkSummaryOnly(notified: recordingNotified, at: date) }
         // The summary draft, when there is one, is signed with the meeting:
         // its Core summary must fit Core's limits and every commitment quote
         // must be in the transcript about to be certified.
@@ -257,12 +279,34 @@ extension Meeting {
             contentFingerprint: candidate.reviewableContentFingerprint,
             payloadFingerprint: candidate.publishablePayloadFingerprint,
             supersedesCorePublicationID: head,
-            recordingNotified: recordingNotified
+            recordingNotified: recordingNotified,
+            coreChoice: coreChoice
         )
         candidate.approval = approval
         candidate.updatedAt = date
         self = candidate
         return approval
+    }
+
+    /// «Enviar el resumen» on a meeting already given for good and kept on this Mac: the same content, approved
+    /// again now with the choice. A new approval, so a drain working on the old one cannot write to it.
+    mutating func chooseSummaryOnly(at date: Date = .now, recordingNotified: Bool) throws {
+        guard case let .approved(current) = approvalState, current.canChooseSummary else { throw MeetingApprovalError.notApprovable }
+        try checkSummaryOnly(notified: recordingNotified, at: date)
+        approval = MeetingApproval(
+            approvedAt: date, contentFingerprint: current.contentFingerprint, payloadFingerprint: current.payloadFingerprint,
+            supersedesCorePublicationID: current.supersedesCorePublicationID, recordingNotified: recordingNotified, coreChoice: .summaryOnly
+        )
+        updatedAt = date
+    }
+
+    private func checkSummaryOnly(notified: Bool?, at date: Date) throws {
+        do {
+            _ = try CoreSummaryOnly.content(of: self, now: date)
+            if notified != true { throw CoreSummaryOnly.Issue.noticeMissing }
+        } catch let issue as CoreSummaryOnly.Issue {
+            throw MeetingApprovalError.summaryNotSendable(issue)
+        }
     }
 
     private struct CertifiedKey: Hashable {
@@ -276,7 +320,7 @@ extension Meeting {
         meetings
             .filter { meeting in
                 guard case let .approved(approval) = meeting.approvalState else { return false }
-                return approval.coreDelivery == .pending
+                return approval.coreDelivery == .pending && approval.coreChoice != .keepLocal
             }
             .sorted { $0.startDate < $1.startDate }
     }

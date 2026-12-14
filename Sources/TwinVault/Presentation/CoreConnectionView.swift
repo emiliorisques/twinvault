@@ -12,7 +12,7 @@ struct CoreConnectionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Company OS").font(.largeTitle.weight(.semibold))
-                Text("Envía a Company OS las reuniones que das por buenas: acta, asistentes, empresa y tareas. El audio y la transcripción no salen de este Mac.")
+                Text("Envía a Company OS el resumen de las reuniones que tú elijas, con sus temas, tareas y asistentes. El acta, la transcripción y el audio no salen de este Mac.")
                     .foregroundStyle(.secondary)
                 connectionCard
                 if connection.isSaved { sendingCard }
@@ -33,11 +33,11 @@ struct CoreConnectionView: View {
                 Task { await model.sendApprovedMeetingsToCore() }
             }
         } message: {
-            Text("Son \(earlier) reuniones que diste por buenas antes de encender el envío.")
+            Text("Son \(earlier) reuniones en las que elegiste «Solo el resumen» antes de encender el envío.")
         }
     }
 
-    private var earlier: Int { connection.earlierApprovals(in: model.meetings) }
+    private var earlier: Int { connection.earlierApprovals(in: model.meetings.filter { $0.approval?.coreChoice == .summaryOnly }) }
 
     private var connectionCard: some View {
         HomeCard(title: "1 · Conexión", trailing: connection.isSaved ? "Guardada" : nil) {

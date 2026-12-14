@@ -1,0 +1,898 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://company-os.invalid/contracts/coos-communication-package-1.1.schema.json",
+  "title": "coos-communication-package/1.1",
+  "$comment": "\u00abSolo el resumen\u00bb (docs/company-os/solo-el-resumen-f11.md): contract 1.0 plus selection.detail, payload.topics, the authorship of the summary and unassigned tasks; the summary is mandatory. Layer 1 (structure) of docs/company-os/entrada-comunicaciones-core-diseno.md \u00a73-\u00a74.1. Core validates the same with strict Pydantic models (coos_core.comms_intake.structure); a Core test requires both to accept and reject the same documents. Beyond this schema, layer 1 also requires: numbers written as integers (no fraction or exponent, RFC 8785 profile), every text in Unicode NFC, and real calendar dates. Regular expressions follow ECMA-262 ($ is the end of the string). Layers 2-4 (digest, bindings, contract rules such as quote \u2264 200 characters, authorization) are not structural and are not here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "manifest",
+    "origin",
+    "content",
+    "review",
+    "health_check",
+    "approval",
+    "provenance",
+    "selection",
+    "privacy",
+    "assertion_verification",
+    "supersession",
+    "integrity",
+    "payload"
+  ],
+  "properties": {
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "major",
+        "minor"
+      ],
+      "properties": {
+        "contract": {
+          "const": "coos-communication-package"
+        },
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 1
+        }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_id",
+        "created_at",
+        "producer",
+        "producer_version",
+        "idempotency_key",
+        "request_kind"
+      ],
+      "properties": {
+        "manifest_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "created_at": {
+          "$ref": "#/$defs/stamp"
+        },
+        "producer": {
+          "$ref": "#/$defs/source"
+        },
+        "producer_version": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z.+-]{1,64}$"
+        },
+        "idempotency_key": {
+          "$ref": "#/$defs/uuid"
+        },
+        "request_kind": {
+          "const": "publish_conversation_version"
+        }
+      }
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "installation_id",
+        "local_workspace_id",
+        "conversation_id",
+        "conversation_kind"
+      ],
+      "properties": {
+        "namespace": {
+          "$ref": "#/$defs/source"
+        },
+        "installation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+        },
+        "local_workspace_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "conversation_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "conversation_kind": {
+          "const": "meeting"
+        }
+      }
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transcript_ref"
+      ],
+      "properties": {
+        "transcript_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transcript_id",
+            "transcript_version_id",
+            "transcript_version",
+            "content_revision",
+            "content_sha256",
+            "review_attestation_id"
+          ],
+          "properties": {
+            "transcript_id": {
+              "$ref": "#/$defs/uuid"
+            },
+            "transcript_version_id": {
+              "$ref": "#/$defs/uuid"
+            },
+            "transcript_version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "content_revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "content_sha256": {
+              "$ref": "#/$defs/hex64"
+            },
+            "review_attestation_id": {
+              "$ref": "#/$defs/uuid"
+            }
+          }
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "local_declaration",
+        "reviewer_identity"
+      ],
+      "properties": {
+        "local_declaration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "attestation_id",
+            "reviewed_at"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "attested",
+                "not_attested"
+              ]
+            },
+            "attestation_id": {
+              "$ref": "#/$defs/uuid"
+            },
+            "reviewed_at": {
+              "$ref": "#/$defs/stamp"
+            }
+          }
+        },
+        "reviewer_identity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "local_unverified",
+                "verified"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "health_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "binding"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "passed",
+            "passed_with_warnings",
+            "failed",
+            "not_run"
+          ]
+        },
+        "policy_version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/version_code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "findings": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "severity",
+              "accepted_for_publication"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{1,63}$"
+              },
+              "severity": {
+                "enum": [
+                  "info",
+                  "warning",
+                  "error"
+                ]
+              },
+              "accepted_for_publication": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "binding": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "content_sha256",
+            "review_attestation_id"
+          ],
+          "properties": {
+            "content_sha256": {
+              "$ref": "#/$defs/hex64"
+            },
+            "review_attestation_id": {
+              "$ref": "#/$defs/uuid"
+            }
+          }
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "authority",
+        "subject",
+        "approved_at",
+        "approved_manifest_sha256"
+      ],
+      "properties": {
+        "status": {
+          "const": "approved"
+        },
+        "authority": {
+          "enum": [
+            "coos-source-connection",
+            "policy"
+          ]
+        },
+        "subject": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "approved_at": {
+          "$ref": "#/$defs/stamp"
+        },
+        "approved_manifest_sha256": {
+          "$ref": "#/$defs/hex64"
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin_system",
+        "capture_mode",
+        "derived_from"
+      ],
+      "properties": {
+        "origin_system": {
+          "$ref": "#/$defs/source"
+        },
+        "capture_mode": {
+          "$ref": "#/$defs/capture_mode"
+        },
+        "model_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules_version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/version_code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "derived_from": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "transcript_version_id",
+            "review_attestation_id"
+          ],
+          "properties": {
+            "transcript_version_id": {
+              "$ref": "#/$defs/uuid"
+            },
+            "review_attestation_id": {
+              "$ref": "#/$defs/uuid"
+            }
+          }
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "detail",
+        "included_categories",
+        "transcript_included",
+        "audio_included"
+      ],
+      "properties": {
+        "detail": {
+          "const": "summary_only"
+        },
+        "included_categories": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 6,
+          "items": {
+            "enum": [
+              "meeting_metadata",
+              "participants",
+              "summary",
+              "topics",
+              "commitments",
+              "facts"
+            ]
+          }
+        },
+        "transcript_included": {
+          "const": false
+        },
+        "audio_included": {
+          "const": false
+        }
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sensitivity",
+        "contains_special_category_data",
+        "user_twin_included"
+      ],
+      "properties": {
+        "sensitivity": {
+          "const": "confidential"
+        },
+        "contains_special_category_data": {
+          "const": "no"
+        },
+        "user_twin_included": {
+          "const": false
+        }
+      }
+    },
+    "assertion_verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "scope"
+      ],
+      "properties": {
+        "status": {
+          "const": "not_applicable"
+        },
+        "scope": {
+          "const": "none"
+        }
+      }
+    },
+    "supersession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "none",
+            "supersede"
+          ]
+        },
+        "supersedes_publication_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "supersede"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "supersedes_publication_id"
+        ],
+        "properties": {
+          "supersedes_publication_id": {
+            "$ref": "#/$defs/uuid"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "supersedes_publication_id": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "canonicalization",
+        "manifest_sha256"
+      ],
+      "properties": {
+        "canonicalization": {
+          "const": "rfc8785-zeroed-integrity-field-v1"
+        },
+        "manifest_sha256": {
+          "$ref": "#/$defs/hex64"
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "meeting",
+        "participants",
+        "summary"
+      ],
+      "properties": {
+        "meeting": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "started_at",
+            "ended_at",
+            "capture_mode",
+            "recording_notice"
+          ],
+          "properties": {
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "not": {
+                    "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+                  },
+                  "minLength": 1,
+                  "maxLength": 300
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "started_at": {
+              "$ref": "#/$defs/stamp"
+            },
+            "ended_at": {
+              "$ref": "#/$defs/stamp"
+            },
+            "language": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "calendar_uid_sha256": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/hex64"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "capture_mode": {
+              "$ref": "#/$defs/capture_mode"
+            },
+            "recording_notice": {
+              "enum": [
+                "notified",
+                "unknown"
+              ]
+            }
+          }
+        },
+        "participants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "participant_ref",
+              "role"
+            ],
+            "properties": {
+              "participant_ref": {
+                "$ref": "#/$defs/uuid"
+              },
+              "role": {
+                "enum": [
+                  "owner",
+                  "organizer",
+                  "attendee"
+                ]
+              },
+              "email": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/email"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "display_name": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "not": {
+                      "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+                    },
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "line_count",
+            "origin"
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+              "not": {
+                "pattern": "[\u0000-\t\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+              },
+              "minLength": 1,
+              "maxLength": 1200
+            },
+            "line_count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 6
+            },
+            "origin": {
+              "enum": [
+                "local_model",
+                "local_model_edited",
+                "owner"
+              ]
+            },
+            "model_code": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/code"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "commitments": {
+          "type": "array",
+          "maxItems": 30,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "item_ref",
+              "side",
+              "what"
+            ],
+            "properties": {
+              "item_ref": {
+                "$ref": "#/$defs/uuid"
+              },
+              "side": {
+                "enum": [
+                  "ours",
+                  "theirs",
+                  "unassigned"
+                ]
+              },
+              "what": {
+                "type": "string",
+                "not": {
+                  "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+                },
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "due_on": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "assignee_email": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/email"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "counterpart_ref": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/uuid"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "owner_label": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "not": {
+                      "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+                    },
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "due_text": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "not": {
+                      "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+                    },
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "facts": {
+          "type": "array",
+          "maxItems": 40,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "item_ref",
+              "subject_ref",
+              "fact_key",
+              "value_code",
+              "kind",
+              "quote"
+            ],
+            "properties": {
+              "item_ref": {
+                "$ref": "#/$defs/uuid"
+              },
+              "subject_ref": {
+                "$ref": "#/$defs/uuid"
+              },
+              "fact_key": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{1,63}$"
+              },
+              "value_code": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_+-]{0,63}$"
+              },
+              "kind": {
+                "enum": [
+                  "declared",
+                  "observed",
+                  "inferred"
+                ]
+              },
+              "quote": {
+                "$ref": "#/$defs/text"
+              },
+              "locator": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "segment_id",
+                      "start_ms",
+                      "end_ms"
+                    ],
+                    "properties": {
+                      "segment_id": {
+                        "$ref": "#/$defs/uuid"
+                      },
+                      "start_ms": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "end_ms": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "topics": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "not": {
+              "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+            },
+            "minLength": 1,
+            "maxLength": 80
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    },
+    "stamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$",
+      "$comment": "A real calendar instant in UTC (Core also rejects 2026-02-30T09:00:00Z)."
+    },
+    "hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "email": {
+      "type": "string",
+      "pattern": "^[a-z0-9._%+'-]+@[a-z0-9.-]+\\.[a-z]{2,63}$",
+      "maxLength": 320
+    },
+    "text": {
+      "type": "string",
+      "not": {
+        "pattern": "[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]"
+      }
+    },
+    "code": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,100}$"
+    },
+    "version_code": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    },
+    "source": {
+      "enum": [
+        "twinvault",
+        "meetily_converter",
+        "whatsapp_bridge",
+        "linkedin_agent",
+        "mail_reader"
+      ]
+    },
+    "capture_mode": {
+      "enum": [
+        "microphone",
+        "system_audio",
+        "multi_channel",
+        "imported_recording",
+        "imported_transcript"
+      ]
+    }
+  }
+}

@@ -89,6 +89,9 @@ enum CoreCommunicationContract {
     static let contract = "coos-communication-package"
     static let major: Int64 = 1
     static let minor: Int64 = 0
+    /// 1.1 («Solo el resumen», Core047): topics, who wrote the summary and tasks without an assignee.
+    static let summaryOnlyMinor: Int64 = 1
+    static let summaryOnlyDetail = "summary_only"
     static let canonicalization = "rfc8785-zeroed-integrity-field-v1"
     static let requestKind = "publish_conversation_version"
     static let zeroDigest = String(repeating: "0", count: 64)
@@ -96,6 +99,11 @@ enum CoreCommunicationContract {
     static let sources: Set<String> = ["twinvault", "meetily_converter", "whatsapp_bridge", "linkedin_agent", "mail_reader"]
     static let captureModes: Set<String> = ["microphone", "system_audio", "multi_channel", "imported_recording", "imported_transcript"]
     static let categories: Set<String> = ["meeting_metadata", "participants", "summary", "commitments", "facts"]
+    static let summaryOnlyCategories: Set<String> = categories.union(["topics"])
+    static let summaryOrigins: Set<String> = ["local_model", "local_model_edited", "owner"]
+    static let maxTopics = 8
+    static let maxTopicLength = 80
+    static let maxDueTextLength = 100
     static let maxParticipants = 50
     static let maxCommitments = 30
     static let maxFacts = 40
@@ -591,11 +599,13 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
     }
 
     struct Selection: Codable, Equatable, Sendable {
+        /// 1.1 only; absent in 1.0, like every other optional below marked so.
+        var detail: String?
         var includedCategories: [String]
         var transcriptIncluded = false
         var audioIncluded = false
         enum CodingKeys: String, CodingKey {
-            case includedCategories = "included_categories", transcriptIncluded = "transcript_included", audioIncluded = "audio_included"
+            case detail, includedCategories = "included_categories", transcriptIncluded = "transcript_included", audioIncluded = "audio_included"
         }
     }
 
@@ -650,7 +660,10 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
     struct Summary: Codable, Equatable, Sendable {
         var text: String
         var lineCount: Int64
-        enum CodingKeys: String, CodingKey { case text, lineCount = "line_count" }
+        /// 1.1 only.
+        var origin: String?
+        var modelCode: String?
+        enum CodingKeys: String, CodingKey { case text, lineCount = "line_count", origin, modelCode = "model_code" }
     }
 
     struct Commitment: Codable, Equatable, Sendable {
@@ -660,11 +673,18 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
         var dueOn: String?
         var assigneeEmail: String?
         var counterpartRef: String?
+        /// 1.1 only, with side `unassigned`.
+        var ownerLabel: String?
+        var dueText: String?
         enum CodingKeys: String, CodingKey {
             case itemRef = "item_ref", side, what, dueOn = "due_on", assigneeEmail = "assignee_email", counterpartRef = "counterpart_ref"
+            case ownerLabel = "owner_label", dueText = "due_text"
         }
 
-        init(itemRef: String, side: String, what: String, dueOn: String?, assigneeEmail: String?, counterpartRef: String?) {
+        init(itemRef: String, side: String, what: String, dueOn: String?, assigneeEmail: String?, counterpartRef: String?,
+             ownerLabel: String? = nil, dueText: String? = nil) {
+            self.ownerLabel = ownerLabel
+            self.dueText = dueText
             self.itemRef = itemRef
             self.side = side
             self.what = what
@@ -681,6 +701,8 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
             try c.encode(dueOn, forKey: .dueOn)   // always written, null without a date
             try c.encodeIfPresent(assigneeEmail, forKey: .assigneeEmail)
             try c.encodeIfPresent(counterpartRef, forKey: .counterpartRef)
+            try c.encodeIfPresent(ownerLabel, forKey: .ownerLabel)
+            try c.encodeIfPresent(dueText, forKey: .dueText)
         }
     }
 
@@ -710,8 +732,12 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
         var summary: Summary?
         var commitments: [Commitment]
         var facts: [Fact]
+        /// 1.1 only.
+        var topics: [String]?
 
-        init(meeting: MeetingInfo, participants: [Participant], summary: Summary?, commitments: [Commitment], facts: [Fact]) {
+        init(meeting: MeetingInfo, participants: [Participant], summary: Summary?, commitments: [Commitment], facts: [Fact],
+             topics: [String]? = nil) {
+            self.topics = topics
             self.meeting = meeting
             self.participants = participants
             self.summary = summary
@@ -726,6 +752,7 @@ struct CoreCommunicationPackage: Codable, Equatable, Sendable {
             summary = try c.decodeIfPresent(Summary.self, forKey: .summary)
             commitments = try c.decodeIfPresent([Commitment].self, forKey: .commitments) ?? []
             facts = try c.decodeIfPresent([Fact].self, forKey: .facts) ?? []
+            topics = try c.decodeIfPresent([String].self, forKey: .topics)
         }
     }
 
@@ -886,6 +913,7 @@ enum CorePackageValidator {
         if Set(emails).count != emails.count { throw reject(422, "participant_invalid") }
         let items = (pl.commitments.map(\.itemRef) + pl.facts.map(\.itemRef)).map { $0.lowercased() }
         if Set(items).count != items.count { throw reject(422, "item_invalid") }
+        if p.schema.minor == CoreCommunicationContract.summaryOnlyMinor { try summaryOnlyRules(p, categories: categories) }
         let refSet = Set(refs)
         for c in pl.commitments {
             if c.side == "theirs", !(c.counterpartRef.map { refSet.contains($0.lowercased()) } ?? false) || c.assigneeEmail != nil {
@@ -916,6 +944,26 @@ enum CorePackageValidator {
         }
     }
 
+    /// What 1.1 adds to layer 3, as `comms_intake._rules_11`.
+    private static func summaryOnlyRules(_ p: CoreCommunicationPackage, categories: Set<String>) throws {
+        let pl = p.payload, topics = pl.topics ?? []
+        guard p.approval.authority == "coos-source-connection" else { throw CorePackageRejection(422, "approval_mismatch") }
+        guard topics.isEmpty != categories.contains("topics") else { throw CorePackageRejection(422, "selection_mismatch") }
+        // Python compares `casefold()`; folding case alone agrees on every title TwinVault can write.
+        guard Set(topics.map { $0.folding(options: .caseInsensitive, locale: nil) }).count == topics.count,
+              !topics.contains(where: { CoreText.pythonStrip($0).isEmpty }) else { throw CorePackageRejection(422, "topics_invalid") }
+        if pl.summary?.origin == "owner", pl.summary?.modelCode != nil { throw CorePackageRejection(422, "summary_invalid") }
+        for c in pl.commitments {
+            let loose = c.side == "unassigned"
+            if loose ? (c.assigneeEmail != nil || c.counterpartRef != nil) : (c.ownerLabel != nil || c.dueText != nil) {
+                throw CorePackageRejection(422, "commitment_invalid")
+            }
+            if [c.ownerLabel, c.dueText].contains(where: { $0.map { CoreText.pythonStrip($0).isEmpty } ?? false }) {
+                throw CorePackageRejection(422, "commitment_invalid")
+            }
+        }
+    }
+
     /// Layer 1 as the JSON Schema says it: exact keys, JSON types, constants, patterns, sizes,
     /// NFC text without control or invisible characters, real calendar instants.
     enum Structure {
@@ -929,7 +977,8 @@ enum CorePackageValidator {
             let schema = try object(root["schema"]!, "/schema", required: ["contract", "major", "minor"])
             try constant(schema["contract"]!, .string(CoreCommunicationContract.contract), "/schema/contract")
             try constant(schema["major"]!, .integer(CoreCommunicationContract.major), "/schema/major")
-            try constant(schema["minor"]!, .integer(CoreCommunicationContract.minor), "/schema/minor")
+            let summaryOnly = schema["minor"] == .integer(CoreCommunicationContract.summaryOnlyMinor)
+            if !summaryOnly { try constant(schema["minor"]!, .integer(CoreCommunicationContract.minor), "/schema/minor") }
 
             let manifest = try object(root["manifest"]!, "/manifest", required: [
                 "manifest_id", "created_at", "producer", "producer_version", "idempotency_key", "request_kind",
@@ -1009,11 +1058,14 @@ enum CorePackageValidator {
             try pattern(derived["transcript_version_id"]!, Patterns.uuid, "/provenance/derived_from/transcript_version_id")
             try pattern(derived["review_attestation_id"]!, Patterns.uuid, "/provenance/derived_from/review_attestation_id")
 
-            let selection = try object(root["selection"]!, "/selection", required: ["included_categories", "transcript_included", "audio_included"])
-            let categories = try array(selection["included_categories"]!, max: 5, "/selection/included_categories")
-            guard categories.count >= 2 else { throw CorePackageRejection.schema("/selection/included_categories") }
+            let selection = try object(root["selection"]!, "/selection", required: ["included_categories", "transcript_included", "audio_included"]
+                                       + (summaryOnly ? ["detail"] : []))
+            if summaryOnly { try constant(selection["detail"]!, .string(CoreCommunicationContract.summaryOnlyDetail), "/selection/detail") }
+            let allowed = summaryOnly ? CoreCommunicationContract.summaryOnlyCategories : CoreCommunicationContract.categories
+            let categories = try array(selection["included_categories"]!, max: allowed.count, "/selection/included_categories")
+            guard categories.count >= (summaryOnly ? 3 : 2) else { throw CorePackageRejection.schema("/selection/included_categories") }
             for (i, item) in categories.enumerated() {
-                try oneOf(item, CoreCommunicationContract.categories, "/selection/included_categories/\(i)")
+                try oneOf(item, allowed, "/selection/included_categories/\(i)")
             }
             try constant(selection["transcript_included"]!, .bool(false), "/selection/transcript_included")
             try constant(selection["audio_included"]!, .bool(false), "/selection/audio_included")
@@ -1040,11 +1092,18 @@ enum CorePackageValidator {
             try constant(integrity["canonicalization"]!, .string(CoreCommunicationContract.canonicalization), "/integrity/canonicalization")
             try pattern(integrity["manifest_sha256"]!, Patterns.hex64, "/integrity/manifest_sha256")
 
-            try payload(root["payload"]!)
+            try payload(root["payload"]!, summaryOnly: summaryOnly)
         }
 
-        static func payload(_ value: CoreJSON) throws {
-            let payload = try object(value, "/payload", required: ["meeting", "participants"], optional: ["summary", "commitments", "facts"])
+        static func payload(_ value: CoreJSON, summaryOnly: Bool = false) throws {
+            let payload = try object(value, "/payload", required: ["meeting", "participants"] + (summaryOnly ? ["summary"] : []),
+                                     optional: summaryOnly ? ["topics", "commitments", "facts"] : ["summary", "commitments", "facts"])
+            if summaryOnly, payload["summary"] == .null { throw CorePackageRejection.schema("/payload/summary") }
+            if let topics = payload["topics"] {
+                for (i, item) in try array(topics, max: CoreCommunicationContract.maxTopics, "/payload/topics").enumerated() {
+                    try text(item, min: 1, max: CoreCommunicationContract.maxTopicLength, "/payload/topics/\(i)")
+                }
+            }
             let meeting = try object(payload["meeting"]!, "/payload/meeting", required: ["started_at", "ended_at", "capture_mode", "recording_notice"],
                                      optional: ["title", "language", "calendar_uid_sha256"])
             if let title = meeting["title"] {
@@ -1072,7 +1131,10 @@ enum CorePackageValidator {
 
             if let summary = payload["summary"] {
                 try nullable(summary) { value in
-                    let s = try object(value, "/payload/summary", required: ["text", "line_count"])
+                    let s = try object(value, "/payload/summary", required: ["text", "line_count"] + (summaryOnly ? ["origin"] : []),
+                                       optional: summaryOnly ? ["model_code"] : [])
+                    if let origin = s["origin"] { try oneOf(origin, CoreCommunicationContract.summaryOrigins, "/payload/summary/origin") }
+                    if let code = s["model_code"] { try nullable(code) { try pattern($0, Patterns.code, "/payload/summary/model_code") } }
                     try text(s["text"]!, min: 1, max: CoreCommunicationContract.maxSummaryLength, newline: true, "/payload/summary/text")
                     try integer(s["line_count"]!, min: 1, max: Int64(CoreCommunicationContract.maxSummaryLines), "/payload/summary/line_count")
                 }
@@ -1082,9 +1144,12 @@ enum CorePackageValidator {
                 for (i, item) in try array(commitments, max: CoreCommunicationContract.maxCommitments, "/payload/commitments").enumerated() {
                     let path = "/payload/commitments/\(i)"
                     let c = try object(item, path, required: ["item_ref", "side", "what"],
-                                       optional: ["due_on", "assignee_email", "counterpart_ref"])
+                                       optional: ["due_on", "assignee_email", "counterpart_ref"] + (summaryOnly ? ["owner_label", "due_text"] : []))
                     try pattern(c["item_ref"]!, Patterns.uuid, path + "/item_ref")
-                    try oneOf(c["side"]!, ["ours", "theirs"], path + "/side")
+                    try oneOf(c["side"]!, summaryOnly ? ["ours", "theirs", "unassigned"] : ["ours", "theirs"], path + "/side")
+                    for (key, max) in [("owner_label", CoreCommunicationContract.maxDisplayNameLength), ("due_text", CoreCommunicationContract.maxDueTextLength)] {
+                        if let value = c[key] { try nullable(value) { try text($0, min: 1, max: max, path + "/" + key) } }
+                    }
                     try text(c["what"]!, min: 1, max: CoreCommunicationContract.maxCommitmentLength, path + "/what")
                     if let due = c["due_on"] { try nullable(due) { try pattern($0, Patterns.day, path + "/due_on") } }
                     if let email = c["assignee_email"] { try nullable(email) { try Self.email($0, path + "/assignee_email") } }

@@ -82,10 +82,23 @@ struct CoreCommunicationPackageBuilder: Sendable {
             CoreCommunicationPackage.Summary(text: $0.text, lineCount: Int64($0.lineCount))
         } : nil
         if summary?.text.isEmpty == true { summary = nil }
-        let items = Self.commitments(commitments, meeting: meeting, participants: participants, ownerEmail: ownerEmail)
+        var items = Self.commitments(commitments, meeting: meeting, participants: participants, ownerEmail: ownerEmail)
+        // «Solo el resumen»: the owner chose it, so it goes whole or not at all (never without the summary).
+        var only: CoreSummaryOnly?
+        if approval.coreChoice == .summaryOnly {
+            guard recordingNotice == .notified else { throw CoreSummaryOnly.Issue.noticeMissing }
+            let content = try CoreSummaryOnly.content(of: meeting, now: now)
+            summary = .init(text: content.summary, lineCount: Int64(content.lineCount), origin: content.origin, modelCode: content.modelCode)
+            items = content.tasks.enumerated().map { index, task in
+                .init(itemRef: Self.derivedUUID("task:\(index):" + task.what, [meeting.id]), side: "unassigned", what: task.what, dueOn: nil,
+                      assigneeEmail: nil, counterpartRef: nil, ownerLabel: task.owner, dueText: task.due)
+            }
+            only = content
+        }
 
         var categories = ["meeting_metadata", "participants"]
         if summary != nil { categories.append("summary") }
+        if only?.topics.isEmpty == false { categories.append("topics") }
         if !items.isEmpty { categories.append("commitments") }
 
         let captureMode = Self.captureMode(meeting: meeting, versions: reviewed.versions)
@@ -136,6 +149,11 @@ struct CoreCommunicationPackageBuilder: Sendable {
                 participants: participants, summary: summary, commitments: items, facts: []
             )
         )
+        if let only {
+            package.schema.minor = CoreCommunicationContract.summaryOnlyMinor
+            package.selection.detail = CoreCommunicationContract.summaryOnlyDetail
+            package.payload.topics = only.topics.isEmpty ? nil : only.topics
+        }
         if let head = approval.supersedesCorePublicationID {
             package.supersession = .init(mode: "supersede", supersedesPublicationID: head.uuidString.lowercased())
         }

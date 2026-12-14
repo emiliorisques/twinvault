@@ -1,0 +1,169 @@
+{
+  "schema": {
+    "contract": "coos-communication-package",
+    "major": 1,
+    "minor": 1
+  },
+  "manifest": {
+    "manifest_id": "8f9a2202-0883-4f27-bdf6-e978f52fff01",
+    "created_at": "2026-12-01T10:00:00Z",
+    "producer": "twinvault",
+    "producer_version": "1.0.0",
+    "idempotency_key": "5a7bde3d-b006-447f-b77b-c3295fc96c7f",
+    "request_kind": "publish_conversation_version"
+  },
+  "origin": {
+    "namespace": "twinvault",
+    "installation_id": "inst-synthetic-0001",
+    "local_workspace_id": "9339f45d-8ecb-4aa8-9787-a91399d9898d",
+    "conversation_id": "c9e24bc4-3d16-45a7-b22b-f678c30bc4be",
+    "conversation_kind": "meeting"
+  },
+  "content": {
+    "transcript_ref": {
+      "transcript_id": "50c9b05b-e613-4789-90d2-7379eadaf943",
+      "transcript_version_id": "71356533-5bec-4e23-8392-680f85f4ff0f",
+      "transcript_version": 1,
+      "content_revision": 0,
+      "content_sha256": "abababababababababababababababababababababababababababababababab",
+      "review_attestation_id": "3cdca634-3ae4-4b70-ad7d-b5ab914c2672"
+    }
+  },
+  "review": {
+    "local_declaration": {
+      "status": "attested",
+      "attestation_id": "3cdca634-3ae4-4b70-ad7d-b5ab914c2672",
+      "reviewed_at": "2026-12-01T09:50:00Z"
+    },
+    "reviewer_identity": {
+      "status": "local_unverified"
+    }
+  },
+  "health_check": {
+    "status": "passed",
+    "policy_version": "hc-1",
+    "findings": [],
+    "binding": {
+      "content_sha256": "abababababababababababababababababababababababababababababababab",
+      "review_attestation_id": "3cdca634-3ae4-4b70-ad7d-b5ab914c2672"
+    }
+  },
+  "approval": {
+    "status": "approved",
+    "authority": "coos-source-connection",
+    "subject": "3737a589-2d2c-4517-bce4-a3cc31f5b419",
+    "approved_at": "2026-12-01T10:00:00Z",
+    "approved_manifest_sha256": "2b0d216702a57dfb612ccd46cec3e4a4736e26942b408e74fbc9a2e4dc794876"
+  },
+  "provenance": {
+    "origin_system": "twinvault",
+    "capture_mode": "multi_channel",
+    "model_code": "local-model-1",
+    "template_code": "meeting-v1",
+    "rules_version": "r1",
+    "derived_from": {
+      "transcript_version_id": "71356533-5bec-4e23-8392-680f85f4ff0f",
+      "review_attestation_id": "3cdca634-3ae4-4b70-ad7d-b5ab914c2672"
+    }
+  },
+  "selection": {
+    "included_categories": [
+      "meeting_metadata",
+      "participants",
+      "summary",
+      "commitments",
+      "facts",
+      "topics"
+    ],
+    "transcript_included": false,
+    "audio_included": false,
+    "detail": "summary_only"
+  },
+  "privacy": {
+    "sensitivity": "confidential",
+    "contains_special_category_data": "no",
+    "user_twin_included": false
+  },
+  "assertion_verification": {
+    "status": "not_applicable",
+    "scope": "none"
+  },
+  "supersession": {
+    "mode": "none"
+  },
+  "integrity": {
+    "canonicalization": "rfc8785-zeroed-integrity-field-v1",
+    "manifest_sha256": "2b0d216702a57dfb612ccd46cec3e4a4736e26942b408e74fbc9a2e4dc794876"
+  },
+  "payload": {
+    "meeting": {
+      "title": "Reunión sintética",
+      "started_at": "2026-12-01T09:00:00Z",
+      "ended_at": "2026-12-01T09:42:00Z",
+      "language": "es",
+      "capture_mode": "multi_channel",
+      "recording_notice": "notified"
+    },
+    "participants": [
+      {
+        "participant_ref": "0256b88b-8bf3-4aeb-b94e-ba887b470af1",
+        "role": "owner",
+        "email": "owner@synthetic-coos.test"
+      },
+      {
+        "participant_ref": "8dbb5b2a-6e20-4f8e-9001-a6625a1298a1",
+        "role": "attendee",
+        "email": "asistente@synthetic-coos.test"
+      }
+    ],
+    "summary": {
+      "text": "Reunión sintética: presupuesto y fecha 🚀.\nSe decide «seguir» sin cambios.",
+      "line_count": 2,
+      "origin": "local_model_edited",
+      "model_code": "qwen-sintetico:35b"
+    },
+    "commitments": [
+      {
+        "item_ref": "41e6cb06-57ed-4214-921f-54d17423c60d",
+        "side": "unassigned",
+        "what": "Enviar el borrador sintético",
+        "due_on": null,
+        "owner_label": "Alguien de la sala",
+        "due_text": "el viernes"
+      },
+      {
+        "item_ref": "9d956d44-6475-45ef-a2f5-6770832f8dd1",
+        "side": "ours",
+        "what": "Enviar documento sintético",
+        "due_on": "2026-12-05",
+        "assignee_email": "owner@synthetic-coos.test"
+      },
+      {
+        "item_ref": "a89bc446-6b24-43ed-8b8a-8a870a78fe60",
+        "side": "theirs",
+        "what": "Confirmar presupuesto sintético",
+        "due_on": null,
+        "counterpart_ref": "8dbb5b2a-6e20-4f8e-9001-a6625a1298a1"
+      }
+    ],
+    "facts": [
+      {
+        "item_ref": "00290f12-1a3a-4bee-b515-f5fb060e9290",
+        "subject_ref": "8dbb5b2a-6e20-4f8e-9001-a6625a1298a1",
+        "fact_key": "formato_preferido",
+        "value_code": "one_pager",
+        "kind": "declared",
+        "quote": "Mejor mándame un one-pager",
+        "locator": {
+          "segment_id": "cad08bec-f72f-4c47-b151-79064388d4eb",
+          "start_ms": 1000,
+          "end_ms": 4000
+        }
+      }
+    ],
+    "topics": [
+      "Presupuesto sintético",
+      "Fecha de la feria"
+    ]
+  }
+}

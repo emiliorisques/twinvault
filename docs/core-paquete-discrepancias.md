@@ -9,6 +9,41 @@ Código: el formato está en un solo archivo (`Sources/TwinVault/Domain/CoreComm
 desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 `Sources/TwinVault/Persistence/CoreDeliverySender.swift`.
 
+> **14 dic — qué ha cambiado.** F1 (rama `claude/twinvault-f1-encender`) añadió la página «Company OS»: conexión, llave y
+> pase de Cloudflare se guardan en el Llavero desde la app. F1.1 (rama `claude/twinvault-f11-solo-resumen`, contrato 1.1,
+> Core047) añade la elección al dar por buena. Donde la tabla de abajo contradiga este apartado, manda este apartado.
+
+## «Solo el resumen» (regla R15, contrato 1.1)
+
+Al dar por buena una reunión, Emilio elige cada vez:
+
+| Elección | Qué pasa |
+|---|---|
+| **Dar por buena y enviar el resumen…** | Enseña exactamente qué se envía. Exige «Avisé de que se grababa». Va con el contrato 1.1. |
+| **Dar por buena sin enviar** | Se queda en el Mac (`MeetingApproval.coreChoice = keepLocal`). Más tarde se puede pulsar «Enviar el resumen…». |
+| Completa | No existe todavía (F1.2, cifrada). |
+
+Qué sale: título, fecha, duración, idioma y modelo de transcripción; correos de los asistentes; resumen corto, quién lo
+escribió y con qué modelo; hasta 8 temas (los títulos `## ` del acta, sin los genéricos); y las tareas (qué, quién según
+se dijo, plazo con sus palabras). Además, la huella de la transcripción revisada y los avisos de procesado.
+
+Qué no sale nunca: el acta, las citas, la transcripción y el audio. Las etiquetas «micro-…» y «llamada-…» tampoco: la
+tarea va sin persona.
+
+Reglas:
+
+- **Solo se envía lo elegido.** Una aprobación anterior a la elección (`coreChoice` vacío) ya no se envía sola: la app
+  solo pasa al emisor las reuniones con «Solo el resumen». El botón de Inicio da por buena sin enviar.
+- Cambiar después a «sin enviar» una reunión que Core ya tiene no la retira de Core. La pantalla lo dice y conserva la
+  versión que sustituir si más adelante se vuelve a enviar.
+- Sin borrador del modelo local, valen las notas de Emilio si caben (origen `owner`).
+- Reuniones de hace más de 3 años: no se envían (Core las rechaza).
+- El paquete 1.0 no cambia ni un byte. La copia de los casos 1.1 de Core está en
+  `Tests/Fixtures/coos-communication-package-1.1/`.
+
+Esto cierra D1 (va el resumen corto, nunca el acta), D4 (van las tareas, sin asignar) y D13 (el pase va en el Llavero).
+D3 sigue igual: la empresa la deduce Core de los asistentes. D18 sigue valiendo para el paquete 1.0.
+
 ## Paridad (lo que sí encaja)
 
 - Huella `rfc8785-zeroed-integrity-field-v1`: Swift reproduce byte a byte los bytes canónicos de Core para
@@ -43,46 +78,15 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 
 ## Qué falta para encender (con OK de Emilio)
 
-1. Core: la 038 en el servidor con `COOS_WEB_COMMS_INTAKE=1`, después del CONFORME de Codex (r3/r4) y la aprobación
-   humana.
-2. En la web de Core, Emilio abre una conexión de fuente `twinvault` con las direcciones que usa como dueño. Se le
-   muestran una vez el `connection_id` y la llave `coos_ci.<key_id>.<secreto>`.
-3. La llave se guarda en el Llavero. El servicio es `com.twinvault.app.core-intake` y la cuenta, el `connection_id`
-   en minúsculas. Con `-w` al final y sin valor, la llave se pide por teclado y no queda en el historial:
+1. Core: la entrega que lleve la 047 y la página Preferencias › Fuentes, con la entrada encendida
+   (`COOS_WEB_COMMS_INTAKE=1`) y la tarea diaria `comms-tick`.
+2. Cloudflare: el pase de máquina para la ruta de entrada (`entrada-comunicaciones-core-diseno.md` §6.5).
+3. En Preferencias › Fuentes, conectar el Mac. La llave se enseña una sola vez.
+4. En TwinVault › Company OS, pegar la dirección, el número de conexión, la llave y el pase. «Comprobar» no envía
+   ninguna reunión. Después, encender el envío.
+5. Primera prueba con una sola reunión. Para apagar, el mismo interruptor.
 
-   ```bash
-   security add-generic-password -s com.twinvault.app.core-intake -a <connection_id> -w
-   ```
-
-4. Ajustes de la app (dominio `com.twinvault.app`; no son secretos):
-
-   ```bash
-   defaults write com.twinvault.app CoreDelivery.intakeURL "https://<core>/api/v1/communications/packages"
-   ```
-
-   ```bash
-   defaults write com.twinvault.app CoreDelivery.connectionID "<connection_id>"
-   ```
-
-   ```bash
-   defaults write com.twinvault.app CoreDelivery.ownerEmail "<correo del dueño en Core>"
-   ```
-
-   El interruptor va el último:
-
-   ```bash
-   defaults write com.twinvault.app CoreDelivery.enabled -bool true
-   ```
-
-   `CoreDelivery.installationID` se crea solo la primera vez que el emisor está encendido.
-5. Si el túnel exige Cloudflare Access: D13.
-6. Decidir D1 y D2. Sin eso, las reuniones viajan sin acta: solo metadatos, asistentes y la huella de la transcripción
-   revisada.
-7. Primera prueba con una sola reunión y comprobarla en «Hoy». Para apagar:
-
-   ```bash
-   defaults write com.twinvault.app CoreDelivery.enabled -bool false
-   ```
+Ya no hacen falta comandos de Terminal.
 
 ## Cómo se comporta el emisor
 
@@ -148,4 +152,5 @@ desde la reunión en `CoreCommunicationPackageBuilder.swift` y el emisor en
 - Prueba opcional contra la 038 real en el PostgreSQL desechable de F1: no es fácil, porque haría falta levantar el
   Core de Python con su clúster. Las pruebas usan un servidor HTTP falso en 127.0.0.1 que valida cada paquete con la
   copia Swift de las capas 1 a 3.
-- Interfaz para configurar la conexión: por ahora son los comandos de arriba.
+- «Completa» (F1.2): transcripción cifrada. Necesita su propio diseño.
+- Asignar una tarea a una persona de Company OS: va con el nombre que se dijo y se asigna allí.

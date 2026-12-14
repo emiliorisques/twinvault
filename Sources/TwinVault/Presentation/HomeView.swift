@@ -358,7 +358,7 @@ struct HomeView: View {
                         }
                         .controlSize(.small)
                         .disabled(!model.canApproveMeeting(meeting.id))
-                        .help("La das por revisada y queda lista para Company OS. Vuelve aquí si la reunión cambia.")
+                        .help("La das por revisada y se queda en este Mac. Para enviar su resumen a Company OS, ábrela. Vuelve aquí si la reunión cambia.")
                     case .processing:
                         Text("Procesando").font(.caption).foregroundStyle(.secondary)
                     case .stopped:

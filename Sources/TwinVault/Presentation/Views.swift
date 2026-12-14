@@ -811,8 +811,7 @@ struct StartingMeetingView: View {
 struct MeetingApprovalBar: View {
     @Environment(AppModel.self) private var model
     let meeting: Meeting
-    /// D2: «Avisé de que se grababa». Off by default; stored with the approval.
-    @State private var recordingNotified = false
+    @State private var showsSend = false
 
     var body: some View {
         switch meeting.approvalState {
@@ -822,7 +821,7 @@ struct MeetingApprovalBar: View {
                       systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
                 let hold = model.coreDeliveryHoldReason(for: meeting.id)
-                Text(Self.coreDeliveryText(approval, hold: hold))
+                Text(Self.statusText(approval, hold: hold))
                     .font(.caption)
                     .foregroundStyle(Self.needsAttention(approval, hold: hold) ? .orange : .secondary)
                 if approval.recordingNotified == true {
@@ -837,22 +836,37 @@ struct MeetingApprovalBar: View {
                     .controlSize(.small)
                     .disabled(model.isDeletingMeeting(meeting.id))
                 }
+                if approval.canChooseSummary {
+                    Button("Enviar el resumen…", systemImage: "paperplane") { showsSend = true }
+                        .controlSize(.small)
+                        .disabled(model.activeWork(for: meeting.id) != nil || model.isDeletingMeeting(meeting.id))
+                }
             }
+            .sheet(isPresented: $showsSend) { SummaryOnlySheet(meeting: meeting, approved: true) }
         case .changedAfterApproval:
             row(
                 title: "Ha cambiado desde que la diste por buena",
-                detail: "Revisa los cambios y vuelve a darla por buena para que se envíe a Company OS.",
+                detail: "Revisa los cambios y vuelve a darla por buena.",
                 color: .orange
             )
         case .notApproved:
             if meeting.canBeApproved, meeting.importedSource == nil {
                 row(
                     title: "Pendiente de revisar",
-                    detail: "Lee el resumen y la transcripción. Corrige un fragmento con el lápiz y asigna cada voz a su persona. Cuando esté bien, dala por buena: se envía a Company OS el acta, los asistentes, la empresa y las tareas; nunca el audio ni la transcripción completa.",
+                    detail: "Lee el resumen y la transcripción. Corrige un fragmento con el lápiz y asigna cada voz a su persona. Cuando esté bien, dala por buena y elige si su resumen va a Company OS o se queda en este Mac.",
                     color: .orange
                 )
             }
         }
+    }
+
+    static func statusText(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil) -> String {
+        guard approval.coreDelivery == .pending, approval.coreRejection == nil, approval.coreChoice != .summaryOnly else {
+            return coreDeliveryText(approval, hold: hold)
+        }
+        return approval.supersedesCorePublicationID == nil
+            ? "Solo en este Mac: no se ha enviado a Company OS"
+            : "Solo en este Mac. Company OS conserva la versión anterior; si no debe estar, retírala allí"
     }
 
     static func coreDeliveryText(_ approval: MeetingApproval, hold: CoreDeliveryHoldReason? = nil) -> String {
@@ -902,18 +916,18 @@ struct MeetingApprovalBar: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Toggle("Avisé de que se grababa", isOn: $recordingNotified)
-                .toggleStyle(.checkbox)
-                .help("Márcalo si avisaste a los asistentes de que la reunión se grababa. Se guarda con la aprobación.")
-            Button("Dar por buena", systemImage: "checkmark.seal") {
-                let notified = recordingNotified
-                Task { await model.approveMeeting(meetingID: meeting.id, recordingNotified: notified) }
+            // R15: the choice is made here, each time. «Completa» comes later, encrypted.
+            VStack(alignment: .trailing, spacing: 6) {
+                Button("Dar por buena y enviar el resumen…", systemImage: "checkmark.seal") { showsSend = true }
+                    .buttonStyle(.borderedProminent)
+                    .help("Te enseña exactamente qué se envía antes de enviarlo.")
+                Button("Dar por buena sin enviar") {
+                    Task { await model.approveMeeting(meetingID: meeting.id, coreChoice: .keepLocal) }
+                }
+                .help("Certifica la transcripción y se queda en este Mac. Puedes enviar el resumen más adelante.")
             }
-            .buttonStyle(.borderedProminent)
             .disabled(!model.canApproveMeeting(meeting.id))
-            .help(model.activeWork(for: meeting.id) == nil
-                  ? "Certifica la transcripción y la deja lista para Company OS."
-                  : "Espera a que termine lo que se está haciendo con esta reunión.")
+            .sheet(isPresented: $showsSend) { SummaryOnlySheet(meeting: meeting, approved: false) }
         }
         .padding(12)
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))

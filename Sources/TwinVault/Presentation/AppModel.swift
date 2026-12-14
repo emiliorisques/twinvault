@@ -1930,14 +1930,16 @@ final class AppModel {
     /// on the meeting: recording, deletion, automatic processing, manual
     /// transcription or diarization, evidence repair (`activeWork(for:)`).
     @discardableResult
-    func approveMeeting(meetingID: UUID, recordingNotified: Bool? = nil) async -> Bool {
+    func approveMeeting(
+        meetingID: UUID, recordingNotified: Bool? = nil, coreChoice: MeetingApproval.CoreChoice = .keepLocal
+    ) async -> Bool {
         guard var meeting = meetings.first(where: { $0.id == meetingID }) else { return false }
         guard activeWork(for: meetingID) == nil else {
             errorMessage = MeetingApprovalError.meetingBusy.localizedDescription
             return false
         }
         do {
-            try meeting.approve(recordingNotified: recordingNotified)
+            try meeting.approve(recordingNotified: recordingNotified, coreChoice: coreChoice)
             try await persistMeeting(meeting)
             await load()
         } catch {
@@ -1946,6 +1948,22 @@ final class AppModel {
         }
         await sendApprovedMeetingsToCore()
         return true
+    }
+
+    /// «Enviar el resumen» on a meeting given for good that stayed on this Mac.
+    func sendSummaryToCore(meetingID: UUID, recordingNotified: Bool) async {
+        guard activeWork(for: meetingID) == nil, !deletingMeetingIDs.contains(meetingID) else {
+            errorMessage = MeetingApprovalError.meetingBusy.localizedDescription
+            return
+        }
+        do {
+            try await updateMeeting(meetingID) { try $0.chooseSummaryOnly(recordingNotified: recordingNotified) }
+            await load()
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        await sendApprovedMeetingsToCore()
     }
 
     /// How the last attempt to send to Core ended (nil: the sender is off or has not run).
@@ -1990,7 +2008,9 @@ final class AppModel {
             isBlocked: { await hold().blocks($0) },
             durableHold: { CoreDeliveryHold.derive(inMemory: [], cleanup: cleanup.loadRecord()).blocks($0) }
         )
-        let report = await sender.drain(all, store: store, skipping: skipping)
+        // R15: only what the owner chose to send. Approvals from before the choice existed stay here.
+        let chosen = all.filter { $0.approval?.coreChoice == .summaryOnly }
+        let report = await sender.drain(chosen, store: store, skipping: skipping)
         coreDeliveryStop = report.stop
         if !report.sent.isEmpty || !report.rejected.isEmpty || !report.reconcile.isEmpty || report.stop != .finished {
             await load()
@@ -2004,7 +2024,8 @@ final class AppModel {
         if meetingIDsWithDeletionPlan.contains(meetingID) { return .pendingCleanup }
         let settings = CoreDeliverySettings.load()
         if settings.isEnabled, let since = settings.sendsApprovedSince,
-           let approval = meetings.first(where: { $0.id == meetingID })?.approval, approval.approvedAt < since {
+           let approval = meetings.first(where: { $0.id == meetingID })?.approval, approval.coreChoice == .summaryOnly,
+           approval.approvedAt < since {
             return .approvedBeforeSwitchOn
         }
         return nil

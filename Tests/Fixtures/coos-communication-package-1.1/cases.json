@@ -1,0 +1,46 @@
+{
+  "contract": "coos-communication-package/1.1",
+  "schema": "../../coos-communication-package-1.1.schema.json",
+  "cases": {
+    "valid": {
+      "file": "valid.json",
+      "note": "Accepted. Digest vector: summary written by a local model and corrected, two topics, one task of each side.",
+      "layer1": "accept",
+      "expected": {
+        "status": 201,
+        "code": null
+      },
+      "manifest_sha256": "2b0d216702a57dfb612ccd46cec3e4a4736e26942b408e74fbc9a2e4dc794876"
+    },
+    "no-summary": {
+      "file": "no-summary.json",
+      "note": "«Solo el resumen» without a summary is not 1.1.",
+      "layer1": "reject",
+      "expected": {
+        "status": 400,
+        "code": "schema_invalid"
+      },
+      "manifest_sha256": null
+    },
+    "repeated-topics": {
+      "file": "repeated-topics.json",
+      "note": "Layer 3: the same topic twice.",
+      "layer1": "accept",
+      "expected": {
+        "status": 422,
+        "code": "topics_invalid"
+      },
+      "manifest_sha256": "41cb12152a1cf69b04f36b1fd384c9fa02e5d58b3781c44eceaa1080519d3096"
+    },
+    "declared-1.0": {
+      "file": "declared-1.0.json",
+      "note": "A 1.0 document never carries 1.1 fields.",
+      "layer1": "reject",
+      "expected": {
+        "status": 400,
+        "code": "schema_invalid"
+      },
+      "manifest_sha256": null
+    }
+  }
+}

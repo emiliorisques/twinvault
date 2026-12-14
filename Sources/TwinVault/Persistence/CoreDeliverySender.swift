@@ -402,7 +402,8 @@ struct CoreDeliverySender: Sendable {
         for candidate in Meeting.awaitingCoreDelivery(meetings) {
             if await skipping().contains(candidate.id) { continue }
             guard let meeting = await store.current(candidate.id),
-                  case let .approved(approval) = meeting.approvalState, approval.coreDelivery == .pending else { continue }
+                  case let .approved(approval) = meeting.approvalState, approval.coreDelivery == .pending,
+                  approval.coreChoice != .keepLocal else { continue }
             if let since = settings.sendsApprovedSince, approval.approvedAt < since { continue }
             let identity = approval.coreIdentity
 
@@ -416,6 +417,8 @@ struct CoreDeliverySender: Sendable {
                     built = .success(try builder.build(meeting: meeting, now: now()).sealed())
                 } catch let error as CorePackageBuildError {
                     built = .failure(.init(status: 0, code: error.code))
+                } catch let issue as CoreSummaryOnly.Issue {
+                    built = .failure(.init(status: 0, code: issue.code))
                 } catch let rejection as CorePackageRejection {
                     built = .failure(.init(status: rejection.status, code: rejection.code))
                 } catch {

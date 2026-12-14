@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		A100000000000000000000C3 /* CoreDeliverySender.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C3 /* CoreDeliverySender.swift */; };
 		A1000000000000000000CAA1 /* CoreConnectionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAA1 /* CoreConnectionStore.swift */; };
+		A1000000000000000000CAB1 /* CoreSummaryOnly.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAB1 /* CoreSummaryOnly.swift */; };
 		A100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift */; };
 		A100000000000000000000C1 /* CoreCommunicationPackage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000000000000000000C1 /* CoreCommunicationPackage.swift */; };
 		A1000000000000000000009D /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000009D /* AppIcon.icns */; };
@@ -18,6 +19,7 @@
 		A10000000000000000000099 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000099 /* HomeView.swift */; };
 		A1000000000000000000CAA2 /* CoreConnectionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAA2 /* CoreConnectionModel.swift */; };
 		A1000000000000000000CAA3 /* CoreConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAA3 /* CoreConnectionView.swift */; };
+		A1000000000000000000CAB2 /* SummaryOnlySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAB2 /* SummaryOnlySheet.swift */; };
 		A10000000000000000000098 /* CompanyOSCalendarFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000098 /* CompanyOSCalendarFeed.swift */; };
 		A10000000000000000000001 /* Meeting.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* Meeting.swift */; };
 		A1000000000000000000003A /* MeetingProcessing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000043 /* MeetingProcessing.swift */; };
@@ -110,6 +112,7 @@
 		A1000000000000000000CA03 /* OutdatedSummaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CA03 /* OutdatedSummaryTests.swift */; };
 		A1000000000000000000CA90 /* StartRecordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CA90 /* StartRecordingTests.swift */; };
 		A1000000000000000000CAA4 /* CoreConnectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAA4 /* CoreConnectionTests.swift */; };
+		A1000000000000000000CAB3 /* CoreSummaryOnlyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CAB3 /* CoreSummaryOnlyTests.swift */; };
 		A1000000000000000000CA04 /* ComputeVoiceprintsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CA04 /* ComputeVoiceprintsTests.swift */; };
 		A1000000000000000000CA05 /* QualityFixTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CA05 /* QualityFixTestSupport.swift */; };
 		A1000000000000000000CA06 /* SilenceHallucinationFilterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000CA06 /* SilenceHallucinationFilterTests.swift */; };
@@ -142,6 +145,7 @@
 /* Begin PBXFileReference section */
 		B100000000000000000000C3 /* CoreDeliverySender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreDeliverySender.swift; sourceTree = "<group>"; };
 		B1000000000000000000CAA1 /* CoreConnectionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreConnectionStore.swift; sourceTree = "<group>"; };
+		B1000000000000000000CAB1 /* CoreSummaryOnly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreSummaryOnly.swift; sourceTree = "<group>"; };
 		B100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreCommunicationPackageBuilder.swift; sourceTree = "<group>"; };
 		B100000000000000000000C1 /* CoreCommunicationPackage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreCommunicationPackage.swift; sourceTree = "<group>"; };
 		B1000000000000000000009D /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
@@ -151,6 +155,7 @@
 		B10000000000000000000099 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		B1000000000000000000CAA2 /* CoreConnectionModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreConnectionModel.swift; sourceTree = "<group>"; };
 		B1000000000000000000CAA3 /* CoreConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreConnectionView.swift; sourceTree = "<group>"; };
+		B1000000000000000000CAB2 /* SummaryOnlySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SummaryOnlySheet.swift; sourceTree = "<group>"; };
 		B10000000000000000000098 /* CompanyOSCalendarFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyOSCalendarFeed.swift; sourceTree = "<group>"; };
 		B10000000000000000000001 /* Meeting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Meeting.swift; sourceTree = "<group>"; };
 		B10000000000000000000043 /* MeetingProcessing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingProcessing.swift; sourceTree = "<group>"; };
@@ -244,6 +249,7 @@
 		B1000000000000000000CA03 /* OutdatedSummaryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutdatedSummaryTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000CA90 /* StartRecordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartRecordingTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000CAA4 /* CoreConnectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreConnectionTests.swift; sourceTree = "<group>"; };
+		B1000000000000000000CAB3 /* CoreSummaryOnlyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreSummaryOnlyTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000CA04 /* ComputeVoiceprintsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputeVoiceprintsTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000CA05 /* QualityFixTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityFixTestSupport.swift; sourceTree = "<group>"; };
 		B1000000000000000000CA06 /* SilenceHallucinationFilterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilenceHallucinationFilterTests.swift; sourceTree = "<group>"; };
@@ -325,6 +331,7 @@
 				B1000000000000000000009E /* AttendeeEmail.swift */,
 				B100000000000000000000A0 /* HiddenAgenda.swift */,
 				B100000000000000000000C1 /* CoreCommunicationPackage.swift */,
+				B1000000000000000000CAB1 /* CoreSummaryOnly.swift */,
 				B100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift */,
 				B1000000000000000000009F /* MeetingApproval.swift */,
 				B100000000000000000000B4 /* MeetingVocabulary.swift */,
@@ -383,6 +390,7 @@
 				B10000000000000000000099 /* HomeView.swift */,
 				B1000000000000000000CAA2 /* CoreConnectionModel.swift */,
 				B1000000000000000000CAA3 /* CoreConnectionView.swift */,
+				B1000000000000000000CAB2 /* SummaryOnlySheet.swift */,
 				B1000000000000000000009C /* TemplatesView.swift */,
 				B1000000000000000000009B /* MeetingPanel.swift */,
 			);
@@ -453,6 +461,7 @@
 				B1000000000000000000CA03 /* OutdatedSummaryTests.swift */,
 				B1000000000000000000CA90 /* StartRecordingTests.swift */,
 				B1000000000000000000CAA4 /* CoreConnectionTests.swift */,
+				B1000000000000000000CAB3 /* CoreSummaryOnlyTests.swift */,
 				B1000000000000000000CA04 /* ComputeVoiceprintsTests.swift */,
 				B1000000000000000000CA05 /* QualityFixTestSupport.swift */,
 				B1000000000000000000CA06 /* SilenceHallucinationFilterTests.swift */,
@@ -609,6 +618,7 @@
 				A10000000000000000000099 /* HomeView.swift in Sources */,
 				A1000000000000000000CAA2 /* CoreConnectionModel.swift in Sources */,
 				A1000000000000000000CAA3 /* CoreConnectionView.swift in Sources */,
+				A1000000000000000000CAB2 /* SummaryOnlySheet.swift in Sources */,
 				A1000000000000000000009C /* TemplatesView.swift in Sources */,
 				A1000000000000000000009B /* MeetingPanel.swift in Sources */,
 				A10000000000000000000009 /* TwinVaultApp.swift in Sources */,
@@ -646,6 +656,7 @@
 				A100000000000000000000C2 /* CoreCommunicationPackageBuilder.swift in Sources */,
 				A100000000000000000000C3 /* CoreDeliverySender.swift in Sources */,
 				A1000000000000000000CAA1 /* CoreConnectionStore.swift in Sources */,
+				A1000000000000000000CAB1 /* CoreSummaryOnly.swift in Sources */,
 				A1000000000000000000009F /* MeetingApproval.swift in Sources */,
 				A100000000000000000000B4 /* MeetingVocabulary.swift in Sources */,
 				A100000000000000000000BA /* VoiceIdentity.swift in Sources */,
@@ -679,6 +690,7 @@
 				A1000000000000000000CA03 /* OutdatedSummaryTests.swift in Sources */,
 				A1000000000000000000CA90 /* StartRecordingTests.swift in Sources */,
 				A1000000000000000000CAA4 /* CoreConnectionTests.swift in Sources */,
+				A1000000000000000000CAB3 /* CoreSummaryOnlyTests.swift in Sources */,
 				A1000000000000000000CA04 /* ComputeVoiceprintsTests.swift in Sources */,
 				A1000000000000000000CA05 /* QualityFixTestSupport.swift in Sources */,
 				A1000000000000000000CA06 /* SilenceHallucinationFilterTests.swift in Sources */,
