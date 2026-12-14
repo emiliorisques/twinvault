@@ -207,6 +207,7 @@ extension MeetingApproval {
         merged.coreDelivery = stored.coreDelivery
         merged.sentToCoreAt = stored.sentToCoreAt
         merged.corePackage = stored.corePackage
+        merged.mayBeInCore = stored.mayBeInCore
         merged.corePublicationID = stored.corePublicationID
         merged.supersedesCorePublicationID = stored.supersedesCorePublicationID
         merged.coreRejection = stored.coreRejection

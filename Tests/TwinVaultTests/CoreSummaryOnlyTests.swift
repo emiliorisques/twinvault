@@ -348,6 +348,7 @@ final class CoreSummaryOnlyTests: XCTestCase {
         let stored = await store.meeting(meeting.id)
         var kept = try XCTUnwrap(stored)
         XCTAssertNil(kept.approval?.corePackage)
+        XCTAssertEqual(meeting.approval?.keepingCoreDelivery(of: kept.approval).mayBeInCore, true, "a save from an older screen")
         try kept.cancelSending(at: later)
         let text = await MeetingApprovalBar.statusText(try XCTUnwrap(kept.approval))
         XCTAssertTrue(text.contains("puede que Company OS"), text)
