@@ -110,8 +110,10 @@ MeetingTemplateTests.swift:210: error: -[TwinVaultTests.MeetingTemplateFileSafet
 - **Las pruebas abren los datos reales.** Al ser la app el anfitrión de las pruebas, cada ejecución arranca
   `TwinVaultApplication.init()` con `VaultPaths.applicationDefault()` (`~/Library/Application Support/TwinVault`, las
   reuniones reales de quien las ejecute) y `recoverInterruptedProcessing()`, que marca como «interrumpido» lo que se
-  estuviera procesando. Es anterior a esta pila y no se ha tocado aquí; conviene una tarea aparte para que la app,
-  como anfitrión de pruebas, use una carpeta temporal.
+  estuviera procesando. Además `AppModel.load()` reintenta borrados pendientes, escribe correos de asistentes y llama a
+  `sendApprovedMeetingsToCore()` (hoy no envía porque el emisor está apagado). Es anterior a esta pila y no se ha
+  tocado aquí: encargado a Codex el 16 dic (`codex/twinvault-pruebas-aisladas`, ver
+  `~/dev/codex-prompts/2026-12-16-twinvault.md`). **No encender el emisor a Core antes de que eso esté resuelto.**
 
 ## Pins, huellas o migraciones
 
