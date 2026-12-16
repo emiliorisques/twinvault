@@ -94,6 +94,18 @@ MeetingTemplateTests.swift:210: error: -[TwinVaultTests.MeetingTemplateFileSafet
 `LocalTranscriptionBenchmarkTests.testPrivateAudioFixture`, `.testPrivateChannelAlignmentFixture`,
 `.testPrivateDiarizationFixture`, `RelatedMeetingsMeasurementTests.testMeasureRelatedMeetingsBeforeAndAfterEmails`.
 
+## Revisión de Codex (16 dic, ~23:17)
+
+Bloque 1, estática, en `a0feab5`, solo lectura y sin red; enviada por la sesión «Coordinación de tareas diarias».
+Respuesta completa en `CompanyOS-private/codex/respuesta-twinvault-f1.md`.
+
+- **CONFORME en el alcance estático revisado**, sin P1/P2/P3. Codex dice expresamente que no es una validación exhaustiva
+  de los 133 commits: priorizó los tramos 13 y 14, su encaje con el emisor y `3acef53`; los demás tramos y el atajo a mano
+  quedan sin validar del todo.
+- Sobre `3acef53`: no puede garantizar que `XCTestConfigurationFilePath` no aparezca fuera de XCTest (un entorno puesto a
+  propósito podría heredarla). En ese caso solo se perdería el atajo ⌃⌥⌘N en esa sesión; la app no la pone en uso normal.
+- No ejecutó `xcodebuild`: los 687 / 0 / 5 son la ejecución de Claude, no una verificación independiente.
+
 ## Qué no se verificó
 
 - Nada contra Core real ni contra el Air: el emisor sigue apagado por defecto y no se ha encendido.
