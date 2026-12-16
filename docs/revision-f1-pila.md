@@ -1,7 +1,7 @@
 # Traspaso para Codex: pila F1 / F1.1 de TwinVault, revisión de conjunto antes de `main`
 
 16 dic 2026. Claude. Encargo de Emilio en el chat: «Sí, prepárala» (preparar la pila para que Codex la revise de una
-vez). Esta nota no cambia código: solo comprueba la pila y la describe.
+vez). Esta rama añade esta nota y un arreglo de una línea para dos pruebas de atajos que fallaban (ver «Pruebas»).
 
 ## Qué se pide a Codex
 
@@ -10,7 +10,7 @@ unas 45.300 líneas añadidas. Muchos tramos ya tuvieron revisiones de Codex por
 **la pila junta**: cómo encajan los tramos entre sí después de las uniones y los rebases, y los tramos que solo tienen
 revisión propia. Después hace falta el OK de Emilio para llevarla a `main`.
 
-Rama de esta nota: `claude/twinvault-revision-f1` = punta + este archivo. Worktree `~/dev/wt-twinvault-revision-f1`.
+Rama de esta nota: `claude/twinvault-revision-f1` = punta + este archivo + el arreglo de los atajos. Worktree `~/dev/wt-twinvault-revision-f1`.
 Sin push (el repositorio no tiene remoto).
 
 ## Tramos, en orden de la pila
@@ -58,32 +58,38 @@ probar. El detalle de lo que encaja y lo que no está en `docs/core-paquete-disc
 
 ## Pruebas
 
-Xcode 27.2, macOS, 16 dic, en la punta `37c5bc9`, con los paquetes fijados en `Package.resolved` (sin actualizar):
+Xcode 27.2, macOS, 16 dic, con los paquetes fijados en `Package.resolved` (sin actualizar):
 
 ```
 xcodebuild test -project TwinVault.xcodeproj -scheme TwinVault -destination 'platform=macOS' \
   -derivedDataPath <scratchpad>/dd-tv -skipPackageUpdates
 ```
 
-Resultado: **685 pasan, 2 fallan, 5 se omiten** (`** TEST FAILED **`, salida 65). Compila sin errores.
+**Con el arreglo de esta rama: 687 pasan, 0 fallan, 5 se omiten** (`** TEST SUCCEEDED **`, salida 0).
 
-Fallan:
+### Las dos pruebas de atajos que fallaban (arregladas en esta rama)
+
+En la punta `37c5bc9`, sin arreglo: 685 pasan, **2 fallan**, 5 se omiten (`** TEST FAILED **`, salida 65):
 
 ```
 MeetingTemplateTests.swift:186: error: -[TwinVaultTests.MeetingTemplateFileSafetyTests testInstalledShortcutsDoNotSwallowEachOther] : XCTUnwrap failed: expected non-nil value of type "GlobalHotKey"
 MeetingTemplateTests.swift:210: error: -[TwinVaultTests.MeetingTemplateFileSafetyTests testRefusedShortcutLeavesTheFirstOneWorking] : XCTUnwrap failed: expected non-nil value of type "GlobalHotKey"
 ```
 
-- Fallan igual ejecutadas solas y sin paralelo (`-parallel-testing-enabled NO -only-testing:TwinVaultTests/MeetingTemplateFileSafetyTests`): 5 ejecutadas, 2 fallos.
-- **Fallan igual en la punta de `claude/twinvault-atajos` (`f78d730`)**, con el mismo comando: no las ha roto la pila, vienen
-  del tramo 10.
-- Causa probable, no confirmada: las pruebas se ejecutan dentro de la app, cuya vista principal registra ⌃⌥⌘N al aparecer
-  (`Views.swift:247`, `NewMeetingShortcut.shared.register`). La prueba intenta registrar el mismo atajo, macOS lo rechaza y
-  `GlobalHotKey` devuelve `nil`. También podría tenerlo otra app del Mac; no se ha descartado.
-- No se ha cambiado ninguna prueba ni el código. Arreglarlo (que la app no registre atajos dentro de las pruebas, o que la
-  prueba use otra combinación) es tarea aparte, con su revisión.
+- Fallaban igual solas y sin paralelo, y **igual en la punta de `claude/twinvault-atajos` (`f78d730`)**: venían del
+  tramo 10, no de la pila.
+- Causa: las pruebas se ejecutan dentro de la app (`TEST_HOST` = TwinVault.app). Al aparecer, la vista principal
+  registraba ⌃⌥⌘N para todo el sistema (`Views.swift:247`, `NewMeetingShortcut.shared.register`); la prueba intentaba
+  registrar el mismo atajo, macOS lo rechazaba y `GlobalHotKey` devolvía `nil`. Queda confirmado porque, sin tocar las
+  pruebas, al quitar ese registro pasan.
+- Arreglo (solo código, `Sources/TwinVault/Presentation/MeetingPanel.swift`): `NewMeetingShortcut.register` no registra el
+  atajo cuando la app es el anfitrión de las pruebas (variable `XCTestConfigurationFilePath`, que pone XCTest). Fuera de
+  las pruebas nada cambia. **Ninguna prueba se ha modificado.**
+- Para Codex: comprobar que esa variable no puede aparecer en un uso normal de la app y que el atajo se sigue
+  registrando al abrirla (no se ha probado a mano).
 
-Se omiten (necesitan grabaciones privadas o mediciones, no las hay en este Mac de pruebas):
+### Omitidas (necesitan grabaciones privadas o mediciones, que no hay en este Mac)
+
 `TimeToReadyBenchmarkTests.testPrivateTimeToReadyBeforeAndAfterStepA`,
 `LocalTranscriptionBenchmarkTests.testPrivateAudioFixture`, `.testPrivateChannelAlignmentFixture`,
 `.testPrivateDiarizationFixture`, `RelatedMeetingsMeasurementTests.testMeasureRelatedMeetingsBeforeAndAfterEmails`.
@@ -101,8 +107,11 @@ Se omiten (necesitan grabaciones privadas o mediciones, no las hay en este Mac d
 - `TwinVault.xcodeproj/project.pbxproj` se ha tocado en casi todos los tramos (316 líneas); ya hubo un arreglo de IDs
   duplicados (`edc1ca6`).
 - F1.1 depende de Core047, que aún no está aceptado en company-os.
-- Dos pruebas de atajos globales fallan desde el tramo 10 (ver «Pruebas»): la pila no puede ir a `main` con la suite en
-  rojo sin que Emilio lo acepte o se arregle antes.
+- **Las pruebas abren los datos reales.** Al ser la app el anfitrión de las pruebas, cada ejecución arranca
+  `TwinVaultApplication.init()` con `VaultPaths.applicationDefault()` (`~/Library/Application Support/TwinVault`, las
+  reuniones reales de quien las ejecute) y `recoverInterruptedProcessing()`, que marca como «interrumpido» lo que se
+  estuviera procesando. Es anterior a esta pila y no se ha tocado aquí; conviene una tarea aparte para que la app,
+  como anfitrión de pruebas, use una carpeta temporal.
 
 ## Pins, huellas o migraciones
 
@@ -117,6 +126,6 @@ Ninguno cambiado. TwinVault no fija huella de Core; usa la copia de los casos de
 ## Decisiones pendientes de Emilio
 
 - OK para `main` tras la revisión de Codex.
-- Arreglar antes las dos pruebas de atajos que fallan, o aceptar que entren en rojo.
+- Tarea aparte para que las pruebas no abran la carpeta real de TwinVault.
 - Encender el envío a Core (aparte: datos reales, y depende de Core047 en el Air).
 - Qué hacer con `claude/decisiones-f1`.

@@ -194,7 +194,7 @@ final class NewMeetingShortcut {
     private var hotKey: GlobalHotKey?
 
     func register(model: AppModel) {
-        guard hotKey == nil else { return }
+        guard hotKey == nil, !Self.isTestHost else { return }
         hotKey = GlobalHotKey(.newMeeting) { [weak model] in
             guard let model else { return }
             switch Self.response(model: model, hasOpenDialog: Self.hasOpenDialog) {
@@ -214,6 +214,13 @@ final class NewMeetingShortcut {
                 NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
             }
         }
+    }
+
+    /// The test bundle runs inside the app. There the app must not take the
+    /// system-wide shortcut: the shortcut tests register it themselves, and
+    /// macOS refuses a second registration of the same keys.
+    static var isTestHost: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
     enum Response: Equatable { case ignore, askForAttention, openForm }
